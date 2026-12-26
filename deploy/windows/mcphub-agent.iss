@@ -110,7 +110,7 @@ const
   UninstallRegPath = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E8B3E37-5C55-4B0B-9C8E-2B5F5B1E6A11}_is1';
 
 var
-  MaintPage: TInputOptionPage;
+  MaintPage: TInputOptionWizardPage;
   ConfigPage: TInputQueryWizardPage;
   DeleteSavedData: Boolean;
   AlreadyInstalled: Boolean;
