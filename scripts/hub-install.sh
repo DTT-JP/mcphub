@@ -40,6 +40,8 @@ BIN_DIR="/usr/local/bin"
 ETC_DIR="/etc/mcphub"
 CONF_FILE="$ETC_DIR/hub.toml"
 ENV_FILE="$ETC_DIR/env"
+VERSION_FILE="$ETC_DIR/VERSION"
+BACKUP_ROOT="/var/backups/mcphub"
 UNIT_FILE="/etc/systemd/system/mcphub.service"
 SERVICE_USER="mcphub"
 
@@ -387,6 +389,31 @@ release_base() {
   fi
 }
 
+# GitHub の releases/latest が指すタグ (例: v0.1.1) を返す。取れなければ失敗。
+resolve_latest_tag() {
+  local url
+  if url=$(curl -fsSL -o /dev/null --connect-timeout 20 --max-time 60 -w '%{url_effective}' \
+      "https://github.com/$REPO/releases/latest" 2>/dev/null); then
+    case "$url" in
+      */tag/*)
+        printf '%s' "${url##*/}"
+        return 0
+        ;;
+    esac
+  fi
+  return 1
+}
+
+# いま入っている版を /etc/mcphub/VERSION に控える (hub-update.sh が使う)
+write_version_marker() {
+  local ver="$1"
+  [[ -n "$ver" ]] || ver="latest"
+  install -d -m 755 "$ETC_DIR"
+  printf '%s\n' "$ver" > "$ETC_DIR/.VERSION.new.$$"
+  chmod 644 "$ETC_DIR/.VERSION.new.$$"
+  mv -f "$ETC_DIR/.VERSION.new.$$" "$VERSION_FILE"
+}
+
 download_file() {  # download_file <url> <保存先>
   local url="$1" dest="$2" code
   if ! code=$(curl -sS -L --retry 2 --retry-delay 2 --connect-timeout 20 -o "$dest" -w '%{http_code}' "$url"); then
@@ -672,6 +699,12 @@ do_install() {
   write_unit
   start_service || die "サービスの起動に失敗しました。設定とログを確認してください。"
 
+  local installed_version="$VERSION"
+  if [[ "$installed_version" == "latest" ]]; then
+    installed_version=$(resolve_latest_tag || printf 'latest')
+  fi
+  write_version_marker "$installed_version"
+
   echo
   cat <<EOF
 ${C_BOLD}== インストール完了 ==${C_RESET}
@@ -775,19 +808,53 @@ do_upgrade() {
   fi
   echo
   echo "${C_BOLD}== MCP Hub の更新 ==${C_RESET}"
+  if [[ "$VERSION" == "latest" ]]; then
+    if ! VERSION=$(resolve_latest_tag); then
+      die "最新リリースのタグを確認できませんでした。ネットワーク接続とリポジトリ($REPO)が公開かどうかを確認してください。"
+    fi
+  fi
   TMP_ROOT=$(mktemp -d "/tmp/mcphub-upgrade.XXXXXX")
   fetch_release_binaries "$TMP_ROOT"
 
-  local name
+  local ts backup_dir name existed
+  ts=$(date +%Y%m%d-%H%M%S)
+  backup_dir="$BACKUP_ROOT/$ts"
+  mkdir -p "$backup_dir"
+  existed=""
+  for name in mcphub hubctl; do
+    if [[ -f "$BIN_DIR/$name" ]]; then
+      cp -p "$BIN_DIR/$name" "$backup_dir/$name"
+      existed="$existed $name"
+    fi
+  done
+  ok "今のバイナリをバックアップしました: $backup_dir ($existed)"
+
   for name in mcphub hubctl; do
     install -m 755 "$TMP_ROOT/$name" "$BIN_DIR/.$name.new"
     mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name"
     ok "$BIN_DIR/$name を入れ替えました"
   done
 
-  start_service || die "再起動に失敗しました。ログ: journalctl -u mcphub -n 50 --no-pager"
-  echo
-  ok "更新が完了しました (リリース: $VERSION)"
+  if start_service; then
+    write_version_marker "$VERSION"
+    echo
+    ok "更新が完了しました (リリース: $VERSION)。前のバイナリ: $backup_dir"
+    return 0
+  fi
+
+  warn "起動しなかったため、前のバイナリに戻します..."
+  local rollback_ok=1
+  for name in $existed; do
+    if install -m 755 "$backup_dir/$name" "$BIN_DIR/.$name.rollback" && mv -f "$BIN_DIR/.$name.rollback" "$BIN_DIR/$name"; then
+      ok "$BIN_DIR/$name を元に戻しました"
+    else
+      rollback_ok=0
+    fi
+  done
+  if [[ "$rollback_ok" -eq 1 ]] && start_service; then
+    die "更新に失敗したため元に戻しました (バックアップ: $backup_dir)"
+  fi
+  die "元に戻しましたが、サービスが起動しません。ログ: journalctl -u mcphub -n 80 --no-pager"
 }
 
 do_status() {

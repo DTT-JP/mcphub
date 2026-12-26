@@ -61,6 +61,8 @@ var (
 	pMessageBoxW                   = modUser32.NewProc("MessageBoxW")
 	pGetWindowThreadProcessId      = modUser32.NewProc("GetWindowThreadProcessId")
 	pGetClassNameW                 = modUser32.NewProc("GetClassNameW")
+	pGetWindowLongPtrW             = modUser32.NewProc("GetWindowLongPtrW")
+	pGetLayeredWindowAttributes    = modUser32.NewProc("GetLayeredWindowAttributes")
 	pIsChild                       = modUser32.NewProc("IsChild")
 	pEnumWindows                   = modUser32.NewProc("EnumWindows")
 	pIsWindowVisible               = modUser32.NewProc("IsWindowVisible")

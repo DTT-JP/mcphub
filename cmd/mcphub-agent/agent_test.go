@@ -477,6 +477,125 @@ func TestAgentScreenshotAndInputRules(t *testing.T) {
 	a.SetHubStop(false)
 }
 
+func TestParseScreenTarget(t *testing.T) {
+	cases := []struct {
+		id      string
+		kind    string
+		index   int
+		special bool
+		badArgs bool
+	}{
+		{"screen", "screen", 0, true, false},
+		{"screen:all", "all", 0, true, false},
+		{"monitor:0", "monitor", 0, true, false},
+		{"monitor:12", "monitor", 12, true, false},
+		{"monitor:", "", 0, true, true},
+		{"monitor:-1", "", 0, true, true},
+		{"monitor:abc", "", 0, true, true},
+		{"monitor:1x", "", 0, true, true},
+		{"monitor:1000", "", 0, true, true},
+		{"12345", "", 0, false, false},
+		{"screen:0", "", 0, false, false},
+	}
+	for _, c := range cases {
+		kind, index, special, je := parseScreenTarget(c.id)
+		if special != c.special || kind != c.kind || index != c.index || (je != nil) != c.badArgs {
+			t.Fatalf("parseScreenTarget(%q) = (%q, %d, %v, %v)", c.id, kind, index, special, je)
+		}
+		if je != nil {
+			wantCode(t, je, "bad_args")
+		}
+	}
+}
+
+// 重なり判定の共通ルール: 点を含む一番上の「見える」トップレベルウィンドウが対象と同じなら覆われていない。
+func TestHitMeansObscured(t *testing.T) {
+	if !hitMeansObscured(100, 0, false) {
+		t.Fatal("何も見えていないのに覆われていない扱いになった")
+	}
+	if hitMeansObscured(100, 100, true) {
+		t.Fatal("対象と同じトップレベルウィンドウなのに obscured になった")
+	}
+	if !hitMeansObscured(100, 200, true) {
+		t.Fatal("別のウィンドウが上にあるのに obscured にならなかった")
+	}
+	if !hitMeansObscured(100, 0, true) {
+		t.Fatal("hitRoot が 0 なのに obscured にならなかった")
+	}
+}
+
+// 画面全体の撮影 (screen / screen:all / monitor:n) の共通ルール。
+func TestAgentScreenCaptureTargets(t *testing.T) {
+	h := newFakeHub(t)
+	primary := Rect{X: 0, Y: 0, Width: 1920, Height: 1080}
+	all := Rect{X: -1920, Y: 0, Width: 3840, Height: 1080}
+	mon1 := Rect{X: 1920, Y: 0, Width: 1920, Height: 1080}
+	be := &fakeBackend{
+		rects: map[string]Rect{
+			"screen": primary, "screen:all": all, "monitor:0": primary, "monitor:1": mon1,
+		},
+		captureImg: []byte("PNGDATA"),
+	}
+	a := newTestAgent(t, h, be)
+
+	for _, tc := range []struct {
+		id   string
+		want Rect
+	}{
+		{"screen", primary},
+		{"screen:all", all},
+		{"monitor:0", primary},
+		{"monitor:1", mon1},
+	} {
+		cap, err := a.screenshot(tc.id)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.id, err)
+		}
+		if cap.CaptureID == "" || cap.Rect != tc.want || cap.MimeType != "image/png" ||
+			cap.ImageBase64 != base64.StdEncoding.EncodeToString([]byte("PNGDATA")) {
+			t.Fatalf("%s: %+v", tc.id, cap)
+		}
+		if got := be.captureLog[len(be.captureLog)-1]; got != tc.id {
+			t.Fatalf("backend に渡った window_id = %q, want %q", got, tc.id)
+		}
+	}
+
+	// 範囲外のモニタ番号 → not_found (バックエンドが確かめる)
+	_, err := a.screenshot("monitor:5")
+	wantCode(t, err, "not_found")
+	// 番号でないもの → bad_args (バックエンドに行く前に断る)
+	for _, id := range []string{"monitor:", "monitor:-1", "monitor:abc", "monitor:9999"} {
+		_, err = a.screenshot(id)
+		wantCode(t, err, "bad_args")
+	}
+
+	// capture_id は window_id ごとに紐づく。画面全体の撮影と capture_id はウィンドウ入力に使えない
+	screenCap, err := a.screenshot("screen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = a.inputOp(InputOp{WindowID: "screen", CaptureID: screenCap.CaptureID, Action: "click", At: &Point{X: 1, Y: 1}})
+	wantCode(t, err, "bad_args")
+	err = a.inputOp(InputOp{WindowID: "screen:all", CaptureID: screenCap.CaptureID, Action: "click", At: &Point{X: 1, Y: 1}})
+	wantCode(t, err, "bad_args")
+	err = a.inputOp(InputOp{WindowID: "101", CaptureID: screenCap.CaptureID, Action: "click", At: &Point{X: 1, Y: 1}})
+	wantCode(t, err, "stale_capture")
+
+	// セキュリティデスクトップ (UAC / ロック画面) では画面全体の撮影も絶対に拒否する
+	be.secure = true
+	for _, id := range []string{"screen", "screen:all", "monitor:0"} {
+		_, err = a.screenshot(id)
+		wantCode(t, err, "secure_desktop")
+	}
+	be.secure = false
+
+	// 停止中・オフラインでも画面全体の撮影は止まる
+	a.SetLocalStop(true)
+	_, err = a.screenshot("screen")
+	wantCode(t, err, "stopped")
+	a.SetLocalStop(false)
+}
+
 func TestAgentPushPullJobs(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Linux のテスト用ルートを使うため")

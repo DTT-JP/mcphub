@@ -6,6 +6,7 @@
 ;   - タスク: ログオン時に自動起動するタスクスケジューラ登録 / ACL を管理者と SYSTEM だけにする /
 ;             hubctl.exe (持ち主用 CLI) も一緒に入れる
 ;   - 最後に端末の登録 (mcphub-agent.exe -pair <URL>) を始められる。8文字のコードを hubctl で承認する
+;   - スタートメニューに「MCP Hub Agent を更新」(update.ps1) のショートカットを作る
 ;   - アンインストールは「設定 > アプリ」(Programs and Features) から。トークンと設定を消すか聞く
 ;
 ; コンパイル:
@@ -15,7 +16,7 @@
 ; 必要なファイル (ISCC を実行するとき):
 ;   {#BinDir}\mcphub-agent.exe   … 必須
 ;   {#BinDir}\hubctl.exe         … 任意 (hubctl を選んだときだけ入る)
-;   install.ps1 / uninstall.ps1 / pair.ps1 … このスクリプトと同じフォルダ
+;   install.ps1 / uninstall.ps1 / pair.ps1 / update.ps1 … このスクリプトと同じフォルダ
 
 #ifndef AppVersion
   #define AppVersion "0.1.1"
@@ -71,6 +72,12 @@ Source: "{#BinDir}\hubctl.exe"; DestDir: "{app}"; Flags: ignoreversion; Tasks: h
 Source: "install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "pair.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "update.ps1"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\MCP Hub Agent"; Filename: "{app}\{#MyAppExeName}"; Comment: "MCP Hub Agent"
+Name: "{group}\MCP Hub Agent を更新"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\update.ps1"""; WorkingDir: "{app}"; Comment: "MCP Hub Agent を最新リリースに更新します"
+Name: "{group}\MCP Hub Agent をアンインストール"; Filename: "{uninstallexe}"
 
 [Run]
 Filename: "powershell.exe"; \
@@ -88,6 +95,9 @@ Filename: "powershell.exe"; \
 Filename: "powershell.exe"; \
   Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\uninstall.ps1"" -Dir ""{app}"" -SkipExeRemoval"; \
   Flags: runhidden waituntilterminated; RunOnceId: "UninstallAgent"
+
+[UninstallDelete]
+Type: files; Name: "{app}\version.txt"
 
 [Code]
 var
@@ -191,6 +201,13 @@ begin
     Result := UninstallSilent
   else
     Result := WizardSilent;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  { 入れた版を控える (update.ps1 が latest Release と比べるため) }
+  if CurStep = ssPostInstall then
+    SaveStringToFile(ExpandConstant('{app}\version.txt'), '{#AppVersion}' + #13#10, False);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -224,15 +225,60 @@ func (a *Agent) windowsList() ([]Window, error) {
 	return a.backend.Windows()
 }
 
+// parseScreenTarget は window_id が「画面全体」の撮影指定かどうかを返す。
+//
+//	"screen"      … 主モニタ
+//	"screen:all"  … 全モニタをあわせた仮想デスクトップ
+//	"monitor:<n>" … n 番目のモニタ (0 から。範囲内かどうかは OS 側のバックエンドが確かめる)
+//
+// 画面全体の指定なら special=true。monitor: の後ろが番号でなければ je に bad_args を入れる。
+func parseScreenTarget(windowID string) (kind string, index int, special bool, je *jobError) {
+	switch windowID {
+	case "screen":
+		return "screen", 0, true, nil
+	case "screen:all":
+		return "all", 0, true, nil
+	}
+	if rest, ok := strings.CutPrefix(windowID, "monitor:"); ok {
+		if rest == "" || len(rest) > 3 {
+			return "", 0, true, jobErr("bad_args", "monitor: のあとは 0 以上のモニタ番号にしてください")
+		}
+		for _, c := range rest {
+			if c < '0' || c > '9' {
+				return "", 0, true, jobErr("bad_args", "monitor: のあとは 0 以上のモニタ番号にしてください")
+			}
+		}
+		n, err := strconv.Atoi(rest)
+		if err != nil || n < 0 {
+			return "", 0, true, jobErr("bad_args", "monitor: のあとは 0 以上のモニタ番号にしてください")
+		}
+		return "monitor", n, true, nil
+	}
+	return "", 0, false, nil
+}
+
+// hitMeansObscured は、点を含む一番上の見えるウィンドウ (hitRoot。見つからなければ found=false) が
+// 対象を覆っているかどうかを返す。対象と同じトップレベルウィンドウなら覆われていない。
+func hitMeansObscured(targetRoot, hitRoot uintptr, found bool) bool {
+	if !found || hitRoot == 0 {
+		return true // 何も見えていないなら操作しない (安全側)
+	}
+	return hitRoot != targetRoot
+}
+
 func (a *Agent) screenshot(windowID string) (*Capture, error) {
 	if e := a.screenGate(); e != nil {
 		return nil, e
 	}
+	// 画面全体の撮影でも、UAC確認画面・ロック画面では絶対に撮らない
 	if a.backend.SecureDesktop() {
 		return nil, jobErr("secure_desktop", "UAC確認画面またはロック画面では操作しません")
 	}
 	if windowID == "" || len(windowID) > 128 {
 		return nil, jobErr("bad_args", "window_id が必要です")
+	}
+	if _, _, special, je := parseScreenTarget(windowID); special && je != nil {
+		return nil, je
 	}
 	max := a.maxScreenshotBytes()
 	img, mime, rect, err := a.backend.Capture(windowID, max)
@@ -255,6 +301,10 @@ func (a *Agent) inputOp(op InputOp) error {
 	}
 	if op.WindowID == "" || op.CaptureID == "" {
 		return jobErr("bad_args", "window_id と capture_id が必要です")
+	}
+	// 画面全体 (screen / screen:all / monitor:n) の撮影は入力に使わない (対象ウィンドウと座標の対応が取れないため)
+	if _, _, special, _ := parseScreenTarget(op.WindowID); special {
+		return jobErr("bad_args", "画面全体の撮影は入力に使えません。操作するウィンドウの window_id を指定してください")
 	}
 	rect, je := a.captures.check(op.WindowID, op.CaptureID)
 	if je != nil {

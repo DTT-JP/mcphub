@@ -44,7 +44,7 @@ var tools = []tool{
 	{"job_get", "仕事の状態と出力(dataはbase64)", "GET", "/api/v1/jobs/{id}", "id:s! after:i"},
 	{"mail_list", "受信メール", "GET", "/api/v1/mail", "after:i"},
 	{"mail_send", "メール送信。持ち主宛は owner", "POST", "/api/v1/mail", "to:a! subject:s body:s attachment_ids:a reply_to:s urgency:s"},
-	{"screenshot", "ウィンドウを撮影", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/screenshot", "device_id:s! window_id:s!"},
+	{"screenshot", "ウィンドウを撮影。window_id はウィンドウID、または画面全体の screen(主モニタ) / screen:all(全モニタ) / monitor:0(番号でモニタ指定)", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/screenshot", "device_id:s! window_id:s!"},
 	{"sign_get", "PCの表札を確認", "GET", "/api/v1/devices/{device_id}/sign", "device_id:s!"},
 	{"sign_set", "PCの表札を設定(free,in_use,forbidden)", "PUT", "/api/v1/devices/{device_id}/sign", "device_id:s! state:s! reason:s ttl_sec:i"},
 	{"window_input", "撮影したウィンドウをマウスとキーで操作。at,toは{x,y}", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/input", "device_id:s! window_id:s! capture_id:s! action:s! button:s at:o to:o delta_x:i delta_y:i keys:a text:s"},

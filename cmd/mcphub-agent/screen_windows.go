@@ -13,6 +13,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -159,29 +160,40 @@ func (winBackend) Windows() ([]Window, error) {
 	return out, nil
 }
 
+var (
+	monitorEnumMu   sync.Mutex
+	monitorEnumList []uintptr
+	monitorEnumCB   = syscall.NewCallback(func(hmon uintptr, _ uintptr, _ uintptr, _ uintptr) uintptr {
+		monitorEnumList = append(monitorEnumList, hmon)
+		return 1
+	})
+)
+
+// listMonitors は EnumDisplayMonitors の順にモニタの HMONITOR を返す(0 から)。
+// コールバックを作り直すと数に上限があるため、パッケージで1つだけ使う。
+func listMonitors() []uintptr {
+	monitorEnumMu.Lock()
+	defer monitorEnumMu.Unlock()
+	monitorEnumList = monitorEnumList[:0]
+	pEnumDisplayMonitors.Call(0, 0, monitorEnumCB, 0)
+	out := make([]uintptr, len(monitorEnumList))
+	copy(out, monitorEnumList)
+	monitorEnumList = nil
+	return out
+}
+
 // monitorIndex は MonitorFromWindow が返すモニタの番号(0から)。取れなければ 0。
 func monitorIndex(hwnd uintptr) int {
 	mon, _, _ := pMonitorFromWindow.Call(hwnd, 2 /*MONITOR_DEFAULTTONEAREST*/)
 	if mon == 0 {
 		return 0
 	}
-	idx := -1
-	var list []uintptr
-	cb := syscall.NewCallback(func(hmon uintptr, _ uintptr, _ uintptr, _ uintptr) uintptr {
-		list = append(list, hmon)
-		return 1
-	})
-	pEnumDisplayMonitors.Call(0, 0, cb, 0)
-	for i, m := range list {
+	for i, m := range listMonitors() {
 		if m == mon {
-			idx = i
-			break
+			return i
 		}
 	}
-	if idx < 0 {
-		return 0
-	}
-	return idx
+	return 0
 }
 
 func (winBackend) WindowRect(windowID string) (Rect, bool) {
@@ -195,6 +207,12 @@ func (winBackend) WindowRect(windowID string) (Rect, bool) {
 // ---- 撮影 ----
 
 func (winBackend) Capture(windowID string, maxBytes int64) ([]byte, string, Rect, error) {
+	if kind, index, special, je := parseScreenTarget(windowID); special {
+		if je != nil {
+			return nil, "", Rect{}, je
+		}
+		return captureScreen(kind, index, maxBytes)
+	}
 	hwnd, ok := hwndFromID(windowID)
 	if !ok {
 		return nil, "", Rect{}, jobErr("not_found", "ウィンドウがありません")
@@ -220,45 +238,130 @@ func (winBackend) Capture(windowID string, maxBytes int64) ([]byte, string, Rect
 	if err != nil {
 		return nil, "", Rect{}, err
 	}
+	img, mime, err := encodeCaptureRGBA(rgba, rect, maxBytes)
+	if err != nil {
+		return nil, "", Rect{}, err
+	}
+	return img, mime, rect, nil
+}
+
+// captureScreen は画面全体を撮る。kind は "screen"(主モニタ) / "all"(全モニタ) / "monitor"(番号指定)。
+func captureScreen(kind string, index int, maxBytes int64) ([]byte, string, Rect, error) {
+	rect, err := screenRectFor(kind, index)
+	if err != nil {
+		return nil, "", Rect{}, err
+	}
+	if rect.Width <= 0 || rect.Height <= 0 {
+		return nil, "", Rect{}, jobErr("not_found", "撮影できる画面がありません")
+	}
+	if rect.Width > 16384 || rect.Height > 16384 || int64(rect.Width)*int64(rect.Height) > 64*1024*1024 {
+		return nil, "", Rect{}, jobErr("too_large", "画面が大きすぎます")
+	}
+	rgba, err := grabScreenBGRA(rect)
+	if err != nil {
+		return nil, "", Rect{}, err
+	}
+	img, mime, err := encodeCaptureRGBA(rgba, rect, maxBytes)
+	if err != nil {
+		return nil, "", Rect{}, err
+	}
+	return img, mime, rect, nil
+}
+
+// screenRectFor は撮る画面の矩形を仮想デスクトップ座標で返す(左・上のモニタは負の座標)。
+func screenRectFor(kind string, index int) (Rect, error) {
+	switch kind {
+	case "screen":
+		w := getSystemMetrics(0 /*SM_CXSCREEN*/)
+		h := getSystemMetrics(1 /*SM_CYSCREEN*/)
+		if w <= 0 || h <= 0 {
+			return Rect{}, jobErr("io_error", "画面の大きさを取得できません")
+		}
+		return Rect{X: 0, Y: 0, Width: w, Height: h}, nil
+	case "all":
+		x := getSystemMetrics(76 /*SM_XVIRTUALSCREEN*/)
+		y := getSystemMetrics(77 /*SM_YVIRTUALSCREEN*/)
+		w := getSystemMetrics(78 /*SM_CXVIRTUALSCREEN*/)
+		h := getSystemMetrics(79 /*SM_CYVIRTUALSCREEN*/)
+		if w <= 0 || h <= 0 {
+			return Rect{}, jobErr("io_error", "画面の大きさを取得できません")
+		}
+		return Rect{X: x, Y: y, Width: w, Height: h}, nil
+	case "monitor":
+		monitors := listMonitors()
+		if index < 0 || index >= len(monitors) {
+			return Rect{}, jobErr("not_found", fmt.Sprintf("その番号のモニタがありません (モニタは %d 台)", len(monitors)))
+		}
+		var mi winMonitorInfo
+		mi.Size = uint32(unsafe.Sizeof(mi))
+		if ok, _, _ := pGetMonitorInfoW.Call(monitors[index], uintptr(unsafe.Pointer(&mi))); ok == 0 {
+			return Rect{}, jobErr("not_found", "モニタの情報を取得できません")
+		}
+		r := mi.Monitor
+		if r.Right <= r.Left || r.Bottom <= r.Top {
+			return Rect{}, jobErr("not_found", "モニタの範囲を取得できません")
+		}
+		return Rect{X: int(r.Left), Y: int(r.Top), Width: int(r.Right - r.Left), Height: int(r.Bottom - r.Top)}, nil
+	}
+	return Rect{}, jobErr("bad_args", "知らない撮影対象です")
+}
+
+func getSystemMetrics(index int) int {
+	r, _, _ := pGetSystemMetrics.Call(uintptr(index))
+	return int(int32(r))
+}
+
+// encodeCaptureRGBA は RGBA の画素を PNG (上限を超えたら JPEG) にする。
+func encodeCaptureRGBA(rgba []byte, rect Rect, maxBytes int64) ([]byte, string, error) {
 	img := &image.NRGBA{Pix: rgba, Stride: rect.Width * 4, Rect: image.Rect(0, 0, rect.Width, rect.Height)}
 	var buf bytes.Buffer
 	if encErr := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, img); encErr == nil && int64(buf.Len()) <= maxBytes {
-		return buf.Bytes(), "image/png", rect, nil
+		return buf.Bytes(), "image/png", nil
 	}
 	buf.Reset()
 	if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); encErr != nil {
-		return nil, "", Rect{}, jobErr("io_error", "画像を変換できません")
+		return nil, "", jobErr("io_error", "画像を変換できません")
 	}
-	return buf.Bytes(), "image/jpeg", rect, nil
+	return buf.Bytes(), "image/jpeg", nil
 }
 
-// grabWindowBGRA は PrintWindow(できなければ画面からの BitBlt)で 32bit BGRA の画素を取る。
-func grabWindowBGRA(hwnd uintptr, rect Rect) ([]byte, error) {
-	w, h := rect.Width, rect.Height
+// captureSurface は画面と互換のメモリ DC に 32bit ビットマップを用意する。
+type captureSurface struct {
+	screenDC uintptr
+	memDC    uintptr
+	hbmp     uintptr
+	oldBmp   uintptr
+}
+
+func newCaptureSurface(rect Rect) (*captureSurface, error) {
 	screenDC, _, _ := pGetDC.Call(0)
 	if screenDC == 0 {
 		return nil, jobErr("io_error", "画面を取得できません")
 	}
-	defer pReleaseDC.Call(0, screenDC)
 	memDC, _, _ := pCreateCompatibleDC.Call(screenDC)
 	if memDC == 0 {
+		pReleaseDC.Call(0, screenDC)
 		return nil, jobErr("io_error", "描画領域を作れません")
 	}
-	defer pDeleteDC.Call(memDC)
-	hbmp, _, _ := pCreateCompatibleBitmap.Call(screenDC, uintptr(w), uintptr(h))
+	hbmp, _, _ := pCreateCompatibleBitmap.Call(screenDC, uintptr(rect.Width), uintptr(rect.Height))
 	if hbmp == 0 {
+		pDeleteDC.Call(memDC)
+		pReleaseDC.Call(0, screenDC)
 		return nil, jobErr("io_error", "ビットマップを作れません")
 	}
-	defer pDeleteObject.Call(hbmp)
 	old, _, _ := pSelectObject.Call(memDC, hbmp)
-	defer pSelectObject.Call(memDC, old)
+	return &captureSurface{screenDC: screenDC, memDC: memDC, hbmp: hbmp, oldBmp: old}, nil
+}
 
-	// 1) PrintWindow でウィンドウ自身に描かせる(重なりの影響を受けない)
-	ok, _, _ := pPrintWindow.Call(hwnd, memDC, 2 /*PW_RENDERFULLCONTENT*/)
-	if ok == 0 {
-		// 2) 失敗したら画面の該当位置から複写する
-		pBitBlt.Call(memDC, 0, 0, uintptr(w), uintptr(h), screenDC, uintptr(rect.X), uintptr(rect.Y), 0x00CC0020 /*SRCCOPY*/)
-	}
+func (s *captureSurface) close() {
+	pSelectObject.Call(s.memDC, s.oldBmp)
+	pDeleteObject.Call(s.hbmp)
+	pDeleteDC.Call(s.memDC)
+	pReleaseDC.Call(0, s.screenDC)
+}
+
+// pixels は描いた内容をトップダウンの 32bit RGBA で取り出す。
+func (s *captureSurface) pixels(w, h int) ([]byte, error) {
 	bmi := make([]byte, 40+16)
 	binary.LittleEndian.PutUint32(bmi[0:], 40)                   // biSize
 	binary.LittleEndian.PutUint32(bmi[4:], uint32(w))            // biWidth
@@ -267,7 +370,7 @@ func grabWindowBGRA(hwnd uintptr, rect Rect) ([]byte, error) {
 	binary.LittleEndian.PutUint16(bmi[14:], 32)                  // biBitCount
 	// biCompression=BI_RGB(0)
 	buf := make([]byte, w*h*4)
-	lines, _, _ := pGetDIBits.Call(memDC, hbmp, 0, uintptr(h), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&bmi[0])), 0)
+	lines, _, _ := pGetDIBits.Call(s.memDC, s.hbmp, 0, uintptr(h), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&bmi[0])), 0)
 	if lines == 0 {
 		return nil, jobErr("io_error", "画素を取得できません")
 	}
@@ -279,74 +382,41 @@ func grabWindowBGRA(hwnd uintptr, rect Rect) ([]byte, error) {
 	return buf, nil
 }
 
+// grabWindowBGRA は PrintWindow(できなければ画面からの BitBlt)で 32bit BGRA の画素を取る。
+func grabWindowBGRA(hwnd uintptr, rect Rect) ([]byte, error) {
+	w, h := rect.Width, rect.Height
+	s, err := newCaptureSurface(rect)
+	if err != nil {
+		return nil, err
+	}
+	defer s.close()
+
+	// 1) PrintWindow でウィンドウ自身に描かせる(重なりの影響を受けない)
+	ok, _, _ := pPrintWindow.Call(hwnd, s.memDC, 2 /*PW_RENDERFULLCONTENT*/)
+	if ok == 0 {
+		// 2) 失敗したら画面の該当位置から複写する
+		pBitBlt.Call(s.memDC, 0, 0, uintptr(w), uintptr(h), s.screenDC, uintptr(rect.X), uintptr(rect.Y), 0x00CC0020 /*SRCCOPY*/)
+	}
+	return s.pixels(w, h)
+}
+
+// grabScreenBGRA は画面全体の指定矩形を BitBlt で複写して 32bit BGRA の画素を取る。
+func grabScreenBGRA(rect Rect) ([]byte, error) {
+	w, h := rect.Width, rect.Height
+	s, err := newCaptureSurface(rect)
+	if err != nil {
+		return nil, err
+	}
+	defer s.close()
+	r, _, _ := pBitBlt.Call(s.memDC, 0, 0, uintptr(w), uintptr(h), s.screenDC, uintptr(rect.X), uintptr(rect.Y), 0x00CC0020 /*SRCCOPY*/)
+	if r == 0 {
+		return nil, jobErr("io_error", "画面を複写できません")
+	}
+	return s.pixels(w, h)
+}
+
 // ---- 入力 ----
-
-const (
-	inputMouse    = 0
-	inputKeyboard = 1
-
-	mouseMove       = 0x0001
-	mouseLeftDown   = 0x0002
-	mouseLeftUp     = 0x0004
-	mouseRightDown  = 0x0008
-	mouseRightUp    = 0x0010
-	mouseMiddleDown = 0x0020
-	mouseMiddleUp   = 0x0040
-	mouseWheel      = 0x0800
-	mouseHWheel     = 0x01000
-
-	keyUnicode = 0x0004
-	keyUp      = 0x0002
-)
-
-type winMOUSEINPUT struct {
-	Dx        int32
-	Dy        int32
-	MouseData uint32
-	Flags     uint32
-	Time      uint32
-	_         uint32
-	ExtraInfo uintptr
-}
-
-type winKEYBDINPUT struct {
-	Vk        uint16
-	Scan      uint16
-	Flags     uint32
-	Time      uint32
-	_         uint32
-	ExtraInfo uintptr
-}
-
-type winINPUT struct {
-	Type uint32
-	_    uint32
-	Data [40]byte // MOUSEINPUT(32) / KEYBDINPUT(24) を収める。Windows の sizeof(INPUT)=40
-}
-
-func mouseInput(flags uint32, dx, dy int32, data uint32) winINPUT {
-	var in winINPUT
-	in.Type = inputMouse
-	mi := (*winMOUSEINPUT)(unsafe.Pointer(&in.Data[0]))
-	*mi = winMOUSEINPUT{Dx: dx, Dy: dy, MouseData: data, Flags: flags}
-	return in
-}
-
-func keyInput(vk uint16, flags uint32) winINPUT {
-	var in winINPUT
-	in.Type = inputKeyboard
-	ki := (*winKEYBDINPUT)(unsafe.Pointer(&in.Data[0]))
-	*ki = winKEYBDINPUT{Vk: vk, Scan: 0, Flags: flags}
-	return in
-}
-
-func keyUnicodeInput(unit uint16, flags uint32) winINPUT {
-	var in winINPUT
-	in.Type = inputKeyboard
-	ki := (*winKEYBDINPUT)(unsafe.Pointer(&in.Data[0]))
-	*ki = winKEYBDINPUT{Scan: unit, Flags: keyUnicode | flags}
-	return in
-}
+// (INPUT / MOUSEINPUT / KEYBDINPUT の構造体と各入力の組み立ては input_types.go)
 
 func sendInputs(list []winINPUT) error {
 	if len(list) == 0 {
@@ -452,32 +522,116 @@ func (winBackend) Input(op InputOp, rect Rect) error {
 
 // ---- 重なり判定 ----
 
+// rootWindow は hwnd のトップレベル祖先 (無ければ自分) を返す。
+func rootWindow(hwnd uintptr) uintptr {
+	if r, _, _ := pGetAncestor.Call(hwnd, 2 /*GA_ROOT*/); r != 0 {
+		return r
+	}
+	return hwnd
+}
+
+func windowClassName(hwnd uintptr) string {
+	buf := make([]uint16, 256)
+	n, _, _ := pGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 {
+		return ""
+	}
+	return windows.UTF16ToString(buf[:n])
+}
+
+// isIgnorableOverlay は「重なり」とみなさない補助ウィンドウかを返す。
+// 透明・クリック透過・クローク済み・入力用のオーバーレイ (TextInputHost.exe)・デスクトップが対象。
+// WindowFromPoint や Z 順の列挙はこうした見えない窓も返すことがあるため、ここで除く。
+func isIgnorableOverlay(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return true
+	}
+	// DWM がクローク (非表示扱い) しているか
+	var cloaked uint32
+	if hr, _, _ := pDwmGetWindowAttribute.Call(hwnd, 14 /*DWMWA_CLOAKED*/, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked)); hr == 0 && cloaked != 0 {
+		return true
+	}
+	ex, _, _ := pGetWindowLongPtrW.Call(hwnd, ^uintptr(19) /*GWL_EXSTYLE = -20*/)
+	if ex&0x00000020 /*WS_EX_TRANSPARENT*/ != 0 {
+		return true
+	}
+	if ex&0x00080000 /*WS_EX_LAYERED*/ != 0 {
+		var key, flags uint32
+		var alpha byte
+		if ok, _, _ := pGetLayeredWindowAttributes.Call(hwnd, uintptr(unsafe.Pointer(&key)), uintptr(unsafe.Pointer(&alpha)), uintptr(unsafe.Pointer(&flags))); ok != 0 {
+			if flags&0x00000002 /*LWA_ALPHA*/ != 0 && alpha == 0 {
+				return true
+			}
+		}
+	}
+	switch windowClassName(hwnd) {
+	case "Progman", "WorkerW": // デスクトップ
+		return true
+	}
+	var pid uint32
+	pGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid != 0 {
+		if proc, _ := processInfo(pid); strings.EqualFold(proc, "TextInputHost.exe") {
+			return true
+		}
+	}
+	return false
+}
+
+// pointHit は「その点を実際に覆っている一番上のトップレベルウィンドウ」を Z 順に探すための状態。
+type pointHit struct {
+	pt         wPOINT
+	targetRoot uintptr
+	hitRoot    uintptr
+	done       bool
+}
+
+var (
+	hitMu    sync.Mutex
+	hitState pointHit
+	hitCB    = syscall.NewCallback(func(hwnd uintptr, lparam uintptr) uintptr {
+		if hitState.done {
+			return 0
+		}
+		if v, _, _ := pIsWindowVisible.Call(hwnd); v == 0 {
+			return 1
+		}
+		if isIconic(hwnd) {
+			return 1
+		}
+		if isIgnorableOverlay(hwnd) {
+			return 1
+		}
+		rect, ok := windowRect(hwnd)
+		if !ok || rect.Width <= 0 || rect.Height <= 0 {
+			return 1
+		}
+		x, y := int(hitState.pt.X), int(hitState.pt.Y)
+		if x < rect.X || x >= rect.X+rect.Width || y < rect.Y || y >= rect.Y+rect.Height {
+			return 1
+		}
+		// この点を含む、見えるトップレベルウィンドウが一番上に見つかった
+		hitState.done = true
+		hitState.hitRoot = hwnd
+		return 0
+	})
+)
+
+// Obscured は画面上の点が、そのウィンドウとは別のウィンドウに覆われているかを返す。
+// WindowFromPoint は子ウィンドウや透明なオーバーレイも返して誤判定するため、
+// トップレベルウィンドウを Z 順 (上から下) に列挙し、透明・クローク済みを除いた
+// 「見える一番上のウィンドウ」が対象と同じトップレベルかを調べる。
 func (winBackend) Obscured(windowID string, screen Point) bool {
 	hwnd, ok := hwndFromID(windowID)
 	if !ok {
 		return true // 無ければ操作できない
 	}
-	pt := wPOINT{X: int32(screen.X), Y: int32(screen.Y)}
-	top, _, _ := pWindowFromPoint.Call(uintptr(unsafe.Pointer(&pt)))
-	if top == 0 {
-		return true
-	}
-	if top == hwnd {
-		return false
-	}
-	if c, _, _ := pIsChild.Call(hwnd, top); c != 0 {
-		return false
-	}
-	if root, _, _ := pGetAncestor.Call(top, 2 /*GA_ROOT*/); root == hwnd {
-		return false
-	}
-	// 同じトップレベルウィンドウ(ポップアップなど)は許可する
-	if r1, _, _ := pGetAncestor.Call(top, 2); r1 != 0 {
-		if r2, _, _ := pGetAncestor.Call(hwnd, 2); r1 == r2 {
-			return false
-		}
-	}
-	return true
+	targetRoot := rootWindow(hwnd)
+	hitMu.Lock()
+	defer hitMu.Unlock()
+	hitState = pointHit{pt: wPOINT{X: int32(screen.X), Y: int32(screen.Y)}, targetRoot: targetRoot}
+	pEnumWindows.Call(hitCB, 0)
+	return hitMeansObscured(targetRoot, hitState.hitRoot, hitState.done)
 }
 
 // ---- ウィンドウ操作 ----

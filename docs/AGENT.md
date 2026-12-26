@@ -11,11 +11,24 @@
    終わりは state = succeeded / failed / cancelled / unknown。
 4. 直接転送(file_push / file_pull)は、ジョブに紐づいた本文のエンドポイントで生のバイト列を流す(下記)。
 
+## 画面全体の撮影
+`screenshot` の `window_id` には、ウィンドウの ID のほかに画面全体の指定が使える。
+
+| window_id | 撮る範囲 |
+|---|---|
+| `screen` | 主モニタ全体 (GetDC(0) + BitBlt) |
+| `screen:all` | 全モニタをあわせた仮想デスクトップ (SM_XVIRTUALSCREEN ほか) |
+| `monitor:<n>` | n 番目のモニタ (0 から。範囲外は `not_found`、番号でなければ `bad_args`) |
+
+- 返す Capture (`capture_id`, `rect`, `mime_type`, PNG/JPEG) はウィンドウ撮影と同じ。`rect` は仮想デスクトップ座標 (主モニタの左上が 0,0。左・上のモニタは負の座標)。上限は 16384x16384 かつ 64M 画素。
+- `secure_desktop` (UAC の確認画面・ロック画面) のときは、どの撮影指定でも拒否する。
+- 画面全体の撮影は見るだけ。入力 (`input` / `window_state`) には使えない (`bad_args`)。
+
 ## kind と args、成功時の stdout
 | kind | args | stdout(JSON) |
 |---|---|---|
 | windows | なし | Window の配列 |
-| screenshot | window_id | Capture |
+| screenshot | window_id (ウィンドウID、または画面全体: screen / screen:all / monitor:0) | Capture |
 | input | window_id, capture_id と Input の各項目 | {} |
 | window_state | window_id, action, x?, y?, width?, height? | {} |
 | command | command, cwd, elevated | 生の出力(JSONでなくてよい) |
@@ -62,10 +75,14 @@ JSON に base64 で載せず、生のバイト列をストリームで流す。�
   末尾のドット・空白、代替データストリーム(`:`)、ワイルドカード、制御文字、`.`/`..` は最初から拒否する。
 - file_write の if_match が空なら新規作成だけ。あれば今の sha256 と一致するときだけ上書き(一時ファイル + 置換)。
 - file_delete は空でないフォルダを削除しない(子に拒否があり得る)。
-- elevated=false は通常権限。サインイン中のシェル(explorer.exe)のトークンで起動し(CreateProcessWithTokenW)、
-  取れなければ失敗にし、絶対に昇格しない。elevated=true だけ管理者権限で動かす。
+- elevated=false は通常権限。エージェント自身が通常権限で動いているときは、そのまま同じトークンで起動する。
+  エージェントが管理者権限で動いているときだけ、サインイン中のシェル(explorer.exe)のトークンを複製して
+  通常権限で起動する(CreateProcessWithTokenW)。取れなければ失敗にし(elevation_failed)、絶対に昇格しない。
+  elevated=true はエージェント自身の管理者トークンで起動する(エージェントが通常権限なら elevation_failed)。
 - コマンドは Job Object に入れ、タイムアウト・中止で子プロセスごと止める。
 - 手元で停止されたら heartbeat の stopped を true にする。heartbeat の応答が stopped なら画面操作をやめる。
 - 撮影は縮小せず、capture_id を返す。移動・リサイズ・終了後の input は 409 stale_capture。
   別ウィンドウが重なる点は 409 obscured、UAC確認画面・ロック画面は 423 secure_desktop。
+  obscured は、その点を含む一番上の「見える」トップレベルウィンドウが対象と同じトップレベルかどうかで決める。
+  透明・クリック透過・クローク済みの補助ウィンドウ(TextInputHost.exe やデスクトップ)は重なりとみなさない。
 - 端末トークンは DPAPI(CRYPTPROTECT_LOCAL_MACHINE)で暗号化して保存し、ログにもエラーにも出さない。

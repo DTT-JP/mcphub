@@ -23,10 +23,18 @@ var (
 	pProcessIdToSessionId    = modKernel32.NewProc("ProcessIdToSessionId")
 )
 
+// processElevated は、このエージェント自身が管理者権限(昇格済み)で動いているかを返す。
+func processElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
 // Command はコマンドを cmd.exe /D /S /C で実行する。
-//   - elevated=false: サインイン中のシェル(explorer.exe)のトークンで起動する。取れなければ昇格せず失敗。
-//   - elevated=true: エージェント自身(管理者)の権限で起動する。
+//   - elevated=false かつ エージェントが通常権限: そのまま(同じ通常権限のトークンで)起動する。
+//   - elevated=false かつ エージェントが管理者権限: サインイン中のシェル(explorer.exe)のトークンを複製して通常権限で起動する。
+//     取れなければ昇格せず失敗 (elevation_failed)。
+//   - elevated=true: エージェント自身の管理者トークンで起動する。エージェントが通常権限なら失敗 (elevation_failed)。
 //
+// どれも「通常権限の要求で管理者権限に上げる」ことはしない。
 // どちらも Job Object に入れて、終了・タイムアウト・中止のときに子プロセスごと止める。
 func (winBackend) Command(ctx context.Context, req CommandReq, emit func(string, []byte)) (int, error) {
 	comspec, _ := windows.Getenv("COMSPEC")
@@ -81,34 +89,40 @@ func (winBackend) Command(ctx context.Context, req CommandReq, emit func(string,
 		windows.CloseHandle(nul)
 	}
 
-	if req.Elevated {
-		// 管理者権限(エージェント自身のトークン)
+	launchFail := func(code, msg string) (int, error) {
+		closeChildEnds()
+		windows.CloseHandle(outR)
+		windows.CloseHandle(errR)
+		return -1, jobErr(code, msg)
+	}
+	agentElevated := processElevated()
+	switch {
+	case req.Elevated && !agentElevated:
+		// エージェント自体が通常権限なので、管理者権限では起動できない (昇格はしない)
+		return launchFail("elevation_failed", "PC側のエージェントが管理者権限で動いていないため、管理者権限では実行できません")
+	case req.Elevated || !agentElevated:
+		// エージェント自身のトークンでそのまま起動する。
+		//   - elevated=true: エージェントは昇格済み → 管理者権限の子プロセスになる
+		//   - elevated=false で エージェントが通常権限 → 同じ通常権限の子プロセスになる
+		//     (explorer.exe のトークン複製 + CreateProcessWithTokenW は通常権限では特権が足りず失敗するため使わない)
 		if err := windows.CreateProcess(appUTF16, &cmdLineUTF16[0], nil, nil, true, flags, nil, cwdUTF16, &si, &pi); err != nil {
-			closeChildEnds()
-			windows.CloseHandle(outR)
-			windows.CloseHandle(errR)
-			return -1, jobErr("command_failed", "管理者権限で起動できませんでした")
+			if req.Elevated {
+				return launchFail("command_failed", "管理者権限で起動できませんでした")
+			}
+			return launchFail("command_failed", "コマンドを起動できませんでした")
 		}
-	} else {
+	default:
+		// エージェントが管理者権限で動いていて elevated=false → explorer.exe のトークンを複製して通常権限で起動
 		tok, err := shellToken()
 		if err != nil {
-			closeChildEnds()
-			windows.CloseHandle(outR)
-			windows.CloseHandle(errR)
-			return -1, jobErr("elevation_failed", "通常権限のトークンを取得できませんでした(昇格はしません)")
+			return launchFail("elevation_failed", "通常権限のトークンを取得できませんでした(昇格はしません)")
 		}
 		defer tok.Close()
-		var errCode uintptr
 		r, _, _ := pCreateProcessWithTokenW.Call(uintptr(tok), 1 /*LOGON_WITH_PROFILE*/, uintptr(unsafe.Pointer(appUTF16)),
 			uintptr(unsafe.Pointer(&cmdLineUTF16[0])), uintptr(flags), 0, uintptr(unsafe.Pointer(cwdUTF16)),
 			uintptr(unsafe.Pointer(&si)), uintptr(unsafe.Pointer(&pi)))
 		if r == 0 {
-			errCode = 1
-			_ = errCode
-			closeChildEnds()
-			windows.CloseHandle(outR)
-			windows.CloseHandle(errR)
-			return -1, jobErr("elevation_failed", "通常権限で起動できませんでした(昇格はしません)")
+			return launchFail("elevation_failed", "通常権限で起動できませんでした(昇格はしません)")
 		}
 	}
 	closeChildEnds()

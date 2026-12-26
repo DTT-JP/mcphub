@@ -15,6 +15,8 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-inst
 - 設定変更 `… | sudo bash -s -- configure` / 更新 `… -- upgrade` / 状態 `… -- status` /
   登録コード `… -- bootstrap` / アンインストール `… -- uninstall` (設定とデータも消すなら `… -- uninstall --purge`)
 - アンインストーラー単体: `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-uninstall.sh | sudo bash`
+- 更新ツール単体: `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-update.sh | sudo bash`
+  (版の比較・SHA-256 照合・バックアップ・起動しなければ自動で元に戻す。`--check` で確認だけ)
 - 表示された登録コードで、自分のPCから `hubctl register https://hub.example.com <登録コード> my-pc`。
 
 **② Windows エージェント (PC)** — Release の **`mcphub-agent-setup.exe`** をダウンロードしてダブルクリックするだけ:
@@ -23,6 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-inst
 2. 最後の画面で「端末の登録 (ペアリング) を今すぐ始める」にチェックが入ったまま「完了」→ 8文字のコードを表示
 3. Hub に登録済みの端末から承認: `hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'`
 
+更新はスタートメニューの「MCP Hub Agent」→「MCP Hub Agent を更新」(`update.ps1`: 版の比較・SHA-256 照合・バックアップ・起動しなければ自動で元に戻す。`config.json`/`token.dat` は保持)。
 アンインストールは Windows の「設定 > アプリ」から (トークンと設定を消すか聞かれます)。
 
 ## まず読むもの
@@ -59,6 +62,9 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64
 ```
 
 ## 今回の追加分(概要)
+- Hub の一括インストーラー/設定/更新/アンインストール (`scripts/hub-install.sh`・`hub-update.sh`・`hub-uninstall.sh`)
+- Windows 用 GUI インストーラー `mcphub-agent-setup.exe` (Inno Setup。管理者権限・インストール先選択・URL/PC名入力・ペアリング・アンインストーラー) と更新ツール `update.ps1`
+- 画面全体のスクリーンショット (`screenshot` の `window_id` に `screen` / `screen:all` / `monitor:<n>`。UAC/ロック画面では従来どおり拒否)
 - MCP `subscriptions/listen`(2026-07-28 準拠の SSE 購読。keepalive・同時接続上限・権限付き通知)
 - OAuth Client ID Metadata Documents(CIMD。SSRF 対策つき)
 - 共有ファイル ⇔ PC の直接転送(`file_push` / `file_pull`、`/agent/v1/jobs/{id}/content` でストリーム)

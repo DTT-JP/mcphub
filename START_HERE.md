@@ -36,6 +36,15 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-inst
   curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-uninstall.sh | sudo bash
   ```
 
+- 更新ツール単体 (今の版と latest Release を比べて更新。SHA-256 照合つき、起動しなければ自動で元に戻す):
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-update.sh | sudo bash
+  # 確認だけ: ... | sudo bash -s -- --check    版を指定: ... | sudo bash -s -- --version v0.1.1
+  ```
+
+  設定 (`/etc/mcphub/hub.toml`, `/etc/mcphub/env`) とデータ (`/var/lib/mcphub`) には触りません。
+
 ### ② Windows エージェント (PC)
 
 1. Release ページ (https://github.com/DTT-JP/mcphub/releases/latest) から **`mcphub-agent-setup.exe`** をダウンロードしてダブルクリック。
@@ -50,6 +59,10 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-inst
    ```
 
    承認されると、エージェントがそのまま起動します (通知領域にアイコン)。
+- **更新**は、スタートメニューの「MCP Hub Agent」→ **「MCP Hub Agent を更新」** をクリックするだけ
+  (または管理者 PowerShell で `powershell -ExecutionPolicy Bypass -File "C:\Program Files\MCPHubAgent\update.ps1"`)。
+  最新リリースと比べて、SHA-256 を確認してから入れ替え、起動しなければ自動で元に戻します。
+  `-Check` で確認だけ、`-Version v0.1.1` で版の指定もできます。`config.json` と `token.dat` はそのまま残ります。
 - アンインストールは Windows の「設定 > アプリ」(またはコントロールパネルの「プログラムと機能」) から。
   保存された端末トークン (`token.dat`) と設定 (`config.json`) を残すか消すか聞かれます。
 
@@ -72,8 +85,8 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-inst
 | `cmd/hubctl` | 操作クライアント(持ち主用 CLI)のソース |
 | `cmd/mcphub-agent` | Windows エージェントのソース |
 | `internal/hub` | Hub の処理(認証・権限・呼び出し・メール・共有ファイル・MCP・OAuth 等) |
-| `deploy/` | systemd ユニット、Windows のインストーラー(`deploy/windows/`: Inno Setup の `.iss`・`install.ps1`・`uninstall.ps1`・`pair.ps1`) |
-| `scripts/` | Hub の一括インストーラー (`hub-install.sh`) とアンインストーラー (`hub-uninstall.sh`) |
+| `deploy/` | systemd ユニット、Windows のインストーラー(`deploy/windows/`: Inno Setup の `.iss`・`install.ps1`・`uninstall.ps1`・`pair.ps1`・`update.ps1`) |
+| `scripts/` | Hub の一括インストーラー (`hub-install.sh`)・アンインストーラー (`hub-uninstall.sh`)・更新ツール (`hub-update.sh`) |
 | `dist/` | **ビルド済みバイナリ**と `SHA256SUMS.txt` |
 | `current/` | 初期の参考コード(互換性なし・動かさなくてよい) |
 

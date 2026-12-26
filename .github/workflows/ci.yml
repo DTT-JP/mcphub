@@ -33,14 +33,16 @@ jobs:
 
       - name: Installer scripts syntax check (bash -n)
         run: |
-          bash -n scripts/hub-install.sh
-          bash -n scripts/hub-uninstall.sh
-          echo "bash -n OK"
+          set -euo pipefail
+          for f in scripts/*.sh; do
+            bash -n "$f"
+            echo "bash -n OK: $f"
+          done
 
       - name: Installer scripts lint (shellcheck, if available)
         run: |
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -s bash scripts/hub-install.sh scripts/hub-uninstall.sh
+            shellcheck -s bash scripts/*.sh
             echo "shellcheck OK"
           else
             echo "shellcheck はこのランナーにありません。スキップします。"
@@ -182,8 +184,10 @@ jobs:
           cp dist/installer/mcphub-agent-setup.exe release/mcphub-agent-setup.exe
           cp scripts/hub-install.sh release/hub-install.sh
           cp scripts/hub-uninstall.sh release/hub-uninstall.sh
-          chmod +x release/hub-install.sh release/hub-uninstall.sh
-          (cd release && sha256sum mcphub hubctl hubctl.exe mcphub-agent.exe mcphub-agent-setup.exe hub-install.sh hub-uninstall.sh > SHA256SUMS.txt)
+          cp scripts/hub-update.sh release/hub-update.sh
+          cp deploy/windows/update.ps1 release/update.ps1
+          chmod +x release/hub-install.sh release/hub-uninstall.sh release/hub-update.sh
+          (cd release && sha256sum mcphub hubctl hubctl.exe mcphub-agent.exe mcphub-agent-setup.exe hub-install.sh hub-uninstall.sh hub-update.sh update.ps1 > SHA256SUMS.txt)
           (cd release && sha256sum -c SHA256SUMS.txt)
           ls -l release
           cat release/SHA256SUMS.txt
@@ -200,4 +204,6 @@ jobs:
             release/mcphub-agent-setup.exe
             release/hub-install.sh
             release/hub-uninstall.sh
+            release/hub-update.sh
+            release/update.ps1
             release/SHA256SUMS.txt
