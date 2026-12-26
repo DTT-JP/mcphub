@@ -66,3 +66,46 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download binaries artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mcphub-binaries
+          path: dist
+
+      - name: Verify artifact checksums
+        run: |
+          set -euo pipefail
+          find dist -type f -exec ls -l {} +
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Stage release assets
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp dist/linux-amd64/mcphub release/mcphub
+          cp dist/linux-amd64/hubctl release/hubctl
+          cp dist/windows-amd64/hubctl.exe release/hubctl.exe
+          cp dist/windows-amd64/mcphub-agent.exe release/mcphub-agent.exe
+          (cd release && sha256sum mcphub hubctl hubctl.exe mcphub-agent.exe > SHA256SUMS.txt)
+          ls -l release
+          cat release/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release/mcphub
+            release/hubctl
+            release/hubctl.exe
+            release/mcphub-agent.exe
+            release/SHA256SUMS.txt
