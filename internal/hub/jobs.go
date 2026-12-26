@@ -1,0 +1,589 @@
+// PCの操作。すべて「仕事」にしてエージェントへ渡す。取り決めは docs/AGENT.md。
+package hub
+
+import (
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	eventPattern = "POST /agent/v1/jobs/{id}/events"
+	putPattern   = "PUT /api/v1/devices/{id}/files"
+)
+
+type agentState struct {
+	seen    time.Time
+	stopped bool
+	info    map[string]any
+}
+
+type jobArgs struct {
+	Access  []Access       `json:"access"`
+	Args    map[string]any `json:"args"`
+	Timeout int64          `json:"timeout_sec"`
+}
+
+// signal は仕事が変わったことを、待っている要求に知らせる。
+func (h *Hub) signal() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	close(h.changed)
+	h.changed = make(chan struct{})
+}
+
+func (h *Hub) wait() <-chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.changed
+}
+
+func (h *Hub) agent(device string) (online, stopped bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	a := h.agents[device]
+	return a != nil && h.now().Sub(a.seen) <= h.seconds("agent_offline_stop_sec"), a != nil && a.stopped
+}
+
+// sweepJobs は届かなかった仕事と、結果が分からなくなった仕事を閉じる。unknownは再実行しない。
+func (h *Hub) sweepJobs() {
+	h.sweepApprovals()
+	now := h.now().Unix()
+	type pair struct{ id, requester string }
+	collect := func(q string, args ...any) []pair {
+		rows, err := h.db.Query(q, args...)
+		if err != nil {
+			return nil
+		}
+		defer rows.Close()
+		var out []pair
+		for rows.Next() {
+			var p pair
+			if rows.Scan(&p.id, &p.requester) == nil {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	for _, p := range collect(`SELECT id,requester_id FROM jobs WHERE state='queued' AND updated_at<=?`, now-h.setting("job_queue_expire_sec")) {
+		h.db.Exec(`UPDATE jobs SET state='cancelled',args='{}',updated_at=? WHERE id=? AND state='queued'`, now, p.id)
+		h.onTerminalTransfer(p.id)
+		h.emit(resJobsPfx+p.id, p.requester)
+	}
+	for _, p := range collect(`SELECT id,requester_id FROM jobs WHERE state='running' AND deadline<=?`, now) {
+		h.db.Exec(`UPDATE jobs SET state='unknown',updated_at=? WHERE id=? AND state='running'`, now, p.id)
+		h.onTerminalTransfer(p.id)
+		h.emit(resJobsPfx+p.id, p.requester)
+	}
+	h.db.Exec(`UPDATE jobs SET args='{}' WHERE state='cancelled' AND args<>'{}'`)
+}
+
+// submit は権限とPCの状態を確認して仕事を作る。state は queued か awaiting_approval。
+func (h *Hub) submit(s *session, device, kind, summary string, args map[string]any, timeout int64, access ...Access) (id, state, approval string, e *apiError) {
+	h.sweepJobs()
+	ok, need := h.evaluate(s.Principal, "", true, access...)
+	if !ok {
+		return "", "", "", errForbid
+	}
+	online, stopped := h.agent(device)
+	switch {
+	case stopped:
+		return "", "", "", fail(423, "device_stopped", "PC側で停止されています")
+	case !online:
+		return "", "", "", fail(503, "device_offline", "PCが接続されていません")
+	}
+	id, state = randString(16), "queued"
+	if len(need) > 0 {
+		state = "awaiting_approval"
+	}
+	body, err := json.Marshal(jobArgs{access, args, timeout})
+	now := h.now().Unix()
+	if err == nil {
+		_, err = h.db.Exec(`INSERT INTO jobs(id,device_id,requester_id,kind,args,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+			id, device, s.ID, kind, string(body), state, now, now)
+	}
+	if err == nil && len(need) > 0 {
+		path, _ := cleanPath(access[0].Path)
+		approval, err = h.requestApproval(s.ID, pending{Permission: strings.Join(need, ","), Device: device, Path: path, Job: id, Summary: summary})
+	}
+	if err != nil {
+		return "", "", "", errInternal
+	}
+	h.audit(s.ID, "job."+kind, id, true, "") // コマンドや入力文字は残さない
+	h.signal()
+	return id, state, approval, nil
+}
+
+// run はすぐ終わる操作を待って、エージェントの結果(JSON)をそのまま返す。
+func (h *Hub) run(r *http.Request, s *session, device, kind, summary string, args map[string]any, access Access) (int, any, *apiError) {
+	wait := h.setting("agent_request_timeout_sec")
+	id, state, approval, e := h.submit(s, device, kind, summary, args, wait, access)
+	if e != nil {
+		return 0, nil, e
+	}
+	if state == "awaiting_approval" {
+		return 202, map[string]any{"job_id": id, "approval_id": approval, "state": state}, nil
+	}
+	timer := time.NewTimer(time.Duration(wait) * time.Second)
+	defer timer.Stop()
+	for {
+		changed := h.wait()
+		var st string
+		if h.db.QueryRow(`SELECT state FROM jobs WHERE id=?`, id).Scan(&st) != nil {
+			return 0, nil, errInternal
+		}
+		switch st {
+		case "succeeded":
+			out := h.output(id, "stdout")
+			if !json.Valid(out) {
+				return 0, nil, fail(502, "agent_error", "PCの応答が不正です")
+			}
+			h.db.Exec(`DELETE FROM job_output WHERE job_id=?`, id) // ファイル内容や画面は残さない
+			return 200, json.RawMessage(out), nil
+		case "failed", "cancelled", "unknown":
+			return 0, nil, agentError(h.output(id, "stderr"), st)
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+			return 202, map[string]any{"job_id": id, "state": st}, nil
+		case <-r.Context().Done():
+			return 202, map[string]any{"job_id": id, "state": st}, nil
+		}
+	}
+}
+
+func agentError(raw []byte, state string) *apiError {
+	var in struct{ Code, Message string }
+	json.Unmarshal(raw, &in)
+	status := map[string]int{"stale_capture": 409, "obscured": 409, "conflict": 409, "path_mismatch": 409,
+		"not_found": 404, "too_large": 413, "secure_desktop": 423, "bad_args": 400, "stopped": 423,
+		"offline": 503, "permission_denied": 403, "elevation_failed": 502, "command_failed": 502,
+		"timeout": 504, "cancelled": 409, "io_error": 502, "unsupported": 501}[in.Code]
+	if status == 0 {
+		return fail(502, "agent_error", "PCの操作が完了しませんでした("+state+") "+in.Message)
+	}
+	return fail(status, in.Code, in.Message)
+}
+
+func (h *Hub) output(job, stream string) []byte {
+	rows, err := h.db.Query(`SELECT data FROM job_output WHERE job_id=? AND stream=? ORDER BY seq`, job, stream)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []byte
+	for rows.Next() {
+		var b []byte
+		if rows.Scan(&b) != nil {
+			return nil
+		}
+		out = append(out, b...)
+	}
+	return out
+}
+
+// ---- 利用者側 ----
+
+func (h *Hub) listWindows(r *http.Request, s *session) (int, any, *apiError) {
+	dev, e := h.visibleDevice(r, s)
+	if e != nil {
+		return 0, nil, e
+	}
+	return h.run(r, s, dev, "windows", "ウィンドウ一覧", nil, Access{Permission: "screen.view", DeviceID: dev})
+}
+
+func (h *Hub) screenshot(r *http.Request, s *session) (int, any, *apiError) {
+	dev, e := h.visibleDevice(r, s)
+	if e != nil {
+		return 0, nil, e
+	}
+	return h.run(r, s, dev, "screenshot", "ウィンドウの撮影", map[string]any{"window_id": r.PathValue("window_id")},
+		Access{Permission: "screen.view", DeviceID: dev})
+}
+
+func (h *Hub) windowOp(kind string, actions []string) handler {
+	return func(r *http.Request, s *session) (int, any, *apiError) {
+		dev, e := h.visibleDevice(r, s)
+		if e != nil {
+			return 0, nil, e
+		}
+		var in map[string]any
+		if e := decode(r, &in); e != nil {
+			return 0, nil, e
+		}
+		action, _ := in["action"].(string)
+		if !slices.Contains(actions, action) {
+			return 0, nil, errBad
+		}
+		if kind == "input" {
+			c, ok := in["capture_id"].(string)
+			if !ok || c == "" || len(c) > 128 {
+				return 0, nil, errBad
+			}
+		}
+		if w := r.PathValue("window_id"); w == "" || len(w) > 128 {
+			return 0, nil, errBad
+		}
+		in["window_id"] = r.PathValue("window_id")
+		return h.run(r, s, dev, kind, "ウィンドウ操作: "+action, in, Access{Permission: "input.control", DeviceID: dev})
+	}
+}
+
+func (h *Hub) createJob(r *http.Request, s *session) (int, any, *apiError) {
+	dev, e := h.visibleDevice(r, s)
+	if e != nil {
+		return 0, nil, e
+	}
+	var in struct {
+		Command, Cwd string
+		Elevated     bool
+		Timeout      int64 `json:"timeout_sec"`
+	}
+	if e := decode(r, &in); e != nil {
+		return 0, nil, e
+	}
+	if in.Timeout == 0 {
+		in.Timeout = min(h.setting("job_timeout_default_sec"), h.setting("job_timeout_max_sec"))
+	}
+	if in.Command == "" || len(in.Command) > 32768 || len(in.Cwd) > 4096 ||
+		in.Timeout < 0 || in.Timeout > h.setting("job_timeout_max_sec") {
+		return 0, nil, errBad
+	}
+	access := []Access{{Permission: "cmd.run", DeviceID: dev}}
+	summary := "コマンド: " + in.Command
+	if in.Elevated {
+		access = append(access, Access{Permission: "cmd.admin", DeviceID: dev})
+		summary = "管理者コマンド: " + in.Command
+	}
+	id, state, approval, e := h.submit(s, dev, "command", summary,
+		map[string]any{"command": in.Command, "cwd": in.Cwd, "elevated": in.Elevated}, in.Timeout, access...)
+	if e != nil {
+		return 0, nil, e
+	}
+	return 202, map[string]any{"job_id": id, "state": state, "approval_id": approval}, nil
+}
+
+var windowsPath = regexp.MustCompile(`^[A-Za-z]:/`)
+
+// reservedWindowsName は CON/PRN/AUX/NUL/COM1..9/LPT1..9 と、その拡張子付きを見つける。
+func reservedWindowsName(seg string) bool {
+	base := seg
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	base = strings.ToUpper(strings.TrimRight(base, " "))
+	switch base {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	return len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && base[3] >= '1' && base[3] <= '9'
+}
+
+// devicePath は別の書き方で権限を回り込めないパスだけを通す。
+// リンクと短い名前はHubでは分からないので、エージェントが実パスと照合する。
+func devicePath(p string) (string, bool) {
+	p, ok := cleanPath(p)
+	if !ok || len(p) > 4096 || !windowsPath.MatchString(p+"/") || strings.Contains(p[2:], ":") {
+		return "", false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") || strings.ContainsAny(seg, "*?\"<>|\x00") ||
+			reservedWindowsName(seg) || strings.IndexFunc(seg, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+			return "", false
+		}
+	}
+	return p, true
+}
+
+func (h *Hub) deviceFile(permission, kind string) handler {
+	return func(r *http.Request, s *session) (int, any, *apiError) {
+		dev, e := h.visibleDevice(r, s)
+		if e != nil {
+			return 0, nil, e
+		}
+		path, ok := devicePath(r.URL.Query().Get("path"))
+		if !ok {
+			return 0, nil, errBad
+		}
+		args := map[string]any{"path": path}
+		if kind == "file_read" {
+			args["max_bytes"] = h.setting("device_file_max_bytes")
+		}
+		if kind == "file_write" {
+			body, e := readBody(r)
+			if e != nil || int64(len(body)) > h.setting("device_file_max_bytes") {
+				return 0, nil, fail(413, "too_large", "大きすぎます")
+			}
+			ifMatch := strings.ToLower(strings.Trim(strings.TrimSpace(r.Header.Get("If-Match")), `"`))
+			if ifMatch != "" && !validSHA(ifMatch) {
+				return 0, nil, errBad // 空(新規のみ)か64桁のSHA-256だけ
+			}
+			args["data"] = base64.StdEncoding.EncodeToString(body)
+			args["if_match"] = ifMatch
+		}
+		return h.run(r, s, dev, kind, kind+": "+path, args, Access{Permission: permission, DeviceID: dev, Path: path})
+	}
+}
+
+// ownJob は依頼した本人と持ち主にだけ見せる。
+func (h *Hub) ownJob(id string, s *session) (device, state string, e *apiError) {
+	var requester string
+	err := h.db.QueryRow(`SELECT requester_id,device_id,state FROM jobs WHERE id=?`, id).Scan(&requester, &device, &state)
+	if err != nil || (requester != s.ID && s.Kind != "admin") {
+		return "", "", errNotFound
+	}
+	if !h.Active(s.Principal) {
+		return "", "", errForbid
+	}
+	return device, state, nil
+}
+
+func (h *Hub) getJob(r *http.Request, s *session) (int, any, *apiError) {
+	from, e := after(r)
+	if e != nil {
+		return 0, nil, e
+	}
+	h.sweepJobs()
+	id := r.PathValue("id")
+	_, state, e := h.ownJob(id, s)
+	if e != nil {
+		return 0, nil, e
+	}
+	var exit sql.NullInt64
+	var truncated bool
+	if h.db.QueryRow(`SELECT exit_code,truncated FROM jobs WHERE id=?`, id).Scan(&exit, &truncated) != nil {
+		return 0, nil, errInternal
+	}
+	rows, err := h.db.Query(`SELECT seq,stream,data FROM job_output WHERE job_id=? AND seq>? ORDER BY seq LIMIT 200`, id, from)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer rows.Close()
+	output := []map[string]any{}
+	for rows.Next() {
+		var seq int64
+		var stream string
+		var data []byte
+		if rows.Scan(&seq, &stream, &data) != nil {
+			return 0, nil, errInternal
+		}
+		from = seq
+		output = append(output, map[string]any{"seq": seq, "stream": stream, "data": data}) // base64になる
+	}
+	out := map[string]any{"job_id": id, "state": state, "truncated": truncated, "output": output, "next_after": from}
+	if exit.Valid {
+		out["exit_code"] = exit.Int64
+	}
+	return 200, out, nil
+}
+
+func (h *Hub) cancelJob(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	if _, _, e := h.ownJob(id, s); e != nil {
+		return 0, nil, e
+	}
+	now := h.now().Unix()
+	h.db.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE id=? AND state IN('queued','awaiting_approval')`, now, id)
+	h.db.Exec(`UPDATE jobs SET cancel=1 WHERE id=? AND state='running' AND cancel=0`, id)
+	h.db.Exec(`UPDATE approvals SET state='expired' WHERE job_id=? AND state='pending'`, id)
+	h.onTerminalTransfer(id)
+	var requester string
+	h.db.QueryRow(`SELECT requester_id FROM jobs WHERE id=?`, id).Scan(&requester)
+	h.emit(resJobsPfx+id, requester)
+	h.signal()
+	h.audit(s.ID, "job.cancel", id, true, "")
+	return 202, map[string]any{"job_id": id}, nil
+}
+
+// ---- エージェント側 ----
+
+func (h *Hub) stopped(device string) bool {
+	var n int
+	err := h.db.QueryRow(`SELECT count(*) FROM stops WHERE scope='all' OR (scope='device' AND target=?)`, device).Scan(&n)
+	return err != nil || n > 0
+}
+
+func (h *Hub) heartbeat(r *http.Request, s *session) (int, any, *apiError) {
+	var in struct {
+		Version string
+		Stopped bool
+		CPU     float64
+		Used    int64 `json:"mem_used"`
+		Total   int64 `json:"mem_total"`
+	}
+	if e := decode(r, &in); e != nil {
+		return 0, nil, e
+	}
+	h.mu.Lock()
+	h.agents[s.ID] = &agentState{h.now(), in.Stopped, map[string]any{"version": in.Version, "cpu": in.CPU, "mem_used": in.Used, "mem_total": in.Total}}
+	h.mu.Unlock()
+	h.sweepJobs()
+	return 200, map[string]any{"stopped": h.stopped(s.ID), "settings": map[string]int64{
+		"agent_offline_stop_sec": h.setting("agent_offline_stop_sec"), "agent_poll_sec": h.setting("agent_poll_sec"),
+		"job_output_max_bytes": h.setting("job_output_max_bytes"), "screenshot_max_bytes": h.setting("screenshot_max_bytes"),
+		"device_file_max_bytes": h.setting("device_file_max_bytes"), "transfer_max_bytes": h.setting("transfer_max_bytes"),
+		"transfer_timeout_sec": h.setting("transfer_timeout_sec"),
+	}}, nil
+}
+
+type queued struct {
+	id, requester, kind, args, state string
+	cancel                           int
+}
+
+// dispatch は渡す直前に権限を確認し直す。停止された実行中の仕事は中止させる。
+func (h *Hub) dispatch(device string) (jobs []map[string]any, cancel []string) {
+	h.sweepJobs()
+	rows, err := h.db.Query(`SELECT id,requester_id,kind,args,state,cancel FROM jobs
+		WHERE device_id=? AND state IN('queued','running') ORDER BY rowid`, device)
+	if err != nil {
+		return nil, nil
+	}
+	var list []queued
+	for rows.Next() {
+		var q queued
+		if rows.Scan(&q.id, &q.requester, &q.kind, &q.args, &q.state, &q.cancel) == nil {
+			list = append(list, q)
+		}
+	}
+	rows.Close()
+	now := h.now().Unix()
+	_, local := h.agent(device)
+	for _, q := range list {
+		var a jobArgs
+		var p Principal
+		ok := json.Unmarshal([]byte(q.args), &a) == nil &&
+			h.db.QueryRow(`SELECT id,name,kind,disabled FROM principals WHERE id=?`, q.requester).Scan(&p.ID, &p.Name, &p.Kind, &p.Disabled) == nil
+		if ok {
+			var need []string
+			ok, need = h.evaluate(p, q.id, false, a.Access...)
+			// 実行中の仕事は、承認の期限が切れても続ける。拒否と停止だけ効かせる
+			ok = ok && (q.state == "running" || len(need) == 0)
+		}
+		ok = ok && !local && !h.stopped(device)
+		switch {
+		case q.state == "queued" && !ok:
+			h.db.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE id=?`, now, q.id)
+			h.onTerminalTransfer(q.id)
+			h.emit(resJobsPfx+q.id, q.requester)
+		case q.state == "queued":
+			// 本文(書き込むファイルや入力文字)は渡したら消す
+			kept, _ := json.Marshal(jobArgs{Access: a.Access, Timeout: a.Timeout})
+			res, err := h.db.Exec(`UPDATE jobs SET state='running',args=?,deadline=?,updated_at=? WHERE id=? AND state='queued'`,
+				string(kept), now+a.Timeout+h.setting("agent_offline_stop_sec"), now, q.id)
+			if err != nil {
+				continue
+			}
+			if n, _ := res.RowsAffected(); n == 1 {
+				jobs = append(jobs, map[string]any{"id": q.id, "kind": q.kind, "args": a.Args, "timeout_sec": a.Timeout})
+			}
+		case q.cancel == 1 || (q.cancel == 0 && !ok):
+			h.db.Exec(`UPDATE jobs SET cancel=2 WHERE id=?`, q.id)
+			cancel = append(cancel, q.id)
+		}
+	}
+	return jobs, cancel
+}
+
+func (h *Hub) poll(r *http.Request, s *session) (int, any, *apiError) {
+	timer := time.NewTimer(h.seconds("agent_poll_sec"))
+	defer timer.Stop()
+	for {
+		changed := h.wait()
+		jobs, cancel := h.dispatch(s.ID)
+		if len(jobs)+len(cancel) > 0 {
+			return 200, map[string]any{"jobs": append([]map[string]any{}, jobs...), "cancel": append([]string{}, cancel...)}, nil
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+			return 204, nil, nil
+		case <-r.Context().Done():
+			return 204, nil, nil
+		}
+	}
+}
+
+func (h *Hub) jobEvent(r *http.Request, s *session) (int, any, *apiError) {
+	var in struct {
+		Seq    int64
+		State  string
+		Stream string
+		Data   []byte // base64
+		Exit   *int64 `json:"exit_code"`
+	}
+	if e := decode(r, &in); e != nil {
+		return 0, nil, e
+	}
+	if in.Seq < 1 || !slices.Contains([]string{"", "running", "succeeded", "failed", "cancelled", "unknown"}, in.State) ||
+		(len(in.Data) > 0 && in.Stream != "stdout" && in.Stream != "stderr") {
+		return 0, nil, errBad
+	}
+	id := r.PathValue("id")
+	var kind, state, requester string
+	if h.db.QueryRow(`SELECT kind,state,requester_id FROM jobs WHERE id=? AND device_id=?`, id, s.ID).Scan(&kind, &state, &requester) != nil {
+		return 0, nil, errNotFound
+	}
+	if state != "running" {
+		return 0, nil, fail(409, "conflict", "実行中ではありません")
+	}
+	// コマンドの出力は古い方から捨てる。結果を返す操作は、上限を超えたら失敗にする
+	limit := h.setting("job_output_max_bytes")
+	if kind != "command" {
+		limit = max(h.setting("screenshot_max_bytes"), h.setting("device_file_max_bytes"))*4/3 + 4096
+	}
+	if len(in.Data) > 0 {
+		if _, err := h.db.Exec(`INSERT OR IGNORE INTO job_output(job_id,seq,stream,data) VALUES(?,?,?,?)`, id, in.Seq, in.Stream, in.Data); err != nil {
+			return 0, nil, errInternal
+		}
+		for {
+			var total, first int64
+			if h.db.QueryRow(`SELECT coalesce(sum(length(data)),0),coalesce(min(seq),0) FROM job_output WHERE job_id=?`, id).Scan(&total, &first) != nil {
+				return 0, nil, errInternal
+			}
+			if total <= limit {
+				break
+			}
+			if kind != "command" {
+				in.State = "failed"
+				h.db.Exec(`DELETE FROM job_output WHERE job_id=?`, id)
+				break
+			}
+			h.db.Exec(`DELETE FROM job_output WHERE job_id=? AND seq=?`, id, first)
+			h.db.Exec(`UPDATE jobs SET truncated=1 WHERE id=?`, id)
+		}
+	}
+	if in.State != "" || in.Exit != nil {
+		if in.State == "" {
+			in.State = "running"
+		}
+		if in.State == "succeeded" && (kind == "file_push" || kind == "file_pull") {
+			rep := in.Data
+			if len(rep) == 0 {
+				rep = h.output(id, "stdout")
+			}
+			st, msg := h.finishTransfer(id, kind, requester, rep)
+			if st != "succeeded" {
+				in.State = st
+				b, _ := json.Marshal(map[string]string{"code": "transfer_failed", "message": msg})
+				h.db.Exec(`INSERT OR IGNORE INTO job_output(job_id,seq,stream,data) VALUES(?,?,'stderr',?)`, id, in.Seq+1000000, b)
+			}
+		}
+		if _, err := h.db.Exec(`UPDATE jobs SET state=?,exit_code=coalesce(?,exit_code),updated_at=? WHERE id=?`,
+			in.State, in.Exit, h.now().Unix(), id); err != nil {
+			return 0, nil, errInternal
+		}
+		if in.State == "failed" || in.State == "cancelled" || in.State == "unknown" {
+			h.onTerminalTransfer(id)
+		}
+		h.emit(resJobsPfx+id, requester)
+	}
+	h.signal()
+	return 204, nil, nil
+}

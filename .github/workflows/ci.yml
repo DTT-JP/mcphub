@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test & vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go test
+        run: go test ./... -count=1
+
+      - name: go vet (linux/amd64)
+        run: go vet ./...
+
+      - name: go vet (windows/amd64)
+        run: GOOS=windows GOARCH=amd64 go vet ./...
+
+  build:
+    name: Build binaries
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build all binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist/linux-amd64 dist/windows-amd64
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o dist/linux-amd64/mcphub          ./cmd/mcphub
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o dist/linux-amd64/hubctl          ./cmd/hubctl
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64/hubctl.exe      ./cmd/hubctl
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64/mcphub-agent.exe ./cmd/mcphub-agent
+          (cd dist && sha256sum linux-amd64/mcphub linux-amd64/hubctl windows-amd64/hubctl.exe windows-amd64/mcphub-agent.exe > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcphub-binaries
+          path: |
+            dist/linux-amd64/mcphub
+            dist/linux-amd64/hubctl
+            dist/windows-amd64/hubctl.exe
+            dist/windows-amd64/mcphub-agent.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,448 @@
+// 共有ファイル(仕様7)。実体は data/files/ にIDで保存し、利用者の指定名はパスに使わない。
+// 閲覧は file.read、アップロードは file.write、削除は file.delete。PCやフォルダを指定した付与は対象外。
+package hub
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"hash/fnv"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const partPattern = "PUT /api/v1/uploads/{id}/parts/{n}"
+
+// download は wrap がファイル本体として返す。
+type download struct {
+	path, name, sha string
+	at              time.Time
+}
+
+type upload struct {
+	ID, Owner, Name, SHA   string
+	Size, PartSize, Create int64
+	Complete               bool
+}
+
+func (u upload) parts() int64 { return (u.Size + u.PartSize - 1) / u.PartSize }
+
+func (h *Hub) filePath(id string) string { return filepath.Join(h.filesDir, id) }
+
+// lockFile は同じファイルへの書き込み、確定、削除を直列化する。
+func (h *Hub) lockFile(id string) func() {
+	f := fnv.New32a()
+	f.Write([]byte(id))
+	m := &h.fileLocks[f.Sum32()%uint32(len(h.fileLocks))]
+	m.Lock()
+	return m.Unlock
+}
+
+func (h *Hub) may(s *session, permission string) bool {
+	return h.Authorize(Access{Permission: permission}, s.Principal) == Allow
+}
+
+func (h *Hub) getUpload(id string) (u upload, err error) {
+	err = h.db.QueryRow(`SELECT id,owner_id,name,sha256,size,part_size,created_at,complete FROM files WHERE id=?`, id).
+		Scan(&u.ID, &u.Owner, &u.Name, &u.SHA, &u.Size, &u.PartSize, &u.Create, &u.Complete)
+	return
+}
+
+// ownUpload は自分が始めたアップロードだけを返す。権限は毎回確認する(緊急停止を効かせる)。
+func (h *Hub) ownUpload(id string, s *session) (upload, *apiError) {
+	if !h.may(s, "file.write") {
+		return upload{}, errForbid
+	}
+	u, err := h.getUpload(id)
+	switch {
+	case errors.Is(err, sql.ErrNoRows) || (err == nil && u.Owner != s.ID):
+		return u, errNotFound
+	case err != nil:
+		return u, errInternal
+	}
+	return u, nil
+}
+
+func validName(s string) bool {
+	return s != "" && s != "." && s != ".." && len(s) <= 255 && utf8.ValidString(s) &&
+		!strings.ContainsAny(s, `/\`) && strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+func validSHA(s string) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == sha256.Size
+}
+
+func (h *Hub) startUpload(r *http.Request, s *session) (int, any, *apiError) {
+	var in struct {
+		Name   string
+		Size   *int64
+		SHA256 string
+	}
+	if e := decode(r, &in); e != nil {
+		return 0, nil, e
+	}
+	if !h.may(s, "file.write") {
+		return 0, nil, errForbid
+	}
+	in.SHA256 = strings.ToLower(in.SHA256)
+	if !validName(in.Name) || in.Size == nil || *in.Size < 0 || !validSHA(in.SHA256) {
+		return 0, nil, errBad
+	}
+	full := fail(413, "storage_full", "共有ファイルの容量上限を超えます")
+	limit, part := h.setting("shared_storage_max_bytes"), h.setting("upload_part_bytes")
+	if *in.Size > limit {
+		return 0, nil, full
+	}
+	id := randString(16)
+	// 容量の確認と予約を1文で行う(未完了分も数える)
+	res, err := h.db.Exec(`INSERT INTO files(id,owner_id,name,size,sha256,part_size,created_at)
+		SELECT ?,?,?,?,?,?,? WHERE (SELECT coalesce(sum(size),0) FROM files)<=?`,
+		id, s.ID, in.Name, *in.Size, in.SHA256, part, h.now().Unix(), limit-*in.Size)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return 0, nil, full
+	}
+	h.audit(s.ID, "file.upload.start", id, true, "")
+	return 201, map[string]any{"upload_id": id, "part_size": part}, nil
+}
+
+// getUploadStatus は再開のために、受け取り済みの番号を返す。
+func (h *Hub) getUploadStatus(r *http.Request, s *session) (int, any, *apiError) {
+	u, e := h.ownUpload(r.PathValue("id"), s)
+	if e != nil {
+		return 0, nil, e
+	}
+	rows, err := h.db.Query(`SELECT n FROM upload_parts WHERE file_id=? ORDER BY n`, u.ID)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer rows.Close()
+	parts := []int64{}
+	for rows.Next() {
+		var n int64
+		if rows.Scan(&n) != nil {
+			return 0, nil, errInternal
+		}
+		parts = append(parts, n)
+	}
+	if rows.Err() != nil {
+		return 0, nil, errInternal
+	}
+	return 200, map[string]any{"upload_id": u.ID, "name": u.Name, "size": u.Size, "sha256": u.SHA,
+		"part_size": u.PartSize, "parts": parts, "complete": u.Complete}, nil
+}
+
+func (h *Hub) putPart(r *http.Request, s *session) (int, any, *apiError) {
+	u, e := h.ownUpload(r.PathValue("id"), s)
+	if e != nil {
+		return 0, nil, e
+	}
+	n, err := strconv.ParseInt(r.PathValue("n"), 10, 64)
+	if err != nil || n < 1 || n > u.parts() {
+		return 0, nil, errBad
+	}
+	if u.Complete {
+		return 0, nil, fail(409, "conflict", "確定済みです")
+	}
+	offset := (n - 1) * u.PartSize
+	want := min(u.PartSize, u.Size-offset)
+	// いったん別ファイルに受けて、長さを確かめてから書き込む
+	tmp, err := os.CreateTemp(h.filesDir, "part-*")
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	got, err := io.Copy(tmp, io.LimitReader(r.Body, want+1))
+	if err != nil || got != want {
+		return 0, nil, fail(400, "bad_part", "分割データの長さが違います")
+	}
+	defer h.lockFile(u.ID)()
+	if now, err := h.getUpload(u.ID); err != nil {
+		return 0, nil, errNotFound
+	} else if now.Complete {
+		return 0, nil, fail(409, "conflict", "確定済みです")
+	}
+	// 書き込みの途中で失敗しても受け取り済みにならないよう、先に印を消す
+	if _, err := h.db.Exec(`DELETE FROM upload_parts WHERE file_id=? AND n=?`, u.ID, n); err != nil {
+		return 0, nil, errInternal
+	}
+	dst, err := os.OpenFile(h.filePath(u.ID), os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer dst.Close()
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return 0, nil, errInternal
+	}
+	if _, err := io.Copy(io.NewOffsetWriter(dst, offset), tmp); err != nil || dst.Sync() != nil {
+		return 0, nil, errInternal
+	}
+	if _, err := h.db.Exec(`INSERT INTO upload_parts(file_id,n) VALUES(?,?)`, u.ID, n); err != nil {
+		return 0, nil, errInternal
+	}
+	return 204, nil, nil
+}
+
+func (h *Hub) completeUpload(r *http.Request, s *session) (int, any, *apiError) {
+	var in struct{ SHA256 string }
+	if e := decode(r, &in); e != nil {
+		return 0, nil, e
+	}
+	id := r.PathValue("id")
+	if _, e := h.ownUpload(id, s); e != nil {
+		return 0, nil, e
+	}
+	defer h.lockFile(id)()
+	u, err := h.getUpload(id)
+	if err != nil {
+		return 0, nil, errNotFound
+	}
+	mismatch := fail(422, "hash_mismatch", "SHA-256が一致しません")
+	if strings.ToLower(in.SHA256) != u.SHA {
+		return 0, nil, mismatch
+	}
+	out := map[string]any{"id": u.ID, "name": u.Name, "size": u.Size, "sha256": u.SHA}
+	if u.Complete { // 応答を受け取れなかった場合の再送
+		return 201, out, nil
+	}
+	var n int64
+	if h.db.QueryRow(`SELECT count(*) FROM upload_parts WHERE file_id=?`, id).Scan(&n) != nil {
+		return 0, nil, errInternal
+	}
+	if n != u.parts() {
+		return 0, nil, fail(409, "incomplete", "足りない分割があります")
+	}
+	f, err := os.OpenFile(h.filePath(id), os.O_CREATE|os.O_RDONLY, 0o600) // 0バイトはここで作る
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer f.Close()
+	sum := sha256.New()
+	size, err := io.Copy(sum, f)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	if size != u.Size || hex.EncodeToString(sum.Sum(nil)) != u.SHA {
+		return 0, nil, mismatch
+	}
+	tx, err := h.db.Begin()
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`UPDATE files SET complete=1 WHERE id=?`,
+		`INSERT INTO file_seq(file_id) VALUES(?)`, // 一覧の順は確定順
+		`DELETE FROM upload_parts WHERE file_id=?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return 0, nil, errInternal
+		}
+	}
+	if tx.Commit() != nil {
+		return 0, nil, errInternal
+	}
+	h.audit(s.ID, "file.upload", id, true, "")
+	h.emit(resFiles)
+	return 201, out, nil
+}
+
+func (h *Hub) listFiles(r *http.Request, s *session) (int, any, *apiError) {
+	from, e := after(r)
+	if e != nil {
+		return 0, nil, e
+	}
+	if h.Authorize(Access{Permission: "file.read"}, s.Principal) == Allow {
+		rows, err := h.db.Query(`SELECT q.seq,f.id,f.owner_id,f.name,f.size,f.sha256,f.created_at
+			FROM file_seq q JOIN files f ON f.id=q.file_id WHERE q.seq>? ORDER BY q.seq LIMIT 200`, from)
+		if err != nil {
+			return 0, nil, errInternal
+		}
+		defer rows.Close()
+		items := []map[string]any{}
+		for rows.Next() {
+			var seq, size, at int64
+			var id, owner, name, sha string
+			if rows.Scan(&seq, &id, &owner, &name, &size, &sha, &at) != nil {
+				return 0, nil, errInternal
+			}
+			from = seq
+			items = append(items, map[string]any{"seq": seq, "id": id, "owner_id": owner, "name": name,
+				"size": size, "sha256": sha, "created_at": rfc(at)})
+		}
+		if rows.Err() != nil {
+			return 0, nil, errInternal
+		}
+		return 200, map[string]any{"items": items, "next_after": from}, nil
+	}
+	// file.read がなくても、メールの添付として受け取ったファイルは一覧に出る。
+	// 明示の拒否・緊急停止・無効化は received() が個別に効かせる。
+	rows, err := h.db.Query(`SELECT q.seq,f.id,f.owner_id,f.name,f.size,f.sha256,f.created_at
+		FROM file_seq q JOIN files f ON f.id=q.file_id
+		JOIN mail_attachments a ON a.file_id=f.id
+		JOIN mail_recipients mr ON mr.mail_id=a.mail_id AND mr.principal_id=?
+		WHERE q.seq>? AND f.complete=1 GROUP BY q.seq ORDER BY q.seq LIMIT 200`, s.ID, from)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer rows.Close()
+	type cand struct {
+		id, owner, name, sha string
+		seq, size, at        int64
+	}
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		if rows.Scan(&c.seq, &c.id, &c.owner, &c.name, &c.size, &c.sha, &c.at) != nil {
+			return 0, nil, errInternal
+		}
+		cands = append(cands, c)
+	}
+	if rows.Err() != nil {
+		return 0, nil, errInternal
+	}
+	rows.Close() // 接続は1本なので、received() を呼ぶ前に閉じる
+	items := []map[string]any{}
+	for _, c := range cands {
+		if !h.received(s.Principal, c.id) {
+			continue
+		}
+		from = c.seq
+		items = append(items, map[string]any{"seq": c.seq, "id": c.id, "owner_id": c.owner, "name": c.name,
+			"size": c.size, "sha256": c.sha, "created_at": rfc(c.at)})
+	}
+	if len(items) == 0 {
+		return 0, nil, errForbid
+	}
+	return 200, map[string]any{"items": items, "next_after": from}, nil
+}
+
+// readable は確定済みで、読める権限があるファイルだけを返す。どちらでもなければ404。
+func (h *Hub) readable(id string, s *session) (upload, *apiError) {
+	u, err := h.getUpload(id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return u, errInternal
+	}
+	if err != nil || !u.Complete || !(h.may(s, "file.read") || h.received(s.Principal, id)) {
+		return u, errNotFound
+	}
+	return u, nil
+}
+
+// received は添付を受け取った相手か。明示の拒否、緊急停止、無効化は効かせる。
+func (h *Hub) received(p Principal, file string) bool {
+	var n int
+	if h.db.QueryRow(`SELECT count(*) FROM mail_attachments a JOIN mail_recipients r ON r.mail_id=a.mail_id
+		WHERE a.file_id=? AND r.principal_id=?`, file, p.ID).Scan(&n) != nil || n == 0 || !h.Active(p) {
+		return false
+	}
+	if h.db.QueryRow(`SELECT count(*) FROM stops WHERE scope='permission' AND target='file.read'`).Scan(&n) != nil || n > 0 {
+		return false
+	}
+	effect := h.match(p, "file.read", Access{Permission: "file.read"}).effect
+	return effect == "" || effect == "allow"
+}
+
+func (h *Hub) getFile(r *http.Request, s *session) (int, any, *apiError) {
+	u, e := h.readable(r.PathValue("id"), s)
+	if e != nil {
+		return 0, nil, e
+	}
+	h.audit(s.ID, "file.download", u.ID, true, "")
+	return 200, download{h.filePath(u.ID), u.Name, u.SHA, time.Unix(u.Create, 0)}, nil
+}
+
+func (h *Hub) deleteFile(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	d := h.Authorize(Access{Permission: "file.delete"}, s.Principal)
+	u, err := h.getUpload(id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, nil, errInternal
+	}
+	visible := err == nil && u.Complete && h.may(s, "file.read")
+	switch {
+	case d == Deny && visible:
+		return 0, nil, errForbid
+	case d == Deny || err != nil || !u.Complete:
+		return 0, nil, errNotFound
+	case d == NeedApproval && !h.approved(s.ID, "", Access{Permission: "file.delete"}):
+		approval, err := h.requestApproval(s.ID, pending{Permission: "file.delete", File: id, Summary: "共有ファイルの削除: " + u.Name})
+		if err != nil {
+			return 0, nil, errInternal
+		}
+		return 202, map[string]any{"approval_id": approval}, nil
+	}
+	if h.removeFile(id) != nil {
+		return 0, nil, errInternal
+	}
+	h.audit(s.ID, "file.delete", id, true, "")
+	h.emit(resFiles)
+	return 204, nil, nil
+}
+
+func (h *Hub) removeFile(id string) error {
+	defer h.lockFile(id)()
+	tx, err := h.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`DELETE FROM upload_parts WHERE file_id=?`,
+		`DELETE FROM file_seq WHERE file_id=?`,
+		`DELETE FROM mail_attachments WHERE file_id=?`,
+		`DELETE FROM files WHERE id=?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if err := os.Remove(h.filePath(id)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// cleanupUploads は放置された未完了のアップロードと、受信途中の一時ファイルを消す。
+func (h *Hub) cleanupUploads() {
+	old := h.now().Add(-time.Duration(h.setting("upload_expire_hours")) * time.Hour)
+	rows, err := h.db.Query(`SELECT id FROM files WHERE complete=0 AND created_at<?`, old.Unix())
+	if err != nil {
+		return
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close() // 接続は1本なので、閉じてから削除する
+	for _, id := range ids {
+		h.removeFile(id)
+	}
+	tmp, _ := filepath.Glob(filepath.Join(h.filesDir, "part-*"))
+	for _, p := range tmp {
+		if i, err := os.Stat(p); err == nil && i.ModTime().Before(old) {
+			os.Remove(p)
+		}
+	}
+}
+
+type fileLocks = [32]sync.Mutex

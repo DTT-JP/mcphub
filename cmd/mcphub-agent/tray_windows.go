@@ -1,0 +1,234 @@
+//go:build windows
+
+package main
+
+import (
+	"runtime"
+	"sync"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	trayCallbackMsg = 0x8001 // WM_APP+1
+	trayCmdToggle   = 1
+	trayCmdQuit     = 2
+
+	nimAdd    = 0
+	nimDelete = 2
+	nimModify = 1
+
+	nifMessage     = 0x01
+	nifIcon        = 0x02
+	nifTip         = 0x04
+	nifInfo        = 0x10
+	niifInfo       = 0x01
+	wmClose        = 0x0010
+	wmDestroy      = 0x0002
+	wmRButtonUp    = 0x0205
+	wmLButtonDbl   = 0x0203
+	mfString       = 0x0000
+	tpmRightBtn    = 0x0002
+	tpmReturnCmd   = 0x0100
+	idiApplication = 32512
+	swShowHidden   = 0
+)
+
+type notifyIconDataW struct {
+	CbSize           uint32
+	HWnd             uintptr
+	UID              uint32
+	UFlags           uint32
+	UCallbackMessage uint32
+	HIcon            uintptr
+	SzTip            [128]uint16
+	DwState          uint32
+	DwStateMask      uint32
+	SzInfo           [256]uint16
+	UVersion         uint32
+	SzInfoTitle      [64]uint16
+	DwInfoFlags      uint32
+	GuidItem         [16]byte
+	HBalloonIcon     uintptr
+}
+
+type wndClassExW struct {
+	CbSize        uint32
+	Style         uint32
+	LpfnWndProc   uintptr
+	CbClsExtra    int32
+	CbWndExtra    int32
+	HInstance     uintptr
+	HIcon         uintptr
+	HCursor       uintptr
+	HBrBackground uintptr
+	LpszMenuName  *uint16
+	LpszClassName *uint16
+	HIconSm       uintptr
+}
+
+type winMSG struct {
+	HWnd    uintptr
+	Message uint32
+	_       uint32
+	WParam  uintptr
+	LParam  uintptr
+	Time    uint32
+	Pt      wPOINT
+	_       uint32
+}
+
+var (
+	trayMu     sync.Mutex
+	trayHWnd   uintptr
+	trayAgent  *Agent
+	trayQuit   func()
+	trayWndPrc = syscall.NewCallback(trayWndProc)
+)
+
+func startTray(a *Agent, quit func()) func() {
+	ready := make(chan uintptr, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		hwnd := createTrayWindow(a, quit)
+		ready <- hwnd
+		if hwnd == 0 {
+			return
+		}
+		var msg winMSG
+		for {
+			r, _, _ := pGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+			if int32(r) <= 0 {
+				break
+			}
+			pTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+			pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+		}
+	}()
+	hwnd := <-ready
+	if hwnd == 0 {
+		return nil
+	}
+	return func() { pPostMessageW.Call(hwnd, wmClose, 0, 0) }
+}
+
+func createTrayWindow(a *Agent, quit func()) uintptr {
+	trayMu.Lock()
+	trayAgent, trayQuit = a, quit
+	trayMu.Unlock()
+	hinst, _, _ := pGetModuleHandleW.Call(0)
+	className := utf16Ptr("McphubAgentTrayWnd")
+	wc := wndClassExW{CbSize: uint32(unsafe.Sizeof(wndClassExW{})), LpfnWndProc: trayWndPrc, HInstance: hinst, LpszClassName: className}
+	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	hwnd, _, _ := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(utf16Ptr("MCP Hub Agent"))),
+		0, 0, 0, 0, 0, 0, 0, hinst, 0)
+	if hwnd == 0 {
+		return 0
+	}
+	trayMu.Lock()
+	trayHWnd = hwnd
+	trayMu.Unlock()
+	icon, _, _ := pLoadIconW.Call(0, idiApplication)
+	nid := notifyIconDataW{CbSize: uint32(unsafe.Sizeof(notifyIconDataW{})), HWnd: hwnd, UID: 1,
+		UFlags: nifMessage | nifIcon | nifTip, UCallbackMessage: trayCallbackMsg, HIcon: icon}
+	copy(nid.SzTip[:], windows.StringToUTF16("MCP Hub Agent (右クリックで停止/終了)"))
+	pShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	showBalloon("MCP Hub Agent", "常駐を始めました。右クリックで停止できます。")
+	return hwnd
+}
+
+func showBalloon(title, text string) {
+	trayMu.Lock()
+	hwnd := trayHWnd
+	trayMu.Unlock()
+	if hwnd == 0 {
+		return
+	}
+	icon, _, _ := pLoadIconW.Call(0, idiApplication)
+	nid := notifyIconDataW{CbSize: uint32(unsafe.Sizeof(notifyIconDataW{})), HWnd: hwnd, UID: 1,
+		UFlags: nifInfo | nifIcon, HIcon: icon, DwInfoFlags: niifInfo}
+	copy(nid.SzInfoTitle[:], windows.StringToUTF16(title))
+	copy(nid.SzInfo[:], windows.StringToUTF16(text))
+	pShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+}
+
+func removeTrayIcon(hwnd uintptr) {
+	nid := notifyIconDataW{CbSize: uint32(unsafe.Sizeof(notifyIconDataW{})), HWnd: hwnd, UID: 1}
+	pShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+}
+
+func trayWndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
+	switch msg {
+	case trayCallbackMsg:
+		switch lparam {
+		case wmRButtonUp:
+			showTrayMenu(hwnd)
+		case wmLButtonDbl:
+			toggleLocalStop()
+		}
+		return 0
+	case wmDestroy:
+		removeTrayIcon(hwnd)
+		pPostQuitMessage.Call(0)
+		return 0
+	}
+	r, _, _ := pDefWindowProcW.Call(hwnd, msg, wparam, lparam)
+	return r
+}
+
+func toggleLocalStop() {
+	trayMu.Lock()
+	a := trayAgent
+	trayMu.Unlock()
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.localStop = !a.localStop
+	stop := a.localStop
+	a.mu.Unlock()
+	if stop {
+		a.CancelAll()
+		showBalloon("MCP Hub Agent", "停止しました。画面操作は止まっています。")
+	} else {
+		showBalloon("MCP Hub Agent", "再開しました。")
+	}
+}
+
+func showTrayMenu(hwnd uintptr) {
+	trayMu.Lock()
+	a := trayAgent
+	trayMu.Unlock()
+	label := "停止 (画面操作を止める)"
+	if a != nil {
+		a.mu.Lock()
+		loc := a.localStop
+		a.mu.Unlock()
+		if loc {
+			label = "再開する"
+		}
+	}
+	menu, _, _ := pCreatePopupMenu.Call()
+	pAppendMenuW.Call(menu, mfString, trayCmdToggle, uintptr(unsafe.Pointer(utf16Ptr(label))))
+	pAppendMenuW.Call(menu, mfString, trayCmdQuit, uintptr(unsafe.Pointer(utf16Ptr("終了 (エージェントを閉じる)"))))
+	var pt wPOINT
+	pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	pSetForegroundWindow.Call(hwnd)
+	cmd, _, _ := pTrackPopupMenu.Call(menu, tpmReturnCmd|tpmRightBtn, uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
+	pDestroyMenu.Call(menu)
+	switch cmd {
+	case trayCmdToggle:
+		toggleLocalStop()
+	case trayCmdQuit:
+		trayMu.Lock()
+		q := trayQuit
+		trayMu.Unlock()
+		if q != nil {
+			q()
+		}
+		pPostMessageW.Call(hwnd, wmClose, 0, 0)
+	}
+}

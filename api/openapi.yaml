@@ -1,0 +1,343 @@
+openapi: 3.1.0
+info:
+  title: MCP Hub API
+  version: 0.1.0
+  description: |
+    画面を持たないHubのAPI初版。
+    x-permission は必要な権限。admin は管理者セッション専用。
+    権限のない対象は一覧に出さず、直接指定には404を返す。
+    作成系のPOSTは Idempotency-Key ヘッダーを受け付ける。
+    OAuthのメタデータ、/register、/token は各RFCに従うため、ここでは省略。
+security:
+  - bearer: []
+
+paths:
+  # ---- 認証 ----
+  # 持ち主のリクエストは X-Challenge と X-Client-Signature(変更は X-User-Signature も)が必須。docs/CLIENT.md
+  /api/v1/auth/bootstrap:
+    post: {summary: 一回限りのコードで最初のクライアントを登録, security: [], requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: client_id}}}
+  /api/v1/auth/challenge:
+    post: {summary: 一回限りのチャレンジを取得, security: [], requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: challenge}}}
+  /api/v1/auth/login:
+    post: {summary: 2本の鍵でログイン, security: [], requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: セッショントークン}}}
+  /api/v1/auth/logout:
+    post: {summary: ログアウト, responses: {'204': {description: OK}}}
+  /api/v1/auth/reauth:
+    post: {summary: ロック解除(2本の鍵), responses: {'200': {description: OK}}}
+  /api/admin/clients:
+    get: {summary: 登録クライアント一覧, x-permission: admin, responses: {'200': {description: OK}}}
+  /api/admin/clients/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    delete: {summary: 失効(最後の1台は不可), x-permission: admin, responses: {'204': {description: OK}}}
+  /api/v1/pairing:
+    post:
+      summary: 新しい端末が短いコードを取得
+      security: []
+      requestBody: {$ref: '#/components/requestBodies/Json'}
+      responses: {'201': {description: codeとpoll_secret}}
+  /api/v1/pairing/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      summary: 承認を確認(X-Poll-Secret必須。トークンは一度だけ返す)
+      security: []
+      parameters: [{name: X-Poll-Secret, in: header, required: true, schema: {type: string}}]
+      responses: {'200': {description: 状態}}
+
+  # ---- 管理 ----
+  /api/admin/pairing/approve:
+    post:
+      summary: コードを入力して端末を承認
+      x-permission: admin
+      requestBody: {$ref: '#/components/requestBodies/Json'}
+      responses: {'204': {description: OK}}
+  /api/admin/principals:
+    get: {summary: 人間・AI・PCの一覧, x-permission: admin, responses: {'200': {description: OK}}}
+    post: {summary: 主体を追加, x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: OK}}}
+  /api/admin/principals/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    put: {summary: 無効化と再開(持ち主は不可), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'204': {description: OK}}}
+  /api/admin/principals/{id}/tokens:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post: {summary: トークン発行(本人鍵の署名が必須), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: 平文は一度だけ}}}
+  /api/admin/tokens/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    delete: {summary: 失効, x-permission: admin, responses: {'204': {description: OK}}}
+  /api/admin/principals/{id}/grants:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 権限を取得, x-permission: admin, responses: {'200': {description: OK}}}
+    put:
+      summary: 権限を置き換え(本人鍵の署名、If-Match必須)
+      x-permission: admin
+      parameters: [{name: If-Match, in: header, required: true, schema: {type: string}}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Grant'}}}}
+      responses: {'200': {description: OK}, '412': {description: 他で更新済み}}
+  /api/admin/approvals:
+    get: {summary: 承認待ち一覧, x-permission: admin, responses: {'200': {description: OK}}}
+  /api/admin/approvals/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post: {summary: 許可・拒否(今回だけ/期限付き), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'204': {description: OK}}}
+  /api/admin/stops:
+    get: {summary: 緊急停止の一覧, x-permission: admin, responses: {'200': {description: OK}}}
+    post: {summary: 停止(全体/AI/PC/権限), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: OK}}}
+  /api/admin/stops/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    delete: {summary: 解除(本人鍵の署名が必須), x-permission: admin, responses: {'204': {description: OK}}}
+  /api/admin/settings:
+    get: {summary: 設定値と範囲を取得, x-permission: admin, responses: {'200': {description: OK}}}
+    put: {summary: 設定値を変更(本人鍵の署名が必須), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: OK}, '400': {description: 範囲外か不明なキー}}}
+  /api/admin/audit:
+    get: {summary: 監査ログ, x-permission: admin, parameters: [{$ref: '#/components/parameters/After'}], responses: {'200': {description: OK}}}
+  /api/admin/oauth/requests/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: OAuth許可リクエストの内容, x-permission: admin, responses: {'200': {description: OK}}}
+    post: {summary: 許可・拒否, x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: リダイレクト先}}}
+  /.well-known/oauth-protected-resource:
+    get: {summary: OAuth保護リソースの情報, security: [], responses: {'200': {description: OK}}}
+  /.well-known/oauth-authorization-server:
+    get: {summary: OAuth認可サーバーの情報, security: [], responses: {'200': {description: OK}}}
+  /register:
+    post: {summary: 公開クライアントの登録, security: [], requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: client_id}}}
+  /token:
+    post: {summary: トークン発行と更新(PKCE S256), security: [], responses: {'200': {description: OK}}}
+  /authorize:
+    get: {summary: 外部Webクライアントの許可画面へ転送, security: [], responses: {'302': {description: 転送}}}
+
+  # ---- 呼び出し ----
+  /board/{board_id}:
+    get:
+      summary: 公開ボード(board_idは推測できない値)
+      security: []
+      parameters:
+        - {name: board_id, in: path, required: true, schema: {type: string}}
+        - {name: If-None-Match, in: header, schema: {type: string}}
+      responses: {'200': {description: seqと呼び出しの最小情報}, '304': {description: 変化なし}}
+  /api/v1/calls:
+    get: {summary: 自分宛の呼び出し, parameters: [{$ref: '#/components/parameters/After'}], responses: {'200': {description: OK}}}
+    post: {summary: 作成, x-permission: call.create, requestBody: {$ref: '#/components/requestBodies/Call'}, responses: {'201': {description: OK}}}
+  /api/v1/calls/{id}/{action}:
+    parameters:
+      - {$ref: '#/components/parameters/Id'}
+      - {name: action, in: path, required: true, schema: {enum: [claim, renew, done, failed, snooze, cancel]}}
+    post: {summary: 状態を変更, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: OK}, '409': {description: claim済み・lease失効}}}
+  /api/v1/mail:
+    get: {summary: 受信一覧, x-permission: mail.use, parameters: [{$ref: '#/components/parameters/After'}], responses: {'200': {description: OK}}}
+    post: {summary: 送信, x-permission: mail.use, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: OK}}}
+
+  # ---- PC ----
+  /api/v1/devices:
+    get: {summary: PC一覧, x-permission: device.view, responses: {'200': {description: OK}}}
+  /api/v1/devices/{id}/sign:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 表札, x-permission: device.view, responses: {'200': {description: OK}}}
+    put: {summary: 使用中・禁止の設定(AIはTTL必須), x-permission: device.view, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: OK}}}
+  /api/v1/devices/{id}/windows:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      summary: ウィンドウ一覧
+      x-permission: screen.view
+      responses:
+        '200':
+          description: OK
+          content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Window'}}}}
+  /api/v1/devices/{id}/windows/{window_id}/screenshot:
+    parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/WindowId'}]
+    post:
+      summary: ウィンドウだけを原寸で撮影
+      x-permission: screen.view
+      responses:
+        '200':
+          description: OK
+          content: {application/json: {schema: {$ref: '#/components/schemas/Capture'}}}
+        '423': {description: ロック画面・UAC}
+  /api/v1/devices/{id}/windows/{window_id}/input:
+    parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/WindowId'}]
+    post:
+      summary: ウィンドウ内座標でマウス・キー操作
+      x-permission: input.control
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/Input'}}}
+      responses: {'200': {description: OK}, '409': {description: stale_capture / obscured}, '423': {description: secure_desktop}}
+  /api/v1/devices/{id}/windows/{window_id}/state:
+    parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/WindowId'}]
+    post: {summary: 前面化・最小化・最大化・移動・サイズ変更・閉じる, x-permission: input.control, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: OK}}}
+  /api/v1/devices/{id}/jobs:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post:
+      summary: コマンドを実行(elevated=trueはcmd.adminも必要)
+      x-permission: cmd.run
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/Command'}}}
+      responses: {'202': {description: job_id}}
+  /api/v1/jobs/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 状態と出力(cursor以降), parameters: [{$ref: '#/components/parameters/After'}], responses: {'200': {description: OK}}}
+    delete: {summary: 子プロセスごと中止, responses: {'202': {description: OK}}}
+  /api/v1/devices/{id}/files:
+    parameters:
+      - {$ref: '#/components/parameters/Id'}
+      - {name: path, in: query, required: true, schema: {type: string}}
+    get: {summary: 一覧・読み取り, x-permission: file.read, responses: {'200': {description: OK}}}
+    put: {summary: 作成・上書き(上書きはIf-Match), x-permission: file.write, requestBody: {$ref: '#/components/requestBodies/Binary'}, responses: {'200': {description: OK}}}
+    delete: {summary: 削除, x-permission: file.delete, responses: {'202': {description: 承認待ちを含む}}}
+  /api/v1/devices/{id}/file-push:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post:
+      summary: PCのファイルを共有ファイルへ直接送る(file_pushジョブを作る)
+      description: device.view + file.write(共有) + file.read(PCのそのパス) が必要。本文は PUT /agent/v1/jobs/{id}/content。
+      x-permission: file.write
+      requestBody: {$ref: '#/components/requestBodies/Json'}
+      responses: {'202': {description: job_id、state、approval_id}}
+  /api/v1/devices/{id}/file-pull:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post:
+      summary: 共有ファイルをPCへ直接保存する(file_pullジョブを作る)
+      description: device.view + file.write(PCのそのパス) + 共有ファイルが読めること(添付受け取りの例外を含む)。本文は GET /agent/v1/jobs/{id}/content。
+      x-permission: file.write
+      requestBody: {$ref: '#/components/requestBodies/Json'}
+      responses: {'202': {description: job_id、state、approval_id}}
+
+  # ---- 共有ファイル・外部AI ----
+  /api/v1/files:
+    get: {summary: 共有ファイル一覧, x-permission: file.read, parameters: [{$ref: '#/components/parameters/After'}], responses: {'200': {description: OK}}}
+  /api/v1/files/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: ダウンロード(Range対応), x-permission: file.read, responses: {'200': {description: 全体}, '206': {description: 一部}}}
+    delete: {summary: 削除, x-permission: file.delete, responses: {'202': {description: 承認待ちを含む}}}
+  /api/v1/uploads:
+    post: {summary: 分割アップロード開始, x-permission: file.write, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: upload_id}}}
+  /api/v1/uploads/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 再開用に受け取り済みの番号を取得, x-permission: file.write, responses: {'200': {description: part_sizeとparts}}}
+  /api/v1/uploads/{id}/parts/{n}:
+    parameters:
+      - {$ref: '#/components/parameters/Id'}
+      - {name: n, in: path, required: true, schema: {type: integer, minimum: 1}}
+    put: {summary: 分割データ(上限はsettings), x-permission: file.write, requestBody: {$ref: '#/components/requestBodies/Binary'}, responses: {'204': {description: OK}}}
+  /api/v1/uploads/{id}/complete:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post: {summary: SHA-256を照合して確定, x-permission: file.write, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: OK}}}
+  /api/v1/ai/tasks:
+    post: {summary: Gemini APIを呼ぶ, x-permission: ai.invoke, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'202': {description: task_id}}}
+  /api/v1/ai/tasks/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 結果, x-permission: ai.invoke, responses: {'200': {description: OK}}}
+
+  # ---- エージェント(端末トークン専用) ----
+  /agent/v1/poll:
+    get: {summary: ジョブと停止指示を取得(25秒ロングポーリング), responses: {'200': {description: OK}, '204': {description: なし}}}
+  /agent/v1/heartbeat:
+    post: {summary: 状態・リソースを送り、停止状態を受け取る, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: OK}}}
+  /agent/v1/jobs/{id}/events:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post: {summary: 出力と結果を送る(連番付き), requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'204': {description: OK}}}
+  /agent/v1/jobs/{id}/content:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    put: {summary: file_push の本文(生のバイト列、端末トークン + そのジョブの running 確認), responses: {'204': {description: OK}, '409': {description: 受信済み・実行中でない}, '413': {description: 上限超過}}}
+    get: {summary: file_pull の本文(生のバイト列、Range可), responses: {'200': {description: 本文}, '403': {description: 停止・権限なし}, '409': {description: 実行中でない}}}
+
+  /mcp:
+    post: {summary: MCPの入口(同じ権限チェックを通る。2026-07-28 の subscriptions/listen は SSE を返す), requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: JSON-RPC または text/event-stream}}}
+
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer}
+  parameters:
+    Id: {name: id, in: path, required: true, schema: {type: string}}
+    WindowId: {name: window_id, in: path, required: true, schema: {type: string}}
+    After: {name: after, in: query, schema: {type: integer, minimum: 0}}
+  requestBodies:
+    Json:
+      required: true
+      content: {application/json: {schema: {type: object}}}
+    Binary:
+      required: true
+      content: {application/octet-stream: {schema: {type: string, format: binary}}}
+    Call:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [target_id, kind]
+            properties:
+              target_id: {type: string}
+              kind: {enum: [mail, task, board, approval, human_call, job_done]}
+              urgency: {enum: [low, normal, high, urgent], default: normal}
+              not_before: {type: string, format: date-time}
+              expires_at: {type: string, format: date-time}
+              detail_ref: {type: string}
+  responses:
+    Error:
+      description: 構造化エラー
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+  schemas:
+    Error:
+      type: object
+      required: [code, message, retryable]
+      properties:
+        code: {type: string}
+        message: {type: string}
+        retryable: {type: boolean}
+        required_permission: {type: string}
+    Grant:
+      type: object
+      required: [permission, effect]
+      properties:
+        permission: {enum: [device.view, screen.view, input.control, file.read, file.write, file.delete, cmd.run, cmd.admin, call.create, mail.use, ai.invoke]}
+        effect: {enum: [allow, deny, approve]}
+        device_id: {type: string}
+        path_prefix: {type: string}
+        expires_at: {type: string, format: date-time}
+    Rect:
+      type: object
+      required: [x, y, width, height]
+      properties: {x: {type: integer}, y: {type: integer}, width: {type: integer}, height: {type: integer}}
+    Window:
+      type: object
+      properties:
+        window_id: {type: string}
+        title: {type: string}
+        process: {type: string}
+        rect: {$ref: '#/components/schemas/Rect'}
+        foreground: {type: boolean}
+        minimized: {type: boolean}
+        elevated: {type: boolean}
+        monitor: {type: integer}
+        dpi: {type: integer}
+    Capture:
+      type: object
+      required: [capture_id, rect, image_base64, mime_type]
+      properties:
+        capture_id: {type: string}
+        rect: {$ref: '#/components/schemas/Rect'}
+        image_base64: {type: string}
+        mime_type: {enum: [image/png, image/jpeg]}
+    Point:
+      type: object
+      required: [x, y]
+      properties: {x: {type: integer, minimum: 0}, y: {type: integer, minimum: 0}}
+    Input:
+      type: object
+      required: [capture_id, action]
+      properties:
+        capture_id: {type: string}
+        action: {enum: [move, click, double_click, drag, scroll, keys, text]}
+        button: {enum: [left, right, middle], default: left}
+        at: {$ref: '#/components/schemas/Point'}
+        to: {$ref: '#/components/schemas/Point'}
+        delta_x: {type: integer}
+        delta_y: {type: integer}
+        keys: {type: array, items: {type: string}}
+        text: {type: string}
+    Command:
+      type: object
+      required: [command]
+      properties:
+        command: {type: string}
+        cwd: {type: string}
+        elevated: {type: boolean, default: false}
+        timeout_sec: {type: integer, minimum: 1, description: 省略時と上限はsettingsに従う}

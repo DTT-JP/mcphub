@@ -1,0 +1,354 @@
+// 画面操作の共通ロジック。OS 固有の呼び出しは Backend(Windows実装は screen_windows.go)に任せる。
+// capture_id の照合・stale_capture・obscured・secure_desktop・座標の範囲・キー名の解釈は
+// ここで行い、Linux 上のテストでも同じ判断を通る。
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Rect struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+type Window struct {
+	WindowID   string `json:"window_id"`
+	Title      string `json:"title"`
+	Process    string `json:"process"`
+	Rect       Rect   `json:"rect"`
+	Foreground bool   `json:"foreground"`
+	Minimized  bool   `json:"minimized"`
+	Elevated   bool   `json:"elevated"`
+	Monitor    int    `json:"monitor"`
+	DPI        int    `json:"dpi"`
+}
+
+type Capture struct {
+	CaptureID   string `json:"capture_id"`
+	Rect        Rect   `json:"rect"`
+	ImageBase64 string `json:"image_base64"`
+	MimeType    string `json:"mime_type"`
+}
+
+type Point struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
+type InputOp struct {
+	WindowID  string
+	CaptureID string
+	Action    string
+	Button    string
+	At        *Point
+	To        *Point
+	DeltaX    int
+	DeltaY    int
+	Keys      []string
+	Text      string
+}
+
+type WindowStateOp struct {
+	WindowID      string
+	Action        string
+	X, Y          *int
+	Width, Height *int
+}
+
+type CommandReq struct {
+	Command  string
+	Cwd      string
+	Elevated bool
+}
+
+// Backend は OS ごとに実装する。
+type Backend interface {
+	Windows() ([]Window, error)
+	// WindowRect は今の見た目の矩形。ウィンドウが無ければ false。
+	WindowRect(windowID string) (Rect, bool)
+	// Capture は縮小せずに撮る。最小化中は戻してから。PNG (大きければJPEG) を返す。
+	Capture(windowID string, maxBytes int64) (img []byte, mime string, rect Rect, err error)
+	Input(op InputOp, rect Rect) error
+	WindowState(op WindowStateOp) error
+	// Obscured は画面上の点がそのウィンドウ(または子)で覆われているか。
+	Obscured(windowID string, screen Point) bool
+	SecureDesktop() bool
+	Command(ctx context.Context, req CommandReq, emit func(stream string, data []byte)) (exitCode int, err error)
+}
+
+// ---- capture_id ----
+
+type captureEntry struct {
+	windowID string
+	rect     Rect
+	at       time.Time
+}
+
+type captureRegistry struct {
+	mu   sync.Mutex
+	m    map[string]captureEntry
+	now  func() time.Time
+	life time.Duration
+}
+
+func newCaptureRegistry() *captureRegistry {
+	return &captureRegistry{m: map[string]captureEntry{}, now: time.Now, life: 10 * time.Minute}
+}
+
+func (c *captureRegistry) add(windowID string, rect Rect) string {
+	b := make([]byte, 12)
+	rand.Read(b)
+	id := base64.RawURLEncoding.EncodeToString(b)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	for k, v := range c.m { // 古いものを片付ける
+		if now.Sub(v.at) > c.life || len(c.m) > 512 {
+			delete(c.m, k)
+		}
+	}
+	c.m[id] = captureEntry{windowID: windowID, rect: rect, at: now}
+	return id
+}
+
+func (c *captureRegistry) check(windowID, id string) (Rect, *jobError) {
+	c.mu.Lock()
+	e, ok := c.m[id]
+	c.mu.Unlock()
+	if !ok || e.windowID != windowID || c.now().Sub(e.at) > c.life {
+		return Rect{}, jobErr("stale_capture", "capture_id が無効です。撮影し直してください")
+	}
+	return e.rect, nil
+}
+
+func inRect(r Rect, p Point) bool {
+	return p.X >= 0 && p.Y >= 0 && p.X < r.Width && p.Y < r.Height
+}
+
+// ---- キー名の表(Windows の仮想キーコード。名前の解釈は共通) ----
+
+var namedKeys = map[string]uint16{
+	"ctrl": 0x11, "control": 0x11, "alt": 0x12, "menu": 0x12, "shift": 0x10, "win": 0x5B, "lwin": 0x5B, "meta": 0x5B,
+	"enter": 0x0D, "return": 0x0D, "esc": 0x1B, "escape": 0x1B, "tab": 0x09, "space": 0x20,
+	"backspace": 0x08, "bs": 0x08, "delete": 0x2E, "del": 0x2E, "insert": 0x2D, "ins": 0x2D,
+	"home": 0x24, "end": 0x23, "pageup": 0x21, "pgup": 0x21, "pagedown": 0x22, "pgdn": 0x22,
+	"up": 0x26, "arrowup": 0x26, "down": 0x28, "arrowdown": 0x28, "left": 0x25, "arrowleft": 0x25, "right": 0x27, "arrowright": 0x27,
+	"printscreen": 0x2C, "prtsc": 0x2C, "capslock": 0x14, "numlock": 0x90, "scrolllock": 0x91, "pause": 0x13,
+	"numpad0": 0x60, "numpad1": 0x61, "numpad2": 0x62, "numpad3": 0x63, "numpad4": 0x64,
+	"numpad5": 0x65, "numpad6": 0x66, "numpad7": 0x67, "numpad8": 0x68, "numpad9": 0x69,
+	"numpad*": 0x6A, "numpad+": 0x6B, "numpad-": 0x6D, "numpad.": 0x6E, "numpad/": 0x6F,
+	"-": 0xBD, "=": 0xBB, "[": 0xDB, "]": 0xDD, `\`: 0xDC, ";": 0xBA, "'": 0xDE, ",": 0xBC, ".": 0xBE, "/": 0xBF, "`": 0xC0,
+	"minus": 0xBD, "plus": 0xBB, "comma": 0xBC, "period": 0xBE, "slash": 0xBF,
+}
+
+func resolveKey(name string) (uint16, bool) {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if v, ok := namedKeys[n]; ok {
+		return v, true
+	}
+	if len(n) == 1 {
+		c := n[0]
+		if c >= 'a' && c <= 'z' {
+			return uint16(c - 'a' + 'A'), true
+		}
+		if c >= '0' && c <= '9' {
+			return uint16(c), true
+		}
+	}
+	if len(n) >= 2 && n[0] == 'f' {
+		ok := true
+		num := 0
+		for _, c := range n[1:] {
+			if c < '0' || c > '9' {
+				ok = false
+				break
+			}
+			num = num*10 + int(c-'0')
+		}
+		if ok && num >= 1 && num <= 24 {
+			return uint16(0x70 + num - 1), true
+		}
+	}
+	return 0, false
+}
+
+// parseKeys は ["ctrl","shift"] や ["ctrl+c"] を押す順の仮想キーコード列にする。
+func parseKeys(keys []string) ([]uint16, error) {
+	if len(keys) == 0 || len(keys) > 8 {
+		return nil, jobErr("bad_args", "keys は1〜8個にしてください")
+	}
+	var out []uint16
+	for _, k := range keys {
+		for _, part := range strings.Split(k, "+") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			v, ok := resolveKey(part)
+			if !ok {
+				return nil, jobErr("bad_args", "知らないキー名です: "+part)
+			}
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 || len(out) > 16 {
+		return nil, jobErr("bad_args", "keys が不正です")
+	}
+	return out, nil
+}
+
+// ---- Agent 側の画面操作(共通の判断) ----
+
+func (a *Agent) screenGate() *jobError {
+	if a.isStopped() {
+		return jobErr("stopped", "PC側で停止中です")
+	}
+	if !a.online() {
+		return jobErr("offline", "Hubと一定時間つながらないため画面操作を止めています")
+	}
+	return nil
+}
+
+func (a *Agent) windowsList() ([]Window, error) {
+	if e := a.screenGate(); e != nil {
+		return nil, e
+	}
+	return a.backend.Windows()
+}
+
+func (a *Agent) screenshot(windowID string) (*Capture, error) {
+	if e := a.screenGate(); e != nil {
+		return nil, e
+	}
+	if a.backend.SecureDesktop() {
+		return nil, jobErr("secure_desktop", "UAC確認画面またはロック画面では操作しません")
+	}
+	if windowID == "" || len(windowID) > 128 {
+		return nil, jobErr("bad_args", "window_id が必要です")
+	}
+	max := a.maxScreenshotBytes()
+	img, mime, rect, err := a.backend.Capture(windowID, max)
+	if err != nil {
+		return nil, asJobError(err)
+	}
+	if int64(len(img)) > max {
+		return nil, jobErr("too_large", "撮影画像が大きすぎます")
+	}
+	id := a.captures.add(windowID, rect)
+	return &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime}, nil
+}
+
+func (a *Agent) inputOp(op InputOp) error {
+	if e := a.screenGate(); e != nil {
+		return e
+	}
+	if a.backend.SecureDesktop() {
+		return jobErr("secure_desktop", "UAC確認画面またはロック画面では操作しません")
+	}
+	if op.WindowID == "" || op.CaptureID == "" {
+		return jobErr("bad_args", "window_id と capture_id が必要です")
+	}
+	rect, je := a.captures.check(op.WindowID, op.CaptureID)
+	if je != nil {
+		return je
+	}
+	cur, ok := a.backend.WindowRect(op.WindowID)
+	if !ok {
+		return jobErr("stale_capture", "ウィンドウがもうありません")
+	}
+	if cur != rect {
+		return jobErr("stale_capture", "撮影後にウィンドウが移動・リサイズされました")
+	}
+	if op.Button == "" {
+		op.Button = "left"
+	}
+	if op.Button != "left" && op.Button != "right" && op.Button != "middle" {
+		return jobErr("bad_args", "button が不正です")
+	}
+	obscuredAt := func(p Point) bool {
+		return a.backend.Obscured(op.WindowID, Point{X: rect.X + p.X, Y: rect.Y + p.Y})
+	}
+	switch op.Action {
+	case "move", "click", "double_click":
+		if op.At == nil || !inRect(rect, *op.At) {
+			return jobErr("bad_args", "at がウィンドウの範囲外です")
+		}
+		if obscuredAt(*op.At) {
+			return jobErr("obscured", "別のウィンドウが重なっています")
+		}
+	case "drag":
+		if op.At == nil || op.To == nil || !inRect(rect, *op.At) || !inRect(rect, *op.To) {
+			return jobErr("bad_args", "at と to がウィンドウの範囲外です")
+		}
+		if obscuredAt(*op.At) || obscuredAt(*op.To) {
+			return jobErr("obscured", "別のウィンドウが重なっています")
+		}
+	case "scroll":
+		if op.DeltaX == 0 && op.DeltaY == 0 {
+			return jobErr("bad_args", "delta_x か delta_y が必要です")
+		}
+		if op.DeltaX < -100 || op.DeltaX > 100 || op.DeltaY < -100 || op.DeltaY > 100 {
+			return jobErr("bad_args", "スクロール量が大きすぎます")
+		}
+		if op.At != nil {
+			if !inRect(rect, *op.At) {
+				return jobErr("bad_args", "at がウィンドウの範囲外です")
+			}
+			if obscuredAt(*op.At) {
+				return jobErr("obscured", "別のウィンドウが重なっています")
+			}
+		}
+	case "keys":
+		if _, err := parseKeys(op.Keys); err != nil {
+			return err
+		}
+	case "text":
+		if op.Text == "" || len(op.Text) > 4096 {
+			return jobErr("bad_args", "text が空か長すぎます")
+		}
+	default:
+		return jobErr("bad_args", "知らない action です")
+	}
+	err := a.backend.Input(op, rect)
+	if err != nil {
+		return asJobError(err)
+	}
+	return nil
+}
+
+func (a *Agent) windowStateOp(op WindowStateOp) error {
+	if e := a.screenGate(); e != nil {
+		return e
+	}
+	if a.backend.SecureDesktop() {
+		return jobErr("secure_desktop", "UAC確認画面またはロック画面では操作しません")
+	}
+	if op.WindowID == "" {
+		return jobErr("bad_args", "window_id が必要です")
+	}
+	switch op.Action {
+	case "focus", "minimize", "maximize", "restore", "close":
+	case "move":
+		if op.X == nil || op.Y == nil {
+			return jobErr("bad_args", "move には x と y が必要です")
+		}
+	case "resize":
+		if op.Width == nil || op.Height == nil || *op.Width <= 0 || *op.Height <= 0 || *op.Width > 32768 || *op.Height > 32768 {
+			return jobErr("bad_args", "resize には正しい width と height が必要です")
+		}
+	default:
+		return jobErr("bad_args", "知らない action です")
+	}
+	if err := a.backend.WindowState(op); err != nil {
+		return asJobError(err)
+	}
+	return nil
+}

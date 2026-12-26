@@ -1,0 +1,8 @@
+# 起動時の設定(変更後は再起動)
+listen = "127.0.0.1:8080"
+public_url = "https://hub.example.com"
+data_dir = "/var/lib/mcphub"
+web_client_url = "https://app.example.com"   # OAuth許可画面とCORS
+gemini_model = "gemini-3.8-flash"              # 依頼で指定がないときのモデル
+board_id = ""                                # 空なら初回起動時に自動生成
+# Gemini APIキーは環境変数 GEMINI_API_KEY で渡す(ここに書かない)

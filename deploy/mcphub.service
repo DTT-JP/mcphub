@@ -1,0 +1,18 @@
+[Unit]
+Description=MCP Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/mcphub -config /etc/mcphub/hub.toml
+EnvironmentFile=-/etc/mcphub/env
+User=mcphub
+StateDirectory=mcphub
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

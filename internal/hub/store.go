@@ -1,0 +1,260 @@
+package hub
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	assets "mcphub"
+)
+
+type bound struct {
+	Value   int64 `json:"value"`
+	Default int64 `json:"default"`
+	Min     int64 `json:"min"`
+	Max     int64 `json:"max"`
+}
+
+type Hub struct {
+	db      *sql.DB
+	defs    map[string]bound
+	now     func() time.Time
+	BoardID string
+
+	challenges map[string]challenge
+	mu         sync.Mutex
+	idem       fileLocks
+	buckets    map[string]*bucket
+
+	// 起動時の設定(hub.toml と環境変数)
+	PublicURL, WebClientURL, GeminiKey, GeminiModel string
+	geminiBase                                      string
+
+	changed   chan struct{}
+	agents    map[string]*agentState
+	filesDir  string
+	fileLocks fileLocks
+
+	// MCP subscriptions/listen の購読者
+	subMu sync.Mutex
+	subs  map[*subscriber]struct{}
+
+	// OAuth CIMD のメタデータ取得(キャッシュと同時取得の上限)
+	cimdMu    sync.Mutex
+	cimdCache map[string]cimdEntry
+	cimdSem   chan struct{}
+	// テスト用の差し替え(通常は nil)
+	cimdTestFetch  func(ctx context.Context, raw string) (cimdDoc, error)
+	cimdTestLookup func(ctx context.Context, host string) ([]net.IPAddr, error)
+	cimdTestDial   func(ctx context.Context, network, addr string) (net.Conn, error)
+	cimdTestRoots  *x509.CertPool
+}
+
+// Open はDBを開き、空ならschema.sqlを適用する。
+func Open(dbPath string) (*Hub, error) {
+	h := &Hub{now: time.Now, buckets: map[string]*bucket{}, challenges: map[string]challenge{},
+		changed: make(chan struct{}), agents: map[string]*agentState{}, geminiBase: geminiURL,
+		subs: map[*subscriber]struct{}{}, cimdCache: map[string]cimdEntry{}}
+	if err := json.Unmarshal(assets.Settings, &h.defs); err != nil {
+		return nil, fmt.Errorf("settings.json: %w", err)
+	}
+	db, err := sql.Open(driverName, dbPath)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // PRAGMAを保ち、書き込みを直列化する
+	h.db = db
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name='principals'`).Scan(&n); err != nil {
+		return nil, err
+	}
+	schema := assets.Schema
+	if n > 0 { // 既存DB: PRAGMAだけ適用
+		schema = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;"
+	}
+	if _, err := db.Exec(schema); err != nil {
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+	// 手順1の版で作ったDBに列を足す
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('calls') WHERE name='result_ref'`).Scan(&n); err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		if _, err := db.Exec(`ALTER TABLE calls ADD COLUMN result_ref TEXT`); err != nil {
+			return nil, err
+		}
+	}
+	// 手順4より前のDBに表と列を足す
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS upload_parts(file_id TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(file_id,n));
+		CREATE TABLE IF NOT EXISTS file_seq(seq INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT NOT NULL UNIQUE);
+		CREATE TABLE IF NOT EXISTS mail_attachments(mail_id TEXT NOT NULL REFERENCES mail(id) ON DELETE CASCADE, file_id TEXT NOT NULL, PRIMARY KEY(mail_id,file_id));`); err != nil {
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('files') WHERE name='part_size'`).Scan(&n); err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		if _, err := db.Exec(`ALTER TABLE files ADD COLUMN part_size INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, err
+		}
+	}
+	// 直接転送(PC⇔Hub)の記録
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS transfers(job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+		kind TEXT NOT NULL CHECK(kind IN('push','pull')), requester_id TEXT NOT NULL, device_id TEXT NOT NULL, path TEXT NOT NULL,
+		name TEXT, file_id TEXT, size INTEGER NOT NULL DEFAULT 0, sha256 TEXT, received INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+		CREATE INDEX IF NOT EXISTS transfers_device ON transfers(device_id);`); err != nil {
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+	// 承認、PC操作、OAuth、外部AIで使う列
+	for _, c := range [][3]string{{"approvals", "device_id", "TEXT"}, {"approvals", "path", "TEXT"}, {"approvals", "file_id", "TEXT"},
+		{"approvals", "valid_until", "INTEGER"}, {"jobs", "cancel", "INTEGER NOT NULL DEFAULT 0"},
+		{"jobs", "deadline", "INTEGER NOT NULL DEFAULT 0"}, {"oauth_clients", "principal_id", "TEXT"}} {
+		if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, c[0], c[1]).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			if _, err := db.Exec("ALTER TABLE " + c[0] + " ADD COLUMN " + c[1] + " " + c[2]); err != nil {
+				return nil, err
+			}
+		}
+	}
+	// 前回の起動で実行中だった依頼は続けられない
+	if _, err := db.Exec(`UPDATE ai_tasks SET state='failed',result='Hubが再起動しました' WHERE state='running'`); err != nil {
+		return nil, err
+	}
+	h.filesDir = filepath.Join(filepath.Dir(dbPath), "files")
+	if err := os.MkdirAll(h.filesDir, 0o700); err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+func (h *Hub) Close() error { return h.db.Close() }
+
+func (h *Hub) setting(key string) int64 {
+	d, ok := h.defs[key]
+	if !ok {
+		panic("unknown setting " + key)
+	}
+	var v int64
+	if h.db.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&v) == nil && v >= d.Min && v <= d.Max {
+		return v
+	}
+	return d.Default
+}
+
+func (h *Hub) seconds(key string) time.Duration { return time.Duration(h.setting(key)) * time.Second }
+
+func randString(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func hashToken(s string) []byte { x := sha256.Sum256([]byte(s)); return x[:] }
+
+// audit には本文やトークンを渡さない。
+func (h *Hub) audit(actor, action, target string, allowed bool, detail string) {
+	h.db.Exec(`INSERT INTO audit(at,actor_id,action,target,allowed,detail) VALUES(?,?,?,?,?,?)`,
+		h.now().Unix(), actor, action, target, allowed, detail)
+}
+
+// NewBootstrapCode は最初のクライアントを登録する一回限りのコードを発行する。
+func (h *Hub) NewBootstrapCode() (string, error) {
+	var n int
+	if err := h.db.QueryRow(`SELECT count(*) FROM clients WHERE revoked_at IS NULL`).Scan(&n); err != nil {
+		return "", err
+	}
+	if n > 0 {
+		return "", errors.New("クライアントは登録済みです(全部なくした場合は mcphub recover)")
+	}
+	ttl := h.seconds("bootstrap_code_sec")
+	code := randString(16)
+	if _, err := h.db.Exec(`DELETE FROM codes WHERE type='bootstrap'`); err != nil {
+		return "", err
+	}
+	_, err := h.db.Exec(`INSERT INTO codes(id,type,hash,data,expires_at) VALUES(?,'bootstrap',?,'{}',?)`,
+		randString(12), hashToken(code), h.now().Add(ttl).Unix())
+	return code, err
+}
+
+// Recover は全クライアントと持ち主のセッションを無効にして、登録コードを出し直す。
+// サーバーにログインできる人だけが実行できる。
+func (h *Hub) Recover() (string, error) {
+	now := h.now().Unix()
+	if _, err := h.db.Exec(`UPDATE tokens SET revoked_at=? WHERE type='session' AND revoked_at IS NULL`, now); err != nil {
+		return "", err
+	}
+	if _, err := h.db.Exec(`UPDATE clients SET revoked_at=? WHERE revoked_at IS NULL`, now); err != nil {
+		return "", err
+	}
+	h.audit("", "auth.recover", "", true, "")
+	return h.NewBootstrapCode()
+}
+
+// Cleanup は期限を過ぎた監査ログなどを削除する。
+func (h *Hub) Cleanup() {
+	days := h.setting("audit_retention_days")
+	h.db.Exec(`DELETE FROM audit WHERE at<?`, h.now().AddDate(0, 0, -int(days)).Unix())
+	h.db.Exec(`DELETE FROM codes WHERE expires_at<?`, h.now().Unix())
+	h.db.Exec(`DELETE FROM calls WHERE state NOT IN('pending','claimed') AND updated_at<?`,
+		h.now().Add(-time.Duration(h.setting("history_retention_hours"))*time.Hour).Unix())
+	h.db.Exec(`DELETE FROM idempotency WHERE expires_at<?`, h.now().Unix())
+	h.cleanupUploads()
+	h.sweepJobs()
+	old := h.now().Add(-time.Duration(h.setting("history_retention_hours")) * time.Hour).Unix()
+	h.db.Exec(`DELETE FROM jobs WHERE state IN('succeeded','failed','cancelled','unknown') AND updated_at<?`, old)
+	h.db.Exec(`DELETE FROM ai_tasks WHERE state<>'running' AND created_at<?`, old)
+	h.db.Exec(`DELETE FROM approvals WHERE state<>'pending' AND expires_at<? AND coalesce(valid_until,0)<?`, old, h.now().Unix())
+	h.db.Exec(`DELETE FROM tokens WHERE type IN('oauth_access','oauth_refresh') AND expires_at<?`, h.now().Unix())
+	// 一度も許可されなかったOAuthクライアントは消す
+	h.db.Exec(`DELETE FROM oauth_clients WHERE principal_id IS NULL AND created_at<?`, old)
+	h.db.Exec(`DELETE FROM transfers WHERE job_id NOT IN(SELECT id FROM jobs)`)
+	h.cleanTransferFiles()
+	h.mu.Lock()
+	h.buckets = map[string]*bucket{}
+	h.mu.Unlock()
+	h.cimdMu.Lock()
+	h.cimdCache = map[string]cimdEntry{}
+	h.cimdMu.Unlock()
+}
+
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func (h *Hub) allowRate(key string) bool {
+	rate, burst := float64(h.setting("rate_limit_per_sec")), float64(h.setting("rate_limit_burst"))
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
+	b := h.buckets[key]
+	if b == nil {
+		if len(h.buckets) > 65536 { // 無限に増やされないよう、いっぱいなら入れ替える
+			h.buckets = map[string]*bucket{}
+		}
+		b = &bucket{tokens: burst, last: now}
+		h.buckets[key] = b
+	}
+	b.tokens = min(burst, b.tokens+max(0, now.Sub(b.last).Seconds())*rate) // 時計が戻っても減らさない
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}

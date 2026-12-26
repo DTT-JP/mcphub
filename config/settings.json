@@ -1,0 +1,262 @@
+{
+  "challenge_sec": {
+    "default": 60,
+    "min": 10,
+    "max": 300
+  },
+  "admin_session_sec": {
+    "default": 43200,
+    "min": 300,
+    "max": 86400
+  },
+  "ai_token_max_sec": {
+    "default": 7776000,
+    "min": 3600,
+    "max": 31536000
+  },
+  "oauth_access_sec": {
+    "default": 3600,
+    "min": 300,
+    "max": 86400
+  },
+  "oauth_refresh_sec": {
+    "default": 2592000,
+    "min": 3600,
+    "max": 7776000
+  },
+  "reauth_valid_sec": {
+    "default": 300,
+    "min": 60,
+    "max": 900
+  },
+  "bootstrap_code_sec": {
+    "default": 600,
+    "min": 60,
+    "max": 3600
+  },
+  "pairing_code_sec": {
+    "default": 600,
+    "min": 60,
+    "max": 3600
+  },
+  "call_lease_sec": {
+    "default": 300,
+    "min": 30,
+    "max": 3600
+  },
+  "call_expire_sec": {
+    "default": 3600,
+    "min": 60,
+    "max": 604800
+  },
+  "agent_offline_stop_sec": {
+    "default": 30,
+    "min": 10,
+    "max": 300
+  },
+  "agent_poll_sec": {
+    "default": 25,
+    "min": 5,
+    "max": 60
+  },
+  "history_retention_hours": {
+    "default": 48,
+    "min": 1,
+    "max": 720
+  },
+  "audit_retention_days": {
+    "default": 90,
+    "min": 7,
+    "max": 365
+  },
+  "job_output_max_bytes": {
+    "default": 10485760,
+    "min": 65536,
+    "max": 52428800
+  },
+  "job_timeout_default_sec": {
+    "default": 43200,
+    "min": 60,
+    "max": 864000
+  },
+  "job_timeout_max_sec": {
+    "default": 864000,
+    "min": 60,
+    "max": 864000
+  },
+  "screenshot_max_bytes": {
+    "default": 20971520,
+    "min": 1048576,
+    "max": 31457280
+  },
+  "rate_limit_per_sec": {
+    "default": 10,
+    "min": 1,
+    "max": 100
+  },
+  "rate_limit_burst": {
+    "default": 20,
+    "min": 1,
+    "max": 200
+  },
+  "idempotency_hours": {
+    "default": 24,
+    "min": 1,
+    "max": 168
+  },
+  "upload_part_bytes": {
+    "default": 8388608,
+    "min": 1048576,
+    "max": 52428800
+  },
+  "shared_storage_max_bytes": {
+    "default": 32212254720,
+    "min": 1073741824,
+    "max": 42949672960
+  },
+  "upload_part_timeout_sec": {
+    "default": 600,
+    "min": 60,
+    "max": 3600
+  },
+  "upload_expire_hours": {
+    "default": 48,
+    "min": 1,
+    "max": 720
+  },
+  "approval_expire_sec": {
+    "default": 3600,
+    "min": 60,
+    "max": 86400
+  },
+  "approval_valid_max_sec": {
+    "default": 86400,
+    "min": 60,
+    "max": 604800
+  },
+  "job_queue_expire_sec": {
+    "default": 300,
+    "min": 30,
+    "max": 3600
+  },
+  "agent_request_timeout_sec": {
+    "default": 30,
+    "min": 5,
+    "max": 90
+  },
+  "device_file_max_bytes": {
+    "default": 8388608,
+    "min": 65536,
+    "max": 20971520
+  },
+  "oauth_request_sec": {
+    "default": 600,
+    "min": 60,
+    "max": 3600
+  },
+  "oauth_code_sec": {
+    "default": 60,
+    "min": 30,
+    "max": 600
+  },
+  "oauth_client_max": {
+    "default": 100,
+    "min": 1,
+    "max": 1000
+  },
+  "ai_file_max_bytes": {
+    "default": 10485760,
+    "min": 1024,
+    "max": 14680064
+  },
+  "ai_task_timeout_sec": {
+    "default": 300,
+    "min": 30,
+    "max": 1800
+  },
+  "ai_concurrency": {
+    "default": 2,
+    "min": 1,
+    "max": 10
+  },
+  "mcp_listen_keepalive_sec": {
+    "default": 15,
+    "min": 5,
+    "max": 120
+  },
+  "mcp_listen_max_total": {
+    "default": 64,
+    "min": 1,
+    "max": 1024
+  },
+  "mcp_listen_max_per_principal": {
+    "default": 4,
+    "min": 1,
+    "max": 64
+  },
+  "mcp_listen_ttl_sec": {
+    "default": 1800,
+    "min": 60,
+    "max": 86400
+  },
+  "cimd_timeout_sec": {
+    "default": 5,
+    "min": 1,
+    "max": 15
+  },
+  "cimd_max_bytes": {
+    "default": 65536,
+    "min": 1024,
+    "max": 262144
+  },
+  "cimd_cache_sec": {
+    "default": 600,
+    "min": 0,
+    "max": 86400
+  },
+  "cimd_max_redirects": {
+    "default": 2,
+    "min": 0,
+    "max": 5
+  },
+  "cimd_max_concurrent": {
+    "default": 4,
+    "min": 1,
+    "max": 32
+  },
+  "transfer_max_bytes": {
+    "default": 1073741824,
+    "min": 1048576,
+    "max": 10737418240
+  },
+  "transfer_timeout_sec": {
+    "default": 1800,
+    "min": 60,
+    "max": 7200
+  },
+  "pairing_pending_max": {
+    "default": 128,
+    "min": 10,
+    "max": 5000
+  },
+  "mail_body_max_bytes": {
+    "default": 65536,
+    "min": 1024,
+    "max": 1048576
+  },
+  "mail_subject_max_chars": {
+    "default": 998,
+    "min": 1,
+    "max": 4096
+  },
+  "mail_recipients_max": {
+    "default": 50,
+    "min": 1,
+    "max": 500
+  },
+  "mail_attachments_max": {
+    "default": 20,
+    "min": 1,
+    "max": 200
+  }
+}

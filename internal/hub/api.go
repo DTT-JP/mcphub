@@ -1,0 +1,319 @@
+package hub
+
+import (
+	"encoding/json"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const maxBody = 1 << 20
+
+type session struct {
+	Principal
+	TokenID, Type string
+	ClientID      string
+	ReauthUntil   int64
+}
+
+type apiError struct {
+	Status             int    `json:"-"`
+	Code               string `json:"code"`
+	Message            string `json:"message"`
+	Retryable          bool   `json:"retryable"`
+	RequiredPermission string `json:"required_permission,omitempty"`
+}
+
+func fail(status int, code, msg string) *apiError {
+	return &apiError{Status: status, Code: code, Message: msg, Retryable: status == 429 || status >= 500}
+}
+
+var (
+	errBad      = fail(400, "bad_request", "リクエストが不正です")
+	errAuth     = fail(401, "unauthorized", "認証が必要です")
+	errForbid   = fail(403, "forbidden", "権限がありません")
+	errNotFound = fail(404, "not_found", "見つかりません")
+	errInternal = fail(500, "internal", "内部エラー")
+)
+
+type handler func(r *http.Request, s *session) (int, any, *apiError)
+
+func write(w http.ResponseWriter, status int, v any) {
+	if status == 204 {
+		w.WriteHeader(status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func decode(r *http.Request, v any) *apiError {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if d.Decode(v) != nil || d.Decode(new(any)) != io.EOF {
+		return errBad
+	}
+	return nil
+}
+
+func (h *Hub) authenticate(r *http.Request) *session {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || tok == "" {
+		return nil
+	}
+	s := &session{}
+	err := h.db.QueryRow(`SELECT p.id,p.name,p.kind,p.disabled,t.id,t.type,coalesce(t.reauth_until,0),coalesce(t.client_id,'')
+		FROM tokens t JOIN principals p ON p.id=t.principal_id
+		WHERE t.hash=? AND t.type IN('session','ai','device','oauth_access') AND t.revoked_at IS NULL
+		AND (t.expires_at IS NULL OR t.expires_at>?)`, hashToken(tok), h.now().Unix()).
+		Scan(&s.ID, &s.Name, &s.Kind, &s.Disabled, &s.TokenID, &s.Type, &s.ReauthUntil, &s.ClientID)
+	if err != nil || s.Disabled {
+		return nil
+	}
+	return s
+}
+
+// level: public=認証なし / api=AI・持ち主 / admin=持ち主のみ
+// logout と unlock は持ち主の署名の扱いが特別なルート。
+func (h *Hub) wrap(level string, fn handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var s *session
+		key := clientIP(r)
+		if level != "public" {
+			if s = h.authenticate(r); s != nil {
+				key = s.ID
+			}
+		}
+		// 大きい本文は、認証できた相手の分割アップロードなどだけ受け付ける
+		limit := int64(maxBody)
+		if s != nil {
+			var large int64
+			var readTimeout time.Duration
+			switch {
+			case r.Pattern == partPattern && s.Kind != "device":
+				large = h.defs["upload_part_bytes"].Max
+				readTimeout = h.seconds("upload_part_timeout_sec")
+			case r.Pattern == putPattern && s.Kind != "device":
+				large = h.defs["device_file_max_bytes"].Max
+				readTimeout = h.seconds("upload_part_timeout_sec")
+			case r.Pattern == eventPattern && s.Kind == "device":
+				large = h.defs["screenshot_max_bytes"].Max * 2
+				readTimeout = h.seconds("upload_part_timeout_sec")
+			case r.Pattern == "PUT "+agentContentPattern && s.Kind == "device":
+				large = h.defs["transfer_max_bytes"].Max
+				readTimeout = h.seconds("transfer_timeout_sec")
+			}
+			if large > 0 {
+				limit = large
+				http.NewResponseController(w).SetReadDeadline(time.Now().Add(readTimeout))
+			}
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		var e *apiError
+		switch {
+		case !h.allowRate(key):
+			e = fail(429, "rate_limited", "回数の上限を超えました")
+		case level == "public":
+		case s == nil:
+			e = errAuth
+		case level == "agent" && s.Kind == "device" && s.Type == "device":
+		case level == "agent":
+			e = errForbid
+		case s.Kind == "device":
+			e = errForbid
+		case level == "admin" && (s.Kind != "admin" || s.Type != "session"):
+			e = errForbid
+			h.audit(s.ID, "admin.access", r.Method+" "+r.URL.Path, false, "")
+		case s.Kind == "admin":
+			e = h.checkOwner(r, s, level)
+		}
+		if e == nil {
+			status, v, ae := h.idempotent(r, s, fn)
+			if ae == nil {
+				if tag, ok := v.(versioned); ok {
+					w.Header().Set("ETag", etag(tag.version))
+					v = tag.body
+				}
+				if d, ok := v.(download); ok {
+					serveFile(w, r, d)
+					return
+				}
+				write(w, status, v)
+				return
+			}
+			e = ae
+		}
+		write(w, e.Status, e)
+	}
+}
+
+// 待受は127.0.0.1のみなので、Cloudflareが付けるIPを信用する。
+// ただし値はIPとして検証してから使う(任意の文字列をキーにしない)。
+func clientIP(r *http.Request) string {
+	if ip := r.Header.Get("CF-Connecting-IP"); ip != "" {
+		if p := net.ParseIP(strings.TrimSpace(ip)); p != nil {
+			return p.String()
+		}
+	}
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return ip
+}
+
+func (h *Hub) Handler() http.Handler {
+	m := http.NewServeMux()
+	for pattern, rt := range map[string]struct {
+		level string
+		fn    handler
+	}{
+		"POST /api/v1/auth/bootstrap":                              {"public", h.bootstrap},
+		"POST /api/v1/auth/challenge":                              {"public", h.newChallenge},
+		"POST /api/v1/auth/login":                                  {"public", h.login},
+		"POST /api/v1/auth/logout":                                 {"logout", h.logout},
+		"POST /api/v1/auth/reauth":                                 {"unlock", h.reauth},
+		"GET /api/admin/clients":                                   {"admin", h.listClients},
+		"DELETE /api/admin/clients/{id}":                           {"admin", h.revokeClient},
+		"GET /api/v1/calls":                                        {"api", h.listCalls},
+		"POST /api/v1/calls":                                       {"api", h.createCall},
+		"POST /api/v1/calls/{id}/{action}":                         {"api", h.actCall},
+		"GET /api/v1/mail":                                         {"api", h.listMail},
+		"POST /api/v1/mail":                                        {"api", h.sendMail},
+		"GET /api/admin/approvals":                                 {"admin", h.listApprovals},
+		"POST /api/admin/approvals/{id}":                           {"admin", h.decideApproval},
+		"GET /api/admin/oauth/requests/{id}":                       {"admin", h.getOAuthRequest},
+		"POST /api/admin/oauth/requests/{id}":                      {"admin", h.decideOAuth},
+		"GET /api/v1/devices/{id}/windows":                         {"api", h.listWindows},
+		"POST /api/v1/devices/{id}/windows/{window_id}/screenshot": {"api", h.screenshot},
+		"POST /api/v1/devices/{id}/windows/{window_id}/input": {"api", h.windowOp("input",
+			[]string{"move", "click", "double_click", "drag", "scroll", "keys", "text"})},
+		"POST /api/v1/devices/{id}/windows/{window_id}/state": {"api", h.windowOp("window_state",
+			[]string{"focus", "minimize", "maximize", "restore", "move", "resize", "close"})},
+		"POST /api/v1/devices/{id}/jobs":         {"api", h.createJob},
+		"POST /api/v1/devices/{id}/file-push":    {"api", h.filePush},
+		"POST /api/v1/devices/{id}/file-pull":    {"api", h.filePull},
+		"PUT " + agentContentPattern:             {"agent", h.agentPushContent},
+		"GET " + agentContentPattern:             {"agent", h.agentPullContent},
+		"GET /api/v1/jobs/{id}":                  {"api", h.getJob},
+		"DELETE /api/v1/jobs/{id}":               {"api", h.cancelJob},
+		"GET /api/v1/devices/{id}/files":         {"api", h.deviceFile("file.read", "file_read")},
+		putPattern:                               {"api", h.deviceFile("file.write", "file_write")},
+		"DELETE /api/v1/devices/{id}/files":      {"api", h.deviceFile("file.delete", "file_delete")},
+		"POST /api/v1/ai/tasks":                  {"api", h.createAITask},
+		"GET /api/v1/ai/tasks/{id}":              {"api", h.getAITask},
+		"GET /agent/v1/poll":                     {"agent", h.poll},
+		"POST /agent/v1/heartbeat":               {"agent", h.heartbeat},
+		eventPattern:                             {"agent", h.jobEvent},
+		"GET /api/v1/files":                      {"api", h.listFiles},
+		"GET /api/v1/files/{id}":                 {"api", h.getFile},
+		"DELETE /api/v1/files/{id}":              {"api", h.deleteFile},
+		"POST /api/v1/uploads":                   {"api", h.startUpload},
+		"GET /api/v1/uploads/{id}":               {"api", h.getUploadStatus},
+		partPattern:                              {"api", h.putPart},
+		"POST /api/v1/uploads/{id}/complete":     {"api", h.completeUpload},
+		"GET /api/v1/devices":                    {"api", h.devices},
+		"GET /api/v1/devices/{id}/sign":          {"api", h.getSign},
+		"PUT /api/v1/devices/{id}/sign":          {"api", h.putSign},
+		"POST /api/v1/pairing":                   {"public", h.startPairing},
+		"GET /api/v1/pairing/{id}":               {"public", h.pollPairing},
+		"POST /api/admin/pairing/approve":        {"admin", h.approvePairing},
+		"PUT /api/admin/principals/{id}":         {"admin", h.setDisabled},
+		"GET /api/admin/principals":              {"admin", h.listPrincipals},
+		"POST /api/admin/principals":             {"admin", h.addPrincipal},
+		"POST /api/admin/principals/{id}/tokens": {"admin", h.issueToken},
+		"DELETE /api/admin/tokens/{id}":          {"admin", h.revokeToken},
+		"GET /api/admin/principals/{id}/grants":  {"admin", h.getGrants},
+		"PUT /api/admin/principals/{id}/grants":  {"admin", h.putGrants},
+		"GET /api/admin/stops":                   {"admin", h.listStops},
+		"POST /api/admin/stops":                  {"admin", h.addStop},
+		"DELETE /api/admin/stops/{id}":           {"admin", h.deleteStop},
+		"GET /api/admin/settings":                {"admin", h.getSettings},
+		"PUT /api/admin/settings":                {"admin", h.putSettings},
+		"GET /api/admin/audit":                   {"admin", h.listAudit},
+	} {
+		m.HandleFunc(pattern, h.wrap(rt.level, rt.fn))
+	}
+	m.HandleFunc("GET /board/{board_id}", h.board)
+	m.HandleFunc("GET /.well-known/oauth-protected-resource", h.resourceMetadata)
+	m.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", h.resourceMetadata)
+	m.HandleFunc("GET /.well-known/oauth-authorization-server", h.serverMetadata)
+	m.HandleFunc("POST /register", h.register)
+	m.HandleFunc("GET /authorize", h.authorizeRequest)
+	m.HandleFunc("POST /token", h.token)
+	m.HandleFunc("POST /mcp", h.mcp(m))
+	return securityHeaders(h.cors(m))
+}
+
+// securityHeaders は API の応答にブラウザ側の余計な解釈をさせないヘッダーを付ける。
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hd := w.Header()
+		hd.Set("X-Content-Type-Options", "nosniff")
+		hd.Set("X-Frame-Options", "DENY")
+		hd.Set("Referrer-Policy", "no-referrer")
+		hd.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		hd.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		hd.Set("Cross-Origin-Resource-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// serveFile は Range と If-Range に対応して返す。内容はブラウザに解釈させない。
+func serveFile(w http.ResponseWriter, r *http.Request, d download) {
+	f, err := os.Open(d.path)
+	if err != nil {
+		write(w, 500, errInternal)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": d.name}))
+	w.Header().Set("ETag", `"`+d.sha+`"`)
+	http.ServeContent(w, r, "", d.at, f)
+}
+
+func rfc(unix int64) string { return time.Unix(unix, 0).UTC().Format(time.RFC3339) }
+
+func after(r *http.Request) (int64, *apiError) {
+	q := r.URL.Query().Get("after")
+	if q == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(q, 10, 64)
+	if err != nil || n < 0 {
+		return 0, errBad
+	}
+	return n, nil
+}
+
+func (h *Hub) devices(_ *http.Request, s *session) (int, any, *apiError) {
+	all, err := h.principals(`WHERE kind='device'`)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	type item struct {
+		Principal
+		Warning string `json:"warning,omitempty"`
+	}
+	items := []item{}
+	for _, d := range all {
+		if h.Authorize(Access{Permission: "device.view", DeviceID: d.ID}, s.Principal) != Allow {
+			continue
+		}
+		sign, err := h.sign(d.ID, s.Principal)
+		if err != nil {
+			return 0, nil, errInternal
+		}
+		items = append(items, item{d, sign.Warning})
+	}
+	return 200, map[string]any{"items": items}, nil
+}

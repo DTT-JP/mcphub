@@ -1,0 +1,53 @@
+# MCP Hub Agent アンインストーラー (管理者 PowerShell で実行)
+#
+#   .\uninstall.ps1               … プロセス停止・タスク削除・exe 削除(トークンと設定は残す)
+#   .\uninstall.ps1 -PurgeToken   … トークン(token.dat)と config.json も消す
+#   .\uninstall.ps1 -RemoveAll    … フォルダごと消す
+#   .\uninstall.ps1 -SkipExeRemoval … Inno Setup のアンインストーラーから呼ぶ用(exe 削除を任せる)
+#
+# 注意: トークンを消しても Hub 側の端末(主体)は残ります。
+# 不要になったら Hub の持ち主が次のように失効させてください:
+#   hubctl GET /api/admin/principals
+#   hubctl POST /api/admin/stops '{"scope":"device","target":"<PCのID>"}'
+#   (端末のトークンは DELETE /api/admin/tokens/{id} でも失効できます)
+
+param(
+    [switch]$PurgeToken,
+    [switch]$RemoveAll,
+    [switch]$SkipExeRemoval
+)
+
+$ErrorActionPreference = 'Stop'
+
+$Principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw '管理者権限で実行してください'
+}
+
+$Dir = Join-Path $env:ProgramFiles 'MCPHubAgent'
+$TaskName = 'MCPHubAgent'
+$Exe = Join-Path $Dir 'mcphub-agent.exe'
+
+Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
+Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+Get-Process -Name 'mcphub-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
+
+if ($PurgeToken -or $RemoveAll) {
+    Remove-Item (Join-Path $Dir 'token.dat') -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $Dir 'config.json') -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $Dir 'agent.log') -Force -ErrorAction SilentlyContinue
+}
+
+if (-not $SkipExeRemoval) {
+    Remove-Item $Exe -Force -ErrorAction SilentlyContinue
+}
+
+if ($RemoveAll) {
+    Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host 'MCP Hub Agent をアンインストールしました。'
+if (-not ($PurgeToken -or $RemoveAll)) {
+    Write-Host '端末トークンと設定は残しています(消す場合は -PurgeToken を付けて再実行)。'
+}
