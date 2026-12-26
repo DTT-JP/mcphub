@@ -13,11 +13,16 @@ REPO="${MCPHUB_REPO:-DTT-JP/mcphub}"
 HUB_URL="https://raw.githubusercontent.com/$REPO/main/scripts/hub.sh"
 DEFAULT_MODE="install"
 
-# コマンドが無ければ install を補う (オプションだけ渡された場合も含む)
-first="${1:-}"
-case "$first" in
-  ""|-*) set -- "$DEFAULT_MODE" "$@" ;;
-esac
+# コマンドが無ければ既定のコマンドを補う (オプションだけ渡された場合も含む)
+has_cmd=0
+for a in "$@"; do
+  case "$a" in
+    install|update|upgrade|configure|status|bootstrap|uninstall|help|-h|--help) has_cmd=1 ;;
+  esac
+done
+if [[ "$has_cmd" -eq 0 ]]; then
+  set -- "$DEFAULT_MODE" "$@"
+fi
 
 self="${BASH_SOURCE[0]:-}"
 dir=""
