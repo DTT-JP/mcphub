@@ -1,0 +1,23 @@
+# Build output (built by GitHub Actions, not committed)
+/dist/
+*.exe
+
+# Local database / runtime data
+*.db
+*.db-wal
+*.db-shm
+/data/
+*.log
+
+# Secrets and local config
+.env
+.env.*
+token.dat
+*.pem
+*.key
+
+# Local caches / OS files
+/.cache/
+/tmp/
+.DS_Store
+Thumbs.db
