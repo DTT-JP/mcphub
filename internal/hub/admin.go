@@ -79,6 +79,99 @@ func (h *Hub) setDisabled(r *http.Request, s *session) (int, any, *apiError) {
 	return 204, nil, nil
 }
 
+// deletePrincipal は主体(端末・AI)をDBから完全に削除する(端末の抹消)。
+// トークン・権限・表札・クライアント・その主体宛ての停止と承認待ちも片付ける。
+// 履歴(監査・メール・呼び出し・ジョブ)は残す。管理者(持ち主)は締め出しを防ぐため消せない。
+func (h *Hub) deletePrincipal(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	var name, kind string
+	err := h.db.QueryRow(`SELECT name,kind FROM principals WHERE id=?`, id).Scan(&name, &kind)
+	if err == sql.ErrNoRows {
+		return 0, nil, errNotFound
+	}
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	if kind == "admin" {
+		return 0, nil, fail(403, "forbidden", "管理者は削除できません")
+	}
+	tx, err := h.db.Begin()
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer tx.Rollback()
+	now := h.now().Unix()
+	// 外部キーで principals を指す表(トークン・クライアント・権限・表札)を先に消す。
+	// 履歴の表(監査・メール・呼び出し・ジョブ・承認)は残し、参照だけ閉じる。
+	for _, q := range []string{
+		`DELETE FROM tokens WHERE principal_id=?`,
+		`DELETE FROM grants WHERE principal_id=?`,
+		`DELETE FROM signs WHERE device_id=?`,
+		`DELETE FROM clients WHERE principal_id=?`,
+		`DELETE FROM stops WHERE scope IN ('principal','device') AND target=?`,
+		`DELETE FROM idempotency WHERE principal_id=?`,
+		`UPDATE oauth_clients SET principal_id=NULL WHERE principal_id=?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return 0, nil, errInternal
+		}
+	}
+	// この主体が待っている承認とジョブを閉じる(消えた依頼者を待ち続けない)。
+	if _, err := tx.Exec(`UPDATE approvals SET state='denied' WHERE state='pending' AND (requester_id=? OR device_id=?)`, id, id); err != nil {
+		return 0, nil, errInternal
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE state IN('queued','running','awaiting_approval') AND (requester_id=? OR device_id=?)`, now, id, id); err != nil {
+		return 0, nil, errInternal
+	}
+	// 承認済みで受け取り前のペアリング記録も消す(この主体を指すものだけで、クライアントの分は残す)。
+	if err := dropPairingCodes(tx, id); err != nil {
+		return 0, nil, errInternal
+	}
+	res, err := tx.Exec(`DELETE FROM principals WHERE id=? AND kind<>'admin'`, id)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return 0, nil, errNotFound
+	}
+	if tx.Commit() != nil {
+		return 0, nil, errInternal
+	}
+	h.audit(s.ID, "principal.delete", id, true, kind+" "+name)
+	return 204, nil, nil
+}
+
+// dropPairingCodes は data の中の主体IDが id を指すペアリング記録(codes.type='pairing')を消す。
+func dropPairingCodes(tx *sql.Tx, id string) error {
+	rows, err := tx.Query(`SELECT id,data FROM codes WHERE type='pairing'`)
+	if err != nil {
+		return err
+	}
+	var drop []string
+	for rows.Next() {
+		var cid, data string
+		if err := rows.Scan(&cid, &data); err != nil {
+			rows.Close()
+			return err
+		}
+		var p pairing
+		if json.Unmarshal([]byte(data), &p) == nil && p.PrincipalID == id {
+			drop = append(drop, cid)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, cid := range drop {
+		if _, err := tx.Exec(`DELETE FROM codes WHERE id=?`, cid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (h *Hub) issueToken(r *http.Request, s *session) (int, any, *apiError) {
 	var in struct {
 		Label   string

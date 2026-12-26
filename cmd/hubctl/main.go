@@ -1,4 +1,5 @@
-// hubctl は参照用の最小クライアント。鍵はファイル保存で、本人鍵はPINで暗号化する。
+// hubctl は MCP Hub の持ち主用ツール。鍵はファイル保存で、本人鍵はPINで暗号化する。
+// 対話画面 (TUI) と、非対話のサブコマンド、従来の生API呼び出しを1つのバイナリにまとめる。
 // 指紋などで守るクライアントは docs/CLIENT.md の手順で作る。
 package main
 
@@ -15,6 +16,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -22,15 +24,21 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"mcphub/internal/hub"
 )
 
-const minPIN, iterations = 6, 600_000
+const (
+	minPIN     = 6
+	iterations = 600_000
+	// Version はこの hubctl の版。Release のタグ v0.1.4 と合わせる。
+	Version = "0.1.4"
+)
 
 var (
 	b64    = base64.RawURLEncoding
@@ -45,6 +53,9 @@ type state struct {
 	UserKey   []byte `json:"user_key"` // PINで暗号化
 	Salt      []byte `json:"salt"`
 	Token     string `json:"token,omitempty"`
+
+	quiet   bool                   // true なら ETag を標準エラーに表示しない (TUI用)
+	pinFunc func() (string, error) // nil なら端末から PIN を読む
 }
 
 func must[T any](v T, err error) T {
@@ -63,12 +74,25 @@ func (s *state) save() {
 	must(0, os.WriteFile(file(), must(json.Marshal(s)), 0o600))
 }
 
+// readPIN は端末から PIN を1行読む。エコーを消せる端末では消す (Linux/Windows 共通)。
 func readPIN() string {
-	stty := func(a string) { c := exec.Command("stty", a); c.Stdin = os.Stdin; c.Run() }
 	fmt.Fprint(os.Stderr, "PIN: ")
-	stty("-echo")
-	defer func() { stty("echo"); fmt.Fprintln(os.Stderr) }()
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err == nil {
+			return strings.TrimSpace(string(b))
+		}
+	}
 	return strings.TrimSpace(must(stdin.ReadString('\n')))
+}
+
+// askPIN は PIN の入力を求める。TUI では画面内の入力欄に差し替える。
+func (s *state) askPIN() (string, error) {
+	if s.pinFunc != nil {
+		return s.pinFunc()
+	}
+	return readPIN(), nil
 }
 
 func (s *state) aead(pin string) cipher.AEAD {
@@ -76,21 +100,46 @@ func (s *state) aead(pin string) cipher.AEAD {
 	return must(cipher.NewGCM(must(aes.NewCipher(key))))
 }
 
-func (s *state) userKey() *ecdsa.PrivateKey {
-	if cached == nil {
-		cached = s.unlock(readPIN())
-	}
-	return cached
-}
-
-func (s *state) unlock(pin string) *ecdsa.PrivateKey {
+func (s *state) unlock(pin string) (*ecdsa.PrivateKey, error) {
 	g := s.aead(pin)
 	n := g.NonceSize()
+	if len(s.UserKey) <= n {
+		return nil, errors.New("保存された鍵が壊れています")
+	}
 	der, err := g.Open(nil, s.UserKey[:n], s.UserKey[n:], nil)
 	if err != nil {
-		log.Fatal("PINが違います")
+		return nil, errors.New("PINが違います")
 	}
-	return must(x509.ParseECPrivateKey(der))
+	k, err := x509.ParseECPrivateKey(der)
+	if err != nil {
+		return nil, errors.New("保存された鍵を読めません")
+	}
+	return k, nil
+}
+
+// userKeyE は本人鍵を返す。まだロック中なら PIN を聞いて解錠する。
+func (s *state) userKeyE() (*ecdsa.PrivateKey, error) {
+	if cached != nil {
+		return cached, nil
+	}
+	pin, err := s.askPIN()
+	if err != nil {
+		return nil, err
+	}
+	k, err := s.unlock(pin)
+	if err != nil {
+		return nil, err
+	}
+	cached = k
+	return k, nil
+}
+
+func (s *state) userKey() *ecdsa.PrivateKey {
+	k, err := s.userKeyE()
+	if err != nil {
+		log.Fatal(err)
+	}
+	return k
 }
 
 func (s *state) clientKey() *ecdsa.PrivateKey { return must(x509.ParseECPrivateKey(s.ClientKey)) }
@@ -100,19 +149,33 @@ func public(k *ecdsa.PrivateKey) string {
 }
 
 // send は user が nil でなければ本人鍵の署名も付ける。challenge が空なら署名しない。
+// 429 (回数制限) はチャレンジを使う前に返るので、同じ署名で送り直せる。
 func (s *state) send(method, uri string, body []byte, challenge string, client, user *ecdsa.PrivateKey, headers ...string) (int, []byte) {
+	code, b, _, err := s.sendE(method, uri, body, challenge, client, user, headers...)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return code, b
+}
+
+func (s *state) sendE(method, uri string, body []byte, challenge string, client, user *ecdsa.PrivateKey, headers ...string) (int, []byte, string, error) {
 	for try := 0; ; try++ {
-		// 429はチャレンジを使う前に返るので、同じ署名で送り直せる
-		code, b := s.sendOnce(method, uri, body, challenge, client, user, headers...)
+		code, b, etag, err := s.sendOnce(method, uri, body, challenge, client, user, headers...)
+		if err != nil {
+			return 0, nil, "", err
+		}
 		if code != 429 || try == 30 {
-			return code, b
+			return code, b, etag, nil
 		}
 		time.Sleep(time.Second)
 	}
 }
 
-func (s *state) sendOnce(method, uri string, body []byte, challenge string, client, user *ecdsa.PrivateKey, headers ...string) (int, []byte) {
-	req := must(http.NewRequest(method, s.URL+uri, bytes.NewReader(body)))
+func (s *state) sendOnce(method, uri string, body []byte, challenge string, client, user *ecdsa.PrivateKey, headers ...string) (int, []byte, string, error) {
+	req, err := http.NewRequest(method, s.URL+uri, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, "", err
+	}
 	for i := 0; i+1 < len(headers); i += 2 {
 		req.Header.Set(headers[i], headers[i+1])
 	}
@@ -126,61 +189,127 @@ func (s *state) sendOnce(method, uri string, body []byte, challenge string, clie
 				continue
 			}
 			sum := sha256.Sum256(hub.SignedMessage(role, challenge, method, req.URL.RequestURI(), body))
+			sig, err := ecdsa.SignASN1(rand.Reader, k, sum[:])
+			if err != nil {
+				return 0, nil, "", err
+			}
 			header := map[string]string{"client": "X-Client-Signature", "user": "X-User-Signature"}[role]
-			req.Header.Set(header, b64.EncodeToString(must(ecdsa.SignASN1(rand.Reader, k, sum[:]))))
+			req.Header.Set(header, b64.EncodeToString(sig))
 		}
 	}
-	res := must((&http.Client{Timeout: 10 * time.Minute}).Do(req))
-	defer res.Body.Close()
-	if tag := res.Header.Get("ETag"); tag != "" && strings.HasPrefix(uri, "/api/admin/") {
-		fmt.Fprintln(os.Stderr, "ETag:", tag) // PUTの4番目の引数に渡す
+	res, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
+	if err != nil {
+		return 0, nil, "", fmt.Errorf("Hub に接続できません: %v", err)
 	}
-	return res.StatusCode, must(io.ReadAll(res.Body))
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil {
+		return 0, nil, "", err
+	}
+	etag := res.Header.Get("ETag")
+	if etag != "" && strings.HasPrefix(uri, "/api/admin/") && !s.quiet {
+		fmt.Fprintln(os.Stderr, "ETag:", etag) // PUTの4番目の引数に渡す
+	}
+	return res.StatusCode, b, etag, nil
+}
+
+func (s *state) challengeE() (string, error) {
+	body := must(json.Marshal(map[string]string{"client_id": s.ClientID}))
+	code, b, _, err := s.sendE("POST", "/api/v1/auth/challenge", body, "", nil, nil)
+	if err != nil {
+		return "", err
+	}
+	var out struct{ Challenge string }
+	if code != 200 || json.Unmarshal(b, &out) != nil {
+		return "", fmt.Errorf("このクライアントは登録されていません: %s", apiErrSummary(code, b))
+	}
+	return out.Challenge, nil
 }
 
 func (s *state) challenge() string {
-	code, b := s.send("POST", "/api/v1/auth/challenge", must(json.Marshal(map[string]string{"client_id": s.ClientID})), "", nil, nil)
-	var out struct{ Challenge string }
-	if code != 200 || json.Unmarshal(b, &out) != nil {
-		log.Fatalf("このクライアントは登録されていません: %s", b)
+	c, err := s.challengeE()
+	if err != nil {
+		log.Fatal(err)
 	}
-	return out.Challenge
+	return c
 }
 
-func (s *state) login() {
+func (s *state) login() error {
 	s.Token = ""
-	user := s.userKey()
+	user, err := s.userKeyE()
+	if err != nil {
+		return err
+	}
+	ch, err := s.challengeE()
+	if err != nil {
+		return err
+	}
 	body := must(json.Marshal(map[string]string{"client_id": s.ClientID}))
-	code, b := s.send("POST", "/api/v1/auth/login", body, s.challenge(), s.clientKey(), user)
+	code, b, _, err := s.sendE("POST", "/api/v1/auth/login", body, ch, s.clientKey(), user)
+	if err != nil {
+		return err
+	}
 	var out struct{ Token string }
 	if code != 200 || json.Unmarshal(b, &out) != nil {
-		log.Fatalf("ログイン失敗: %s", b)
+		return fmt.Errorf("ログイン失敗: %s", apiErrSummary(code, b))
 	}
 	s.Token = out.Token
 	s.save()
+	return nil
 }
 
-// call はログインと本人確認を必要なときだけ行う。
+// call はログインと本人確認を必要なときだけ行う。失敗したら log.Fatal。
 func (s *state) call(method, uri string, body []byte, headers []string) (int, []byte) {
+	code, b, _, err := s.callFull(method, uri, body, headers)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return code, b
+}
+
+// callFull は call のエラーを返す版。応答の ETag も返す。
+func (s *state) callFull(method, uri string, body []byte, headers []string) (int, []byte, string, error) {
 	if s.Token == "" {
-		s.login()
+		if err := s.login(); err != nil {
+			return 0, nil, "", err
+		}
 	}
 	for try := 0; ; try++ {
 		var user *ecdsa.PrivateKey
 		if method != "GET" {
-			user = s.userKey()
+			k, err := s.userKeyE()
+			if err != nil {
+				return 0, nil, "", err
+			}
+			user = k
 		}
-		code, b := s.send(method, uri, body, s.challenge(), s.clientKey(), user, headers...)
+		ch, err := s.challengeE()
+		if err != nil {
+			return 0, nil, "", err
+		}
+		code, b, etag, err := s.sendE(method, uri, body, ch, s.clientKey(), user, headers...)
+		if err != nil {
+			return 0, nil, "", err
+		}
 		switch {
 		case try == 0 && code == 401:
-			s.login()
+			if err := s.login(); err != nil {
+				return 0, nil, "", err
+			}
 		case try == 0 && code == 403 && bytes.Contains(b, []byte("reauth_required")):
-			c, r := s.send("POST", "/api/v1/auth/reauth", nil, s.challenge(), s.clientKey(), s.userKey())
+			u, err := s.userKeyE()
+			if err != nil {
+				return 0, nil, "", err
+			}
+			c, r, _, err := s.sendE("POST", "/api/v1/auth/reauth", nil, ch, s.clientKey(), u)
+			if err != nil {
+				return 0, nil, "", err
+			}
 			if c != 200 {
-				log.Fatalf("本人確認に失敗: %s", r)
+				return 0, nil, "", fmt.Errorf("本人確認に失敗: %s", apiErrSummary(c, r))
 			}
 		default:
-			return code, b
+			return code, b, etag, nil
 		}
 	}
 }
@@ -208,8 +337,12 @@ func newState(raw, pin string) *state {
 }
 
 func load() *state {
+	b, err := os.ReadFile(file())
+	if err != nil {
+		log.Fatalf("まだ登録されていません（%s がありません）。\n先に次のどちらかを実行してください:\n  hubctl register <URL> <登録コード> <名前>\n  hubctl pair <URL> <名前>", file())
+	}
 	s := &state{}
-	must(0, json.Unmarshal(must(os.ReadFile(file())), s))
+	must(0, json.Unmarshal(b, s))
 	return s
 }
 
@@ -224,7 +357,10 @@ func register(raw, uri string, fields map[string]string) (*state, []byte) {
 		log.Fatal("PINが一致しません")
 	}
 	s := newState(raw, pin)
-	user := s.unlock(pin)
+	user, err := s.unlock(pin)
+	if err != nil {
+		log.Fatal(err)
+	}
 	fields["client_key"], fields["user_key"] = public(s.clientKey()), public(user)
 	code, b := s.send("POST", uri, must(json.Marshal(fields)), hub.RegisterChallenge, s.clientKey(), user)
 	if code != 201 {
@@ -235,7 +371,142 @@ func register(raw, uri string, fields map[string]string) (*state, []byte) {
 
 func main() {
 	log.SetFlags(0)
-	a := os.Args[1:]
+	if err := execArgs(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "エラー:", err)
+		os.Exit(1)
+	}
+}
+
+// execArgs はコマンドライン引数を振り分ける (テスト用に error を返す)。
+func execArgs(a []string) error {
+	r, err := parseRoute(a)
+	if err != nil {
+		return err
+	}
+	switch r.cmd {
+	case "help":
+		fmt.Print(helpText())
+		return nil
+	case "version":
+		fmt.Printf("hubctl v%s\n", Version)
+		return nil
+	case "tui-or-help":
+		if isTTY() {
+			return runTUI()
+		}
+		fmt.Print(helpText())
+		return nil
+	case "tui":
+		if !isTTY() {
+			return errors.New("TUI は対話端末（TTY）でのみ開けます。コマンドの一覧は `hubctl help` です")
+		}
+		return runTUI()
+	case "raw":
+		return runRaw(r)
+	case "register", "pair", "upload", "download", "push", "pull":
+		return runLegacy(r)
+	case "status":
+		return cliStatus(load())
+	case "approve":
+		return cliApprove(load(), r.args)
+	case "devices":
+		return cliDevices(load())
+	case "device":
+		return cliDevice(load(), r.args)
+	case "clients":
+		return cliClients(load())
+	case "client":
+		return cliClient(load(), r.args)
+	case "ai":
+		return cliAI(load(), r.args)
+	case "grants":
+		return cliGrants(load(), r.args)
+	case "grant":
+		return cliGrant(load(), r.args)
+	case "approvals":
+		return cliApprovals(load())
+	case "allow":
+		return cliDecide(load(), r.args, "allow")
+	case "deny":
+		return cliDecide(load(), r.args, "deny")
+	case "audit":
+		return cliAudit(load(), r.args)
+	case "stops":
+		return cliStops(load())
+	case "stop":
+		return cliStop(load(), r.args)
+	case "resume":
+		return cliResume(load(), r.args)
+	}
+	return fmt.Errorf("不明なコマンドです: %s", r.cmd)
+}
+
+// route は引数の振り分け結果。
+type route struct {
+	cmd     string
+	method  string // raw のとき
+	path    string
+	body    string
+	ifMatch string
+	args    []string // サブコマンド以降の引数
+}
+
+// parseRoute は引数だけを見て何をするか決める (ネットワークには触らない)。
+func parseRoute(a []string) (route, error) {
+	if len(a) == 0 {
+		return route{cmd: "tui-or-help"}, nil
+	}
+	head := a[0]
+	if m := strings.ToUpper(head); m == "GET" || m == "POST" || m == "PUT" || m == "DELETE" || m == "PATCH" {
+		if len(a) < 2 || len(a) > 4 {
+			return route{}, fmt.Errorf("使い方: hubctl %s <パス> [JSON] [If-Match]", m)
+		}
+		r := route{cmd: "raw", method: m, path: a[1]}
+		if len(a) > 2 {
+			r.body = a[2]
+		}
+		if len(a) > 3 {
+			r.ifMatch = a[3]
+		}
+		return r, nil
+	}
+	switch head {
+	case "help", "-h", "--help", "usage":
+		return route{cmd: "help"}, nil
+	case "version", "-version", "--version", "-v":
+		return route{cmd: "version"}, nil
+	case "tui", "ui", "menu":
+		return route{cmd: "tui"}, nil
+	case "register", "pair", "upload", "download", "push", "pull",
+		"status", "approve", "devices", "device", "clients", "client", "ai",
+		"grants", "grant", "approvals", "allow", "deny", "audit", "stops", "stop", "resume":
+		return route{cmd: head, args: a[1:]}, nil
+	}
+	return route{}, fmt.Errorf("不明なコマンドです: %s\n`hubctl help` で使い方を確認できます。", head)
+}
+
+// runRaw は従来の生API呼び出し: hubctl GET|POST|PUT|DELETE|PATCH /api/... [JSON] [If-Match]。
+func runRaw(r route) error {
+	s := load()
+	var body []byte
+	if r.body != "" {
+		body = []byte(r.body)
+	}
+	var headers []string
+	if r.ifMatch != "" {
+		headers = []string{"If-Match", r.ifMatch}
+	}
+	code, b, _, err := s.callFull(r.method, r.path, body, headers)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%d %s\n", code, b)
+	return nil
+}
+
+// runLegacy は従来からのコマンド (register / pair / upload / download / push / pull) をそのまま動かす。
+func runLegacy(r route) error {
+	a := append([]string{r.cmd}, r.args...)
 	if len(a) == 4 && a[0] == "register" {
 		s, b := register(a[1], "/api/v1/auth/bootstrap", map[string]string{"code": a[2], "name": a[3]})
 		var out struct {
@@ -245,7 +516,7 @@ func main() {
 		s.ClientID = out.ClientID
 		s.save()
 		fmt.Println("登録しました")
-		return
+		return nil
 	}
 	if len(a) == 3 && a[0] == "pair" {
 		s, b := register(a[1], "/api/v1/pairing", map[string]string{"name": a[2], "kind": "client"})
@@ -269,7 +540,7 @@ func main() {
 				s.ClientID = out.ClientID
 				s.save()
 				fmt.Println("登録しました")
-				return
+				return nil
 			}
 		}
 	}
@@ -279,11 +550,11 @@ func main() {
 			id = a[2]
 		}
 		load().upload(a[1], id)
-		return
+		return nil
 	}
 	if len(a) == 3 && a[0] == "download" {
 		load().download(a[1], a[2])
-		return
+		return nil
 	}
 	if (len(a) == 3 || len(a) == 4) && a[0] == "push" { // PC→Hub
 		body := map[string]any{"path": a[2]}
@@ -291,7 +562,7 @@ func main() {
 			body["name"] = a[3]
 		}
 		load().transfer("/api/v1/devices/"+a[1]+"/file-push", body)
-		return
+		return nil
 	}
 	if (len(a) == 4 || len(a) == 5) && a[0] == "pull" { // Hub→PC
 		body := map[string]any{"file_id": a[2], "path": a[3]}
@@ -299,20 +570,7 @@ func main() {
 			body["if_match"] = a[4]
 		}
 		load().transfer("/api/v1/devices/"+a[1]+"/file-pull", body)
-		return
+		return nil
 	}
-	if len(a) < 2 || len(a) > 4 {
-		log.Fatal("使い方:\n  hubctl register <URL> <コード> <名前>\n  hubctl pair <URL> <名前>\n  hubctl upload <ファイル> [upload_id]\n  hubctl download <ファイルID> <保存先>\n  hubctl push <PCのID> <PCのパス> [共有名]\n  hubctl pull <PCのID> <ファイルID> <PCのパス> [上書き前のsha256]\n  hubctl <METHOD> <パス> [JSON] [If-Match]")
-	}
-	s := load()
-	var body []byte
-	if len(a) > 2 {
-		body = []byte(a[2])
-	}
-	var headers []string
-	if len(a) > 3 {
-		headers = []string{"If-Match", a[3]}
-	}
-	code, b := s.call(strings.ToUpper(a[0]), a[1], body, headers)
-	fmt.Printf("%d %s\n", code, b)
+	return fmt.Errorf("使い方:\n  hubctl register <URL> <コード> <名前>\n  hubctl pair <URL> <名前>\n  hubctl upload <ファイル> [upload_id]\n  hubctl download <ファイルID> <保存先>\n  hubctl push <PCのID> <PCのパス> [共有名]\n  hubctl pull <PCのID> <ファイルID> <PCのパス> [上書き前のsha256]\n  hubctl <METHOD> <パス> [JSON] [If-Match]\nコマンドの一覧は `hubctl help` です。")
 }

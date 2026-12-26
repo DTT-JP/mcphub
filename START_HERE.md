@@ -49,8 +49,10 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh |
    黒い画面に **8文字のコード** が出たら、Hub に登録済みの端末から承認します:
 
    ```bash
-   hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'
+   hubctl approve XXXXXXXX
    ```
+
+   （従来の `hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'` でも同じ。`hubctl` を引数なしで開く対話画面の「2 PC」→ `a` でも承認できます）
 
    承認されると、エージェントがそのまま起動します (通知領域にアイコン)。
 - **更新**は、スタートメニューの「MCP Hub Agent」→ **「MCP Hub Agent を更新」** をクリックするだけ
@@ -59,6 +61,10 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh |
   `-Check` で確認だけ、`-Version v0.1.1` で版の指定もできます。`config.json` と `token.dat` はそのまま残ります。
 - アンインストールは Windows の「設定 > アプリ」(またはコントロールパネルの「プログラムと機能」) から。
   保存された端末トークン (`token.dat`) と設定 (`config.json`) を残すか消すか聞かれます。
+- すでにインストール済みの PC で **`mcphub-agent-setup.exe` をもう一度開くと、最初にメンテナンス画面** が出ます:
+  - **更新 / 修復（おすすめ）**: 既存のインストール先でプログラムだけ入れ替え。`config.json`・`token.dat`・ACL はそのまま、再ペアリングもせず、`MCPHubAgent` タスクを再起動します。
+  - **設定を変更（再構成 / 再ペアリング）**: Hub の URL・PC 名・タスク・ACL・hubctl の有無を変更（既存の値が入った状態で始まります。最後の画面で「端末の登録を今すぐ始める」を選べます）。
+  - **アンインストール**: 既存のアンインストーラーを起動して、何も変更せずセットアップを終えます。
 
 > 手動でじっくり入れたい場合は、下の「3. Hub の導入」「4. Windows エージェントの導入」の手順でも同じように入れられます。
 
@@ -148,7 +154,8 @@ powershell -ExecutionPolicy Bypass -File ..\..\deploy\windows\install.ps1
 & "C:\Program Files\MCPHubAgent\mcphub-agent.exe" -pair https://hub.example.com
 
 # 3) 表示された 8 文字のコードを持ち主が承認する(登録済みの hubctl から)
-hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'
+hubctl approve XXXXXXXX
+#   (従来の hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}' でも同じ)
 ```
 
 - 登録が終わるとタスクスケジューラ `MCPHubAgent` が「最上位の特権」で常駐します(通知領域にアイコン)。
@@ -156,6 +163,52 @@ hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'
 - 端末トークンは DPAPI(このPCの管理者のみ復号可)で `token.dat` に暗号化保存。ログにも出しません。
 - アンインストール: `powershell -ExecutionPolicy Bypass -File deploy\windows\uninstall.ps1`(`-PurgeToken` でトークンも削除)。
 - `mcphub-agent-setup.exe` は Release に添付済みです。自分で作る場合は `deploy/windows/mcphub-agent.iss` を `ISCC.exe` でコンパイルします (GitHub Actions の `build-installer` ジョブが毎回同じことをしています)。
+
+## 4.5 hubctl の使い方（対話画面 TUI ＋ 非対話コマンド）
+
+`hubctl` は1つのバイナリにまとまっています。用途に合わせて2つの使い方ができます。
+
+### 対話画面（TUI）
+端末（TTY）で引数なしの `hubctl`（または `hubctl tui`）を実行すると、8つのタブの画面が開きます。
+
+| タブ | できること | 主なキー |
+|---|---|---|
+| 1 概要 | クライアント・PC・AI・承認待ち・緊急停止の件数 | `r` 更新 |
+| 2 PC | Windows PC の一覧 | `e`/`Enter` 有効⇔無効, `a` ペアリング承認, `x`/`Delete` 完全抹消 |
+| 3 AI | AI 主体の一覧 | `n` 追加, `t` トークン発行, `e` 有効⇔無効, `x`/`Delete` 完全抹消 |
+| 4 権限 | AI/持ち主の権限をチェックボックスで編集 | `Space` 切替, `p` プリセット, `s` 保存（ETag自動）, `[` `]` 対象切替 |
+| 5 承認待ち | 承認待ちの依頼 | `a` 許可, `d` 拒否（`y/n` 確認あり） |
+| 6 端末 | 登録済みクライアント | `x`/`Delete` 削除（`y/n` 確認あり、最後の1台は不可） |
+| 7 緊急停止 | 停止の一覧・追加・解除 | `n` 追加, `d`/`Enter` 解除（`y/n` 確認あり） |
+| 8 監査ログ | 最近の操作履歴 | `r` 更新 |
+
+- 共通キー: `↑↓`/`jk` 移動、`Tab`/`Shift+Tab`/`←→`/`1〜8` タブ切替、`Enter`/`Space` 操作、`?` 日本語ヘルプ、`q` 終了、`Esc` ダイアログを閉じる。
+- 無効化・抹消・クライアント削除・承認の拒否/許可・緊急停止は `y/n` の確認が出ます。
+- 初回や本人確認では画面内で PIN を聞きます（`*` で隠れます）。
+- 文字化けするときは Windows のコンソールで先に `chcp 65001` を実行してください。
+
+### 非対話コマンド（スクリプト・パイプ向け）
+```bash
+hubctl status                                 # 状態のまとめ
+hubctl approve <コード>                       # PC のペアリングを承認
+hubctl devices                                # PC の一覧
+hubctl device disable|enable <ID|名前>        # 一時停止 / 再開
+hubctl device rm <ID|名前>                    # PC を完全に抹消（トークン・権限・登録情報も削除）
+hubctl ai                                     # AI の一覧
+hubctl ai add <名前> / hubctl ai token <ID|名前> [ラベル] / hubctl ai rm <ID|名前>
+hubctl grants <ID|名前>                       # いまの権限
+hubctl grant <ID|名前> <プリセット|権限,...> [--replace]   # 権限を付与（ETag自動）
+hubctl approvals / hubctl allow <ID> / hubctl deny <ID>
+hubctl audit [件数]                           # 監査ログ（新しい順）
+hubctl stops / hubctl stop <all|ID|名前|権限名> [理由] / hubctl resume <停止ID>
+hubctl clients / hubctl client rm <ID|名前>  # クライアントの一覧 / 削除（最後の1台は不可）
+hubctl help                                   # 日本語ヘルプ（コマンドの一覧・プリセット展開表）
+```
+
+- `<ID|名前>` はどちらでも指定できます（名前は大文字小文字を無視。同じ名前が複数あるときは候補の ID を表示します）。
+- 権限プリセット: `pc-view`（device.view, screen.view）/ `pc-full`（device.view, screen.view, input.control, cmd.run, file.read, file.write, file.delete）/ `files`（file.read, file.write, file.delete）/ `mail`（mail.use）/ `none`（全部外す）/ `all`（全11種）
+- 既定は既存の権限に追加（マージ）、`--replace` で置き換え。`hubctl grant <名前> none` は全削除。
+- 従来の `hubctl register` / `pair` / `upload` / `download` / `push` / `pull` と生 API（`hubctl GET|POST|PUT|DELETE|PATCH /api/... [JSON] [If-Match]`）もそのまま使えます。
 
 ## 5. よくあるつまずき Q&A
 
@@ -166,7 +219,10 @@ A. トークン期限切れか、鍵が失効しています。`hubctl GET ...` 
 A. 閲覧の有効期限(5分)が切れています。`hubctl` は自動で本人確認(PIN)をやり直します。他のクライアントは `POST /api/v1/auth/reauth` を呼んでください。
 
 **Q. AI から PC や共有ファイルの操作が 403 / 404 になる**
-A. 権限の付与がありません。`GET /api/admin/principals/{id}/grants` で確認し、`PUT .../grants`(If-Match 必須)で付与します。PCを隠す設定 (`device.view`) がない場合も 404 になります。
+A. 権限の付与がありません。`hubctl grants <AIの名前>` で確認し、`hubctl grant <AIの名前> pc-view` のように付与します（生APIなら `PUT /api/admin/principals/{id}/grants`、If-Match 必須）。PCを隠す設定 (`device.view`) がない場合も 404 になります。
+
+**Q. PIN を忘れた / client.json をなくした**
+A. PIN は保存されていません。サーバー上で `sudo -u mcphub mcphub -config /etc/mcphub/hub.toml recover` を実行して新しい登録コードを出し、端末の `client.json`（Windows: `%AppData%\mcphub\client.json`、Linux: `~/.config/mcphub/client.json`）を削除してから `hubctl register <URL> <コード> <名前>` で登録し直します（既存のクライアントは失効します）。
 
 **Q. メールの添付ファイルを読めないと言われた**
 A. 仕様として、**添付を受け取った相手は `file.read` 権限がなくてもその添付ファイルを一覧・ダウンロード・閲覧(Range)できます**(REST でも MCP でも直接転送でも同じ)。ただし 明示の拒否(deny)・緊急停止・無効化 は常に優先します。受け取っただけのファイルを別の相手へ添付し直す/外部AIへ送るには `file.read` が必要です。
@@ -175,7 +231,7 @@ A. 仕様として、**添付を受け取った相手は `file.read` 権限が�
 A. AI は初期値で `mail.use` があります。持ち主は自分に `mail.use` を付与してください。
 
 **Q. 承認待ちのままで進まない**
-A. 緊急停止・委ねられた承認が理由です。`hubctl GET /api/admin/approvals` で確認し `POST /api/admin/approvals/{id} '{"decision":"allow"}'`(または `valid_for_sec` 付き)で許可します。
+A. 緊急停止・委ねられた承認が理由です。`hubctl approvals` で確認し `hubctl allow <ID>`（または `hubctl deny <ID>`）で裁ちます。対話画面なら「5 承認待ち」タブの `a`/`d` です。
 
 **Q. OAuth のログインで「invalid_client」になる**
 A. 外部AIクライアントは OAuth の Client ID Metadata Document(HTTPS の URL を client_id にする方式)または `/register` の登録が必要です。CIMD の URL は `https://` で 443 ポート、パス必須。内部アドレスへは Hub がアクセスしません。
@@ -197,8 +253,11 @@ A. settings の `transfer_max_bytes`(既定1GiB)と `transfer_timeout_sec`(既�
 
 ## 6. 困ったときの確認コマンド
 ```bash
-hubctl GET /api/admin/audit              # 監査ログ(トークン・本文は残していません)
-hubctl GET /api/admin/stops              # 緊急停止の一覧
-hubctl GET /api/admin/approvals          # 承認待ち
-hubctl GET /api/v1/devices               # PC一覧(表札つき)
+hubctl status                            # クライアント・PC・AI・停止・承認待ちのまとめ
+hubctl approvals                         # 承認待ち
+hubctl stops                             # 緊急停止の一覧
+hubctl audit 30                          # 監査ログ(新しい順30件。トークン・本文は残していません)
+hubctl devices                           # PC一覧(有効/無効)
+hubctl clients                           # 登録済みクライアント
+hubctl GET /api/admin/audit              # 従来の生API呼び出しも同じ
 ```

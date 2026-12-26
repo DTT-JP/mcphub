@@ -8,6 +8,11 @@
 ;   - 最後に端末の登録 (mcphub-agent.exe -pair <URL>) を始められる。8文字のコードを hubctl で承認する
 ;   - スタートメニューに「MCP Hub Agent を更新」(update.ps1) のショートカットを作る
 ;   - アンインストールは「設定 > アプリ」(Programs and Features) から。トークンと設定を消すか聞く
+;   - すでにインストール済みの PC で開いたときは、最初にメンテナンス画面が出る:
+;       更新 / 修復 (おすすめ) … 既存のインストール先でプログラムだけ入れ替え、
+;                                  config.json・token.dat・ACL はそのまま残し、タスクを再起動する (再ペアリングなし)
+;       設定を変更 (再構成 / 再ペアリング) … Hub の URL・PC名・タスク・ACL・hubctl を変更 (終了画面で再ペアリング可)
+;       アンインストール … 既存のアンインストーラーを起動し、何も変更せずセットアップを終える
 ;
 ; コンパイル:
 ;   ISCC.exe deploy\windows\mcphub-agent.iss
@@ -67,8 +72,9 @@ Name: "hardacl"; Description: "インストール先とトークンを管理者�
 Name: "hubctl"; Description: "持ち主用 CLI (hubctl.exe) も一緒にインストールする (管理者PC向け)"; GroupDescription: "追加のコンポーネント:"; Flags: unchecked
 
 [Files]
-Source: "{#BinDir}\mcphub-agent.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\mcphub-agent.exe"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: StopAgent
 Source: "{#BinDir}\hubctl.exe"; DestDir: "{app}"; Flags: ignoreversion; Tasks: hubctl
+Source: "{#BinDir}\hubctl.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: KeepExistingHubctl
 Source: "install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "pair.ps1"; DestDir: "{app}"; Flags: ignoreversion
@@ -100,9 +106,18 @@ Filename: "powershell.exe"; \
 Type: files; Name: "{app}\version.txt"
 
 [Code]
+const
+  UninstallRegPath = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7E8B3E37-5C55-4B0B-9C8E-2B5F5B1E6A11}_is1';
+
 var
+  MaintPage: TInputOptionPage;
   ConfigPage: TInputQueryWizardPage;
   DeleteSavedData: Boolean;
+  AlreadyInstalled: Boolean;
+  ExistingDir: String;
+  ExistingHubUrl: String;
+  MaintenanceMode: Integer; // 0=更新/修復, 1=設定を変更(再構成)
+  CancelWithoutPrompt: Boolean;
 
 function IsValidHubUrl(S: String): Boolean;
 var
@@ -135,6 +150,148 @@ begin
   Result := Trim(Result);
 end;
 
+function RegKeyExistsAny(const SubKey: String): Boolean;
+begin
+  Result := False;
+  if RegKeyExists(HKLM64, SubKey) then
+    Result := True
+  else if RegKeyExists(HKLM32, SubKey) then
+    Result := True
+  else if RegKeyExists(HKLM, SubKey) then
+    Result := True;
+end;
+
+function ReadUninstallString(const ValueName: String): String;
+var
+  S: String;
+begin
+  S := '';
+  if not RegQueryStringValue(HKLM64, UninstallRegPath, ValueName, S) then
+    if not RegQueryStringValue(HKLM32, UninstallRegPath, ValueName, S) then
+      RegQueryStringValue(HKLM, UninstallRegPath, ValueName, S);
+  Result := S;
+end;
+
+{ 導入済みかを Uninstall レジストリキー (InstallLocation) と
+  version.txt + mcphub-agent.exe の痕跡で判定する }
+function DetectExistingInstall(): Boolean;
+var
+  Dir: String;
+begin
+  Result := False;
+  Dir := Trim(ReadUninstallString('InstallLocation'));
+  if Dir = '' then
+    Dir := ExpandConstant('{commonpf}\MCPHubAgent');
+  if RegKeyExistsAny(UninstallRegPath) then
+    Result := True
+  else if FileExists(AddBackslash(Dir) + 'version.txt') and FileExists(AddBackslash(Dir) + 'mcphub-agent.exe') then
+    Result := True;
+  if Result then
+    ExistingDir := Dir;
+end;
+
+{ config.json ({"url": "https://..."}) から Hub の URL を読む }
+function ExtractJsonString(const Json, Key: String): String;
+var
+  P, Q: Integer;
+  Pattern: String;
+begin
+  Result := '';
+  Pattern := '"' + Key + '"';
+  P := Pos(Pattern, Json);
+  if P = 0 then
+    Exit;
+  P := P + Length(Pattern);
+  while (P <= Length(Json)) and (Json[P] <> ':') do
+    Inc(P);
+  Inc(P);
+  while (P <= Length(Json)) and ((Json[P] = ' ') or (Json[P] = #9) or (Json[P] = #13) or (Json[P] = #10)) do
+    Inc(P);
+  if (P > Length(Json)) or (Json[P] <> '"') then
+    Exit;
+  Inc(P);
+  Q := P;
+  while (Q <= Length(Json)) and (Json[Q] <> '"') do
+    Inc(Q);
+  Result := Copy(Json, P, Q - P);
+end;
+
+function ReadExistingHubUrl(const Dir: String): String;
+var
+  Path, Content: String;
+  Raw: AnsiString;
+begin
+  Result := '';
+  Path := AddBackslash(Dir) + 'config.json';
+  if not FileExists(Path) then
+    Exit;
+  if LoadStringFromFile(Path, Raw) then
+  begin
+    Content := Raw;
+    Result := ExtractJsonString(Content, 'url');
+  end;
+end;
+
+function GetUninstallerExe(): String;
+var
+  S: String;
+  P: Integer;
+begin
+  S := Trim(ReadUninstallString('UninstallString'));
+  if (Length(S) > 0) and (S[1] = '"') then
+  begin
+    Delete(S, 1, 1);
+    P := Pos('"', S);
+    if P > 0 then
+      S := Copy(S, 1, P - 1);
+  end
+  else if Length(S) > 0 then
+  begin
+    P := Pos('.exe', LowerCase(S));
+    if P > 0 then
+      S := Copy(S, 1, P + 3);
+  end;
+  if (S = '') or (not FileExists(S)) then
+    S := AddBackslash(ExistingDir) + 'unins000.exe';
+  if not FileExists(S) then
+    S := ExpandConstant('{uninstallexe}');
+  if not FileExists(S) then
+    S := '';
+  Result := S;
+end;
+
+{ メンテナンス画面で「更新 / 設定変更」を選んだときに、既存の値を画面に入れる }
+procedure ApplyMaintenancePrefill();
+begin
+  if ExistingDir <> '' then
+    WizardForm.DirEdit.Text := ExistingDir;
+  if ExistingHubUrl <> '' then
+    ConfigPage.Values[0] := ExistingHubUrl;
+end;
+
+{ [Files] の hubctl.exe 用: 更新/修復で、すでに hubctl.exe が入っているときだけ一緒に更新する }
+function KeepExistingHubctl(): Boolean;
+begin
+  Result := AlreadyInstalled and (MaintenanceMode = 0) and
+            FileExists(AddBackslash(ExpandConstant('{app}')) + 'hubctl.exe');
+end;
+
+{ [Files] の mcphub-agent.exe を置き換える直前に、常駐タスクとプロセスを止める }
+procedure StopAgent;
+var
+  ErrCode: Integer;
+  Ps: String;
+begin
+  if not AlreadyInstalled then
+    Exit; { 新規インストールでは止めるものがない }
+  Ps := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(Ps) then
+    Ps := 'powershell.exe';
+  Exec(Ps,
+    '-NoProfile -ExecutionPolicy Bypass -Command "Stop-ScheduledTask -TaskName ''MCPHubAgent'' -ErrorAction SilentlyContinue; Get-Process -Name ''mcphub-agent'' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"',
+    '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+end;
+
 function GetHubUrl(Param: String): String;
 var
   S: String;
@@ -161,12 +318,38 @@ end;
 
 function ShouldPair: Boolean;
 begin
+  { 更新 / 修復: 再ペアリングしない (config.json と token.dat をそのまま使う) }
+  if AlreadyInstalled and (MaintenanceMode = 0) then
+  begin
+    Result := False;
+    Exit;
+  end;
+  { 設定を変更: Hub の URL が入っていれば「端末の登録を今すぐ始める」を出す (終了画面で外せる) }
+  if AlreadyInstalled and (MaintenanceMode = 1) then
+  begin
+    Result := GetHubUrl('') <> '';
+    Exit;
+  end;
   Result := (GetHubUrl('') <> '') and (not FileExists(ExpandConstant('{app}\token.dat')));
+end;
+
+{ メンテナンス画面で選んだ内容に応じて、ページの表示・非表示を決める }
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  { 更新 / 修復では Hub の URL を変えない（変えるなら「設定を変更」を選んでもらう） }
+  if (PageID = ConfigPage.ID) and AlreadyInstalled and (MaintenanceMode = 0) then
+    Result := True;
 end;
 
 procedure InitializeWizard;
 begin
   DeleteSavedData := False;
+  MaintenanceMode := 0;
+  CancelWithoutPrompt := False;
+  AlreadyInstalled := DetectExistingInstall();
+  ExistingHubUrl := '';
+  MaintPage := nil;
   ConfigPage := CreateInputQueryPage(wpSelectTasks,
     'MCP Hub へ接続する設定',
     'Hub サーバーの URL と、この PC の名前を入力してください。',
@@ -176,11 +359,67 @@ begin
   ConfigPage.Add('この PC の名前 (空欄なら PC のホスト名):', False);
   ConfigPage.Values[0] := 'https://';
   ConfigPage.Values[1] := GetComputerNameString;
+
+  if AlreadyInstalled then
+  begin
+    ExistingHubUrl := ReadExistingHubUrl(ExistingDir);
+    { すでに入っているときは、最初に「更新 / 設定変更 / アンインストール」を選んでもらう }
+    MaintPage := CreateInputOptionPage(wpWelcome,
+      'MCP Hub Agent はすでにインストールされています',
+      '行う操作を選んでください。',
+      '「更新 / 修復」は config.json・token.dat・ACL をそのまま残してプログラムだけを入れ替え、' +
+      'タスクを再起動します（再ペアリングは行いません）。',
+      True, False);
+    MaintPage.Add('更新 / 修復（おすすめ） — プログラムを入れ替えて、設定・トークン・ACL はそのまま残す');
+    MaintPage.Add('設定を変更（再構成 / 再ペアリング） — Hub の URL・PC名・タスク・ACL・hubctl を変更する');
+    MaintPage.Add('アンインストール — MCP Hub Agent をこの PC から削除する');
+    MaintPage.Values[0] := True;
+  end;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  UninstExe: String;
+  ErrCode: Integer;
 begin
   Result := True;
+  if (MaintPage <> nil) and (CurPageID = MaintPage.ID) then
+  begin
+    if MaintPage.Values[2] then
+    begin
+      { アンインストール: 既存のアンインストーラーを起動して、何も変更せずセットアップを終える }
+      if MsgBox('MCP Hub Agent をアンインストールしますか?' + #13#10 + #13#10 +
+                'アンインストーラーが起動します（トークンと設定を残すか消すかは、そこで選べます）。',
+                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      begin
+        UninstExe := GetUninstallerExe();
+        if UninstExe = '' then
+        begin
+          MsgBox('アンインストーラーが見つかりませんでした。Windows の「設定 > アプリ」から削除してください。', mbError, MB_OK);
+          Result := False;
+          Exit;
+        end;
+        if not Exec(UninstExe, '', '', SW_SHOWNORMAL, ewNoWait, ErrCode) then
+        begin
+          MsgBox('アンインストーラーを起動できませんでした (コード ' + IntToStr(ErrCode) + ')。', mbError, MB_OK);
+          Result := False;
+          Exit;
+        end;
+        CancelWithoutPrompt := True;
+        Result := False;
+        WizardForm.Close;
+        Exit;
+      end;
+      Result := False;
+      Exit;
+    end;
+    if MaintPage.Values[1] then
+      MaintenanceMode := 1
+    else
+      MaintenanceMode := 0;
+    ApplyMaintenancePrefill();
+    Exit;
+  end;
   if CurPageID = ConfigPage.ID then
   begin
     if not IsValidHubUrl(ConfigPage.Values[0]) then
@@ -192,6 +431,13 @@ begin
       Result := False;
     end;
   end;
+end;
+
+{ アンインストールを選んだときは「終了しますか?」の確認を出さずにセットアップを閉じる }
+procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
+begin
+  if CancelWithoutPrompt then
+    Confirm := False;
 end;
 
 function IsSilentContext: Boolean;

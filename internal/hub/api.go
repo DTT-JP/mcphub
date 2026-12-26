@@ -226,6 +226,7 @@ func (h *Hub) Handler() http.Handler {
 		"GET /api/v1/pairing/{id}":               {"public", h.pollPairing},
 		"POST /api/admin/pairing/approve":        {"admin", h.approvePairing},
 		"PUT /api/admin/principals/{id}":         {"admin", h.setDisabled},
+		"DELETE /api/admin/principals/{id}":      {"admin", h.deletePrincipal},
 		"GET /api/admin/principals":              {"admin", h.listPrincipals},
 		"POST /api/admin/principals":             {"admin", h.addPrincipal},
 		"POST /api/admin/principals/{id}/tokens": {"admin", h.issueToken},

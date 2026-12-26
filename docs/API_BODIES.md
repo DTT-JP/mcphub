@@ -8,6 +8,7 @@
 - pairing {name, kind: device} または {name, kind: client, client_key, user_key} → {id, code, poll_secret}
 - pairing/approve {code}
 - admin/principals/{id} PUT {disabled: true|false}
+- admin/principals/{id} DELETE (本文なし) → 204。主体を完全に削除(端末の抹消。トークン・権限・表札・登録情報も消す。管理者は 403)
 - principals {name, kind: ai|device}
 - tokens {label, expires_in_sec?} → {id, token}
 - approvals/{id} {decision: allow|deny, valid_for_sec?}

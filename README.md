@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh |
 
 1. UAC (管理者権限) → インストール先 → タスク (タスクスケジューラ登録 / ACL 強化 / hubctl.exe も入れる) → Hub の URL と PC の名前を入力
 2. 最後の画面で「端末の登録 (ペアリング) を今すぐ始める」にチェックが入ったまま「完了」→ 8文字のコードを表示
-3. Hub に登録済みの端末から承認: `hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'`
+3. Hub に登録済みの端末から承認: `hubctl approve XXXXXXXX`（従来の `hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'` でも同じ。`hubctl` を引数なしで起動するTUIの「2 PC」→ `a` でも承認できます）
 
 更新はスタートメニューの「MCP Hub Agent」→「MCP Hub Agent を更新」(`update.ps1`: 版の比較・SHA-256 照合・バックアップ・起動しなければ自動で元に戻す。`config.json`/`token.dat` は保持)。
 アンインストールは Windows の「設定 > アプリ」から (トークンと設定を消すか聞かれます)。
@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh |
 
 ## 構成
 - `cmd/mcphub` … Hub 本体(Linux/amd64、CGO 不要、SQLite は modernc.org/sqlite)
-- `cmd/hubctl` … 持ち主用 CLI(register / pair / upload / download / push / pull / 任意の METHOD 呼び出し)
+- `cmd/hubctl` … 持ち主用ツール（1つに統合: 対話画面TUI・日本語ヘルプ `hubctl help`・非対話サブコマンド `status` / `approve` / `devices` / `device disable|enable|rm` / `ai add|token|rm` / `grants` / `grant` / `approvals` / `allow` / `deny` / `audit` / `stops` / `stop` / `resume` / `clients` / `client rm` と、従来の `register` / `pair` / `upload` / `download` / `push` / `pull` / 任意の METHOD 呼び出し）
 - `cmd/mcphub-agent` … Windows エージェント(windows/amd64。OS 固有部分は `*_windows.go`、共通ロジックは Linux でもテスト)
 - `internal/hub` … Hub の実装(認証・権限・呼び出し・メール・共有ファイル・承認・ジョブ・MCP・OAuth/CIMD・購読)
 - `deploy/` … systemd / Windows の install.ps1・uninstall.ps1・pair.ps1・Inno Setup (mcphub-agent.iss)
@@ -67,6 +67,13 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64
 ```
 
 ## 今回の追加分(概要)
+- **hubctl v0.1.4: TUI＋非対話CLI＋日本語ヘルプ**（1つのバイナリに統合）
+  - 端末で引数なしの `hubctl` で対話画面（TUI）が開く: 概要 / PC / AI / 権限（チェックボックス＋プリセット、ETag自動）/ 承認待ち / 端末 / 緊急停止 / 監査ログの8タブ、`?` で日本語ヘルプ、抹消・無効化・削除・否認・緊急停止は `y/n` 確認
+  - 非対話コマンド: `hubctl status` / `approve <コード>` / `devices` / `device disable|enable|rm <ID|名前>` / `ai` / `ai add|token|rm` / `grants` / `grant <ID|名前> <プリセット|権限,...> [--replace]`（ETag自動で If-Match）/ `approvals` / `allow|deny <ID>` / `audit [件数]` / `stops` / `stop` / `resume` / `clients` / `client rm` / `help` / `version`
+  - 名前か ID のどちらでも指定可（同名が複数なら候補 ID を表示）。権限プリセット: `pc-view` / `pc-full` / `files` / `mail` / `none` / `all`
+  - 既存の生 API 呼び出し（`hubctl GET|POST|PUT|DELETE|PATCH /api/... [JSON] [If-Match]`）と `register` / `pair` / `upload` / `download` / `push` / `pull` は従来どおり
+- **端末の完全抹消 API**: `DELETE /api/admin/principals/{id}`（トークン・権限・表札・ペアリング情報もまとめて削除。管理者は 403。履歴の監査/メール/呼び出し/ジョブは残す）。`hubctl device rm` / `hubctl ai rm` と TUI の `x`/`Delete` から使えます
+- **`mcphub-agent-setup.exe` のメンテナンス画面**: すでにインストール済みの PC で起動すると「更新 / 修復（おすすめ）」「設定を変更（再構成 / 再ペアリング）」「アンインストール」を選べます。更新は既存のインストール先と config.json・token.dat・ACL を残したまま入れ替え、タスクを再起動します（新しい PC では従来どおりの新規インストール）
 - Hub の管理ツールを `scripts/hub.sh` 1本に統合（未導入ならインストール／導入済みなら安全な番号メニュー。SHA-256 照合・バックアップ・自動ロールバック付き）。旧 `hub-install.sh`・`hub-update.sh`・`hub-uninstall.sh` は互換ラッパー
 - Windows 用 GUI インストーラー `mcphub-agent-setup.exe` (Inno Setup。管理者権限・インストール先選択・URL/PC名入力・ペアリング・アンインストーラー) と更新ツール `update.ps1`
 - 画面全体のスクリーンショット (`screenshot` の `window_id` に `screen` / `screen:all` / `monitor:<n>`。UAC/ロック画面では従来どおり拒否)

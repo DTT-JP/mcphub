@@ -201,7 +201,7 @@ func TestAIKeyCannotUseAdmin(t *testing.T) {
 	ai, pc := e.principal("a", "ai"), e.principal("pc", "device")
 	aiTok, pcTok := e.token(ai), e.token(pc)
 	for _, route := range []string{
-		"GET /api/admin/principals", "POST /api/admin/principals", "PUT /api/admin/principals/x", "POST /api/admin/principals/x/tokens",
+		"GET /api/admin/principals", "POST /api/admin/principals", "PUT /api/admin/principals/x", "DELETE /api/admin/principals/x", "POST /api/admin/principals/x/tokens",
 		"DELETE /api/admin/tokens/x", "GET /api/admin/principals/x/grants", "PUT /api/admin/principals/x/grants",
 		"GET /api/admin/stops", "POST /api/admin/stops", "DELETE /api/admin/stops/x",
 		"POST /api/admin/pairing/approve", "GET /api/admin/settings", "PUT /api/admin/settings", "GET /api/admin/audit",

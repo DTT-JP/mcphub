@@ -56,6 +56,7 @@ paths:
   /api/admin/principals/{id}:
     parameters: [{$ref: '#/components/parameters/Id'}]
     put: {summary: 無効化と再開(持ち主は不可), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'204': {description: OK}}}
+    delete: {summary: 完全に削除(端末の抹消。トークン・権限・登録情報も消す。管理者は不可), x-permission: admin, responses: {'204': {description: OK}, '403': {description: 管理者は削除できません}, '404': {description: 見つかりません}}}
   /api/admin/principals/{id}/tokens:
     parameters: [{$ref: '#/components/parameters/Id'}]
     post: {summary: トークン発行(本人鍵の署名が必須), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: 平文は一度だけ}}}
