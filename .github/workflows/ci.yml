@@ -31,6 +31,21 @@ jobs:
       - name: go vet (windows/amd64)
         run: GOOS=windows GOARCH=amd64 go vet ./...
 
+      - name: Installer scripts syntax check (bash -n)
+        run: |
+          bash -n scripts/hub-install.sh
+          bash -n scripts/hub-uninstall.sh
+          echo "bash -n OK"
+
+      - name: Installer scripts lint (shellcheck, if available)
+        run: |
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -s bash scripts/hub-install.sh scripts/hub-uninstall.sh
+            echo "shellcheck OK"
+          else
+            echo "shellcheck はこのランナーにありません。スキップします。"
+          fi
+
   build:
     name: Build binaries
     needs: test
@@ -52,7 +67,8 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64/hubctl.exe      ./cmd/hubctl
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64/mcphub-agent.exe ./cmd/mcphub-agent
           (cd dist && sha256sum linux-amd64/mcphub linux-amd64/hubctl windows-amd64/hubctl.exe windows-amd64/mcphub-agent.exe > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          ls -l dist/linux-amd64 dist/windows-amd64
 
       - name: Upload binaries artifact
         uses: actions/upload-artifact@v4
@@ -63,39 +79,112 @@ jobs:
             dist/linux-amd64/hubctl
             dist/windows-amd64/hubctl.exe
             dist/windows-amd64/mcphub-agent.exe
-            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
 
-  release:
-    name: Publish GitHub Release
+  build-installer:
+    name: Build Windows installer (Inno Setup)
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download binaries artifact
         uses: actions/download-artifact@v4
         with:
           name: mcphub-binaries
           path: dist
 
-      - name: Verify artifact checksums
+      - name: Show downloaded files
+        shell: pwsh
+        run: Get-ChildItem -Recurse dist | Select-Object FullName, Length
+
+      - name: Compute installer version
+        id: ver
+        shell: bash
         run: |
           set -euo pipefail
-          find dist -type f -exec ls -l {} +
-          (cd dist && sha256sum -c SHA256SUMS.txt)
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            latest="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+            ver="${latest#v}"
+            [[ -n "$ver" ]] || ver="0.0.0"
+            ver="${ver}-dev.${GITHUB_SHA:0:7}"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "installer version: $ver"
+
+      - name: Compile installer with Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            Write-Host 'Inno Setup 6 が見つからないので Chocolatey でインストールします...'
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            $found = Get-ChildItem 'C:\Program Files*\Inno Setup*\ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -eq $found) { throw 'ISCC.exe が見つかりません (Inno Setup のインストールに失敗)' }
+            $iscc = $found.FullName
+          }
+          Write-Host "ISCC: $iscc"
+          $version = '${{ steps.ver.outputs.version }}'
+          Write-Host "AppVersion: $version"
+          & $iscc "/DAppVersion=$version" 'deploy\windows\mcphub-agent.iss'
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe が失敗しました (exit $LASTEXITCODE)" }
+          $out = 'dist\installer\mcphub-agent-setup.exe'
+          if (-not (Test-Path $out)) { throw "インストーラーができていません: $out" }
+          Get-Item $out | Select-Object FullName, Length
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcphub-agent-setup
+          path: dist/installer/mcphub-agent-setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, build-installer]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download binaries artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mcphub-binaries
+          path: dist
+
+      - name: Download installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mcphub-agent-setup
+          path: dist/installer
 
       - name: Stage release assets
         run: |
           set -euo pipefail
+          find dist -type f -exec ls -l {} +
           mkdir -p release
           cp dist/linux-amd64/mcphub release/mcphub
           cp dist/linux-amd64/hubctl release/hubctl
           cp dist/windows-amd64/hubctl.exe release/hubctl.exe
           cp dist/windows-amd64/mcphub-agent.exe release/mcphub-agent.exe
-          (cd release && sha256sum mcphub hubctl hubctl.exe mcphub-agent.exe > SHA256SUMS.txt)
+          cp dist/installer/mcphub-agent-setup.exe release/mcphub-agent-setup.exe
+          cp scripts/hub-install.sh release/hub-install.sh
+          cp scripts/hub-uninstall.sh release/hub-uninstall.sh
+          chmod +x release/hub-install.sh release/hub-uninstall.sh
+          (cd release && sha256sum mcphub hubctl hubctl.exe mcphub-agent.exe mcphub-agent-setup.exe hub-install.sh hub-uninstall.sh > SHA256SUMS.txt)
+          (cd release && sha256sum -c SHA256SUMS.txt)
           ls -l release
           cat release/SHA256SUMS.txt
 
@@ -108,4 +197,7 @@ jobs:
             release/hubctl
             release/hubctl.exe
             release/mcphub-agent.exe
+            release/mcphub-agent-setup.exe
+            release/hub-install.sh
+            release/hub-uninstall.sh
             release/SHA256SUMS.txt

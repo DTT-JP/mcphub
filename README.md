@@ -2,6 +2,29 @@
 
 MCP Hub(サーバー) + hubctl(操作クライアント) + Windows エージェント のソースとビルド済みバイナリです。
 
+## いちばん簡単な導入 (ビルド不要・2ステップ)
+
+ビルドは GitHub Actions がすべて行い、Release に一式を添付します → https://github.com/DTT-JP/mcphub/releases/latest
+
+**① Hub (サーバー / VPS)** — 1行で取得・検証・設定・systemd登録・起動まで:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh | sudo bash
+```
+
+- 設定変更 `… | sudo bash -s -- configure` / 更新 `… -- upgrade` / 状態 `… -- status` /
+  登録コード `… -- bootstrap` / アンインストール `… -- uninstall` (設定とデータも消すなら `… -- uninstall --purge`)
+- アンインストーラー単体: `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-uninstall.sh | sudo bash`
+- 表示された登録コードで、自分のPCから `hubctl register https://hub.example.com <登録コード> my-pc`。
+
+**② Windows エージェント (PC)** — Release の **`mcphub-agent-setup.exe`** をダウンロードしてダブルクリックするだけ:
+
+1. UAC (管理者権限) → インストール先 → タスク (タスクスケジューラ登録 / ACL 強化 / hubctl.exe も入れる) → Hub の URL と PC の名前を入力
+2. 最後の画面で「端末の登録 (ペアリング) を今すぐ始める」にチェックが入ったまま「完了」→ 8文字のコードを表示
+3. Hub に登録済みの端末から承認: `hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'`
+
+アンインストールは Windows の「設定 > アプリ」から (トークンと設定を消すか聞かれます)。
+
 ## まず読むもの
 1. **START_HERE.md** … 導入ガイド(5ステップ + 3ステップ)とつまずき Q&A
 2. docs/SPEC.md … 仕様(正)
@@ -18,8 +41,10 @@ MCP Hub(サーバー) + hubctl(操作クライアント) + Windows エージェ�
 - `cmd/hubctl` … 持ち主用 CLI(register / pair / upload / download / push / pull / 任意の METHOD 呼び出し)
 - `cmd/mcphub-agent` … Windows エージェント(windows/amd64。OS 固有部分は `*_windows.go`、共通ロジックは Linux でもテスト)
 - `internal/hub` … Hub の実装(認証・権限・呼び出し・メール・共有ファイル・承認・ジョブ・MCP・OAuth/CIMD・購読)
-- `deploy/` … systemd / Windows の install.ps1・uninstall.ps1・Inno Setup
+- `deploy/` … systemd / Windows の install.ps1・uninstall.ps1・pair.ps1・Inno Setup (mcphub-agent.iss)
+- `scripts/` … Hub の一括インストーラー hub-install.sh / アンインストーラー hub-uninstall.sh
 - `dist/` … ビルド済みバイナリと SHA256SUMS.txt
+- `.github/workflows/ci.yml` … テスト → 4バイナリのビルド → `mcphub-agent-setup.exe` を windows-latest でビルド → v* タグで Release 公開
 
 ## ビルド(Go 1.25)
 ```bash

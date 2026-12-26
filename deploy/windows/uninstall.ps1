@@ -1,9 +1,10 @@
-# MCP Hub Agent アンインストーラー (管理者 PowerShell で実行)
+﻿# MCP Hub Agent アンインストーラー (管理者 PowerShell で実行)
 #
-#   .\uninstall.ps1               … プロセス停止・タスク削除・exe 削除(トークンと設定は残す)
-#   .\uninstall.ps1 -PurgeToken   … トークン(token.dat)と config.json も消す
-#   .\uninstall.ps1 -RemoveAll    … フォルダごと消す
-#   .\uninstall.ps1 -SkipExeRemoval … Inno Setup のアンインストーラーから呼ぶ用(exe 削除を任せる)
+#   .\uninstall.ps1                          … プロセス停止・タスク削除・exe 削除(トークンと設定は残す)
+#   .\uninstall.ps1 -Dir 'D:\Apps\MCPHub'    … インストール先を指定する(既定: Program Files\MCPHubAgent)
+#   .\uninstall.ps1 -PurgeToken              … トークン(token.dat)と config.json も消す
+#   .\uninstall.ps1 -RemoveAll               … フォルダごと消す
+#   .\uninstall.ps1 -SkipExeRemoval          … Inno Setup のアンインストーラーから呼ぶ用(exe 削除を任せる)
 #
 # 注意: トークンを消しても Hub 側の端末(主体)は残ります。
 # 不要になったら Hub の持ち主が次のように失効させてください:
@@ -12,6 +13,7 @@
 #   (端末のトークンは DELETE /api/admin/tokens/{id} でも失効できます)
 
 param(
+    [string]$Dir = '',
     [switch]$PurgeToken,
     [switch]$RemoveAll,
     [switch]$SkipExeRemoval
@@ -24,7 +26,10 @@ if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw '管理者権限で実行してください'
 }
 
-$Dir = Join-Path $env:ProgramFiles 'MCPHubAgent'
+if ([string]::IsNullOrWhiteSpace($Dir)) {
+    $Dir = Join-Path $env:ProgramFiles 'MCPHubAgent'
+}
+$Dir = [System.IO.Path]::GetFullPath($Dir)
 $TaskName = 'MCPHubAgent'
 $Exe = Join-Path $Dir 'mcphub-agent.exe'
 

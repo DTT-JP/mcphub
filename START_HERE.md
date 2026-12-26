@@ -3,6 +3,58 @@
 この ZIP は、MCP Hub(サーバー)と Windows エージェント(PC側)の**ビルド済みバイナリとソース一式**です。
 まずこのファイルを上から読めば、導入までたどり着けます。
 
+## 0. いちばん簡単な導入 (ビルド不要・2ステップ)
+
+クライアント側でビルドする必要はありません。ビルドはすべて GitHub Actions が行い、
+Release に一式を添付しています → https://github.com/DTT-JP/mcphub/releases/latest
+
+### ① Hub (サーバー / Ubuntu などの VPS)
+
+ドメインを Cloudflare Tunnel で `http://127.0.0.1:8080` に向けてから、サーバーで **1行** 実行します。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh | sudo bash
+```
+
+- 公開URL (`https://...`) などを聞かれるので答えるだけ。バイナリの取得と **SHA-256 検証**、
+  `/etc/mcphub/hub.toml` と `/etc/mcphub/env` の作成、`mcphub` ユーザーと systemd の登録、起動まで自動です。
+- 最後に表示される **登録コード** を使って、自分のPCで次を実行します(初回だけPINを2回聞かれます):
+  `hubctl register https://hub.example.com <登録コード> my-pc`
+- あとから (同じ1行の末尾にコマンドを付けるだけ):
+
+  | やりたいこと | コマンド |
+  |---|---|
+  | 設定変更 (URL・待受・データ置き場・Geminiキー) | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh \| sudo bash -s -- configure` |
+  | 更新 (最新リリースへ) | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh \| sudo bash -s -- upgrade` |
+  | 状態表示 | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh \| sudo bash -s -- status` |
+  | 登録コードの再発行 | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh \| sudo bash -s -- bootstrap` |
+  | アンインストール (設定とデータは残す) | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh \| sudo bash -s -- uninstall` |
+
+- アンインストーラー単体 (設定とデータも消すときは末尾に `--purge`):
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-uninstall.sh | sudo bash
+  ```
+
+### ② Windows エージェント (PC)
+
+1. Release ページ (https://github.com/DTT-JP/mcphub/releases/latest) から **`mcphub-agent-setup.exe`** をダウンロードしてダブルクリック。
+2. UAC (管理者権限) の確認が出たら「はい」。
+3. ウィザードで「インストール先」→「タスク」(タスクスケジューラ登録・ACL 強化・hubctl.exe を入れるか) →
+   「Hub の URL」と「この PC の名前」を入力してインストール。
+4. 最後の画面で **「端末の登録 (ペアリング) を今すぐ始める」** にチェックが入ったまま「完了」。
+   黒い画面に **8文字のコード** が出たら、Hub に登録済みの端末から承認します:
+
+   ```bash
+   hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'
+   ```
+
+   承認されると、エージェントがそのまま起動します (通知領域にアイコン)。
+- アンインストールは Windows の「設定 > アプリ」(またはコントロールパネルの「プログラムと機能」) から。
+  保存された端末トークン (`token.dat`) と設定 (`config.json`) を残すか消すか聞かれます。
+
+> 手動でじっくり入れたい場合は、下の「3. Hub の導入」「4. Windows エージェントの導入」の手順でも同じように入れられます。
+
 ## 1. この ZIP の中身
 
 | 場所 | 内容 |
@@ -20,7 +72,8 @@
 | `cmd/hubctl` | 操作クライアント(持ち主用 CLI)のソース |
 | `cmd/mcphub-agent` | Windows エージェントのソース |
 | `internal/hub` | Hub の処理(認証・権限・呼び出し・メール・共有ファイル・MCP・OAuth 等) |
-| `deploy/` | systemd ユニット、Windows のインストーラー(`deploy/windows/`) |
+| `deploy/` | systemd ユニット、Windows のインストーラー(`deploy/windows/`: Inno Setup の `.iss`・`install.ps1`・`uninstall.ps1`・`pair.ps1`) |
+| `scripts/` | Hub の一括インストーラー (`hub-install.sh`) とアンインストーラー (`hub-uninstall.sh`) |
 | `dist/` | **ビルド済みバイナリ**と `SHA256SUMS.txt` |
 | `current/` | 初期の参考コード(互換性なし・動かさなくてよい) |
 
@@ -41,7 +94,7 @@
 4. `IMPLEMENTATION.md` … いま何ができて、何が実機確認待ちか
 5. `SECURITY_AUDIT.md` … 何を守っているか
 
-## 3. Hub の導入(5ステップ / Oracle Cloud などの Ubuntu)
+## 3. Hub の導入(手動・5ステップ / Oracle Cloud などの Ubuntu)
 
 前提: ドメインを Cloudflare Tunnel で `127.0.0.1:8080` に向けておく(Hub は 127.0.0.1 だけで待ち受けます)。
 
@@ -74,9 +127,9 @@ hubctl GET /api/admin/settings
 - 持ち主の変更操作(GET以外)は毎回 PIN を聞きます。閲覧は最後の本人確認から5分有効です。
 - 持ち主の `/api/v1` は、権限の付与がなければ拒否されます(例: 共有ファイルを使うなら自分に `file.read` などを付与)。
 
-## 4. Windows エージェントの導入(3ステップ)
+## 4. Windows エージェントの導入(手動・3ステップ)
 
-> 管理者 PowerShell で作業します。
+> 管理者 PowerShell で作業します。ふつうは上の「0. いちばん簡単な導入 ②」の `mcphub-agent-setup.exe` で済みます。
 
 ```powershell
 # 1) インストール(Program Files に配置・ACL を管理者だけに・ログオン時起動のタスクを登録)
@@ -95,7 +148,7 @@ hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'
 - アイコンの右クリック →「停止(画面操作を止める)」「終了」。停止中は Hub に `stopped: true` が伝わり、依頼は止まります。
 - 端末トークンは DPAPI(このPCの管理者のみ復号可)で `token.dat` に暗号化保存。ログにも出しません。
 - アンインストール: `powershell -ExecutionPolicy Bypass -File deploy\windows\uninstall.ps1`(`-PurgeToken` でトークンも削除)。
-- Inno Setup を使う場合は `deploy/windows/mcphub-agent.iss` を `ISCC.exe` でコンパイルすると `mcphub-agent-setup.exe` が作れます。
+- `mcphub-agent-setup.exe` は Release に添付済みです。自分で作る場合は `deploy/windows/mcphub-agent.iss` を `ISCC.exe` でコンパイルします (GitHub Actions の `build-installer` ジョブが毎回同じことをしています)。
 
 ## 5. よくあるつまずき Q&A
 
