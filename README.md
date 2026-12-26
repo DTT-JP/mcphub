@@ -6,18 +6,23 @@ MCP Hub(サーバー) + hubctl(操作クライアント) + Windows エージェ�
 
 ビルドは GitHub Actions がすべて行い、Release に一式を添付します → https://github.com/DTT-JP/mcphub/releases/latest
 
-**① Hub (サーバー / VPS)** — 1行で取得・検証・設定・systemd登録・起動まで:
+**① Hub (サーバー / VPS)** — **1行だけ**。未導入ならインストール、導入済みなら自動でメニュー［更新・設定・状態・登録コード・削除］が出ます！:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh | sudo bash
 ```
 
-- 設定変更 `… | sudo bash -s -- configure` / 更新 `… -- upgrade` / 状態 `… -- status` /
-  登録コード `… -- bootstrap` / アンインストール `… -- uninstall` (設定とデータも消すなら `… -- uninstall --purge`)
-- アンインストーラー単体: `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-uninstall.sh | sudo bash`
-- 更新ツール単体: `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-update.sh | sudo bash`
-  (版の比較・SHA-256 照合・バックアップ・起動しなければ自動で元に戻す。`--check` で確認だけ)
+- これ1本で OK。インストール・更新・設定変更・状態・登録コード・アンインストールは全部 `scripts/hub.sh` の中です。
+- すでに導入済みのときに間違えて `install` を付けても、設定やデータは上書きしません（メニューが出ます）。
+  上書き再インストールは `… install --force`。
+- メニュー: `1` 最新版へアップデート（バックアップ＋自動ロールバック付き）/ `2` 設定を変更（URL・待受・Geminiキー等）/
+  `3` 状態・設定を確認（キーは非表示）/ `4` クライアント登録コードを発行（bootstrap）/
+  `5` アンインストール（設定・データを残す／完全削除も確認）/ `0` 何もしない。
+- 直接コマンドを指定するとき（同じ1行の末尾に付ける）: `… | sudo bash -s -- update`（別名 `upgrade`）/
+  `configure` / `status` / `bootstrap` / `uninstall`（設定とデータも消すなら `uninstall --purge`）。
+  `update --check` で確認だけ、`update --version v0.1.3` で版指定、`update --force` で同じ版の入れ直し。
 - 表示された登録コードで、自分のPCから `hubctl register https://hub.example.com <登録コード> my-pc`。
+- 旧 `hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh` は互換用ラッパーとして残しています（中身は `hub.sh` へ取り次ぐだけ）。
 
 **② Windows エージェント (PC)** — Release の **`mcphub-agent-setup.exe`** をダウンロードしてダブルクリックするだけ:
 
@@ -45,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-inst
 - `cmd/mcphub-agent` … Windows エージェント(windows/amd64。OS 固有部分は `*_windows.go`、共通ロジックは Linux でもテスト)
 - `internal/hub` … Hub の実装(認証・権限・呼び出し・メール・共有ファイル・承認・ジョブ・MCP・OAuth/CIMD・購読)
 - `deploy/` … systemd / Windows の install.ps1・uninstall.ps1・pair.ps1・Inno Setup (mcphub-agent.iss)
-- `scripts/` … Hub の一括インストーラー hub-install.sh / アンインストーラー hub-uninstall.sh
+- `scripts/` … Hub の管理ツール `hub.sh`（インストール・更新・設定・状態・登録コード・アンインストールの全部入り）＋ 旧 `hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh`（互換用ラッパー）
 - `dist/` … ビルド済みバイナリと SHA256SUMS.txt
 - `.github/workflows/ci.yml` … テスト → 4バイナリのビルド → `mcphub-agent-setup.exe` を windows-latest でビルド → v* タグで Release 公開
 
@@ -62,7 +67,7 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64
 ```
 
 ## 今回の追加分(概要)
-- Hub の一括インストーラー/設定/更新/アンインストール (`scripts/hub-install.sh`・`hub-update.sh`・`hub-uninstall.sh`)
+- Hub の管理ツールを `scripts/hub.sh` 1本に統合（未導入ならインストール／導入済みなら安全な番号メニュー。SHA-256 照合・バックアップ・自動ロールバック付き）。旧 `hub-install.sh`・`hub-update.sh`・`hub-uninstall.sh` は互換ラッパー
 - Windows 用 GUI インストーラー `mcphub-agent-setup.exe` (Inno Setup。管理者権限・インストール先選択・URL/PC名入力・ペアリング・アンインストーラー) と更新ツール `update.ps1`
 - 画面全体のスクリーンショット (`screenshot` の `window_id` に `screen` / `screen:all` / `monitor:<n>`。UAC/ロック画面では従来どおり拒否)
 - MCP `subscriptions/listen`(2026-07-28 準拠の SSE 購読。keepalive・同時接続上限・権限付き通知)

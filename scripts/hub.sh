@@ -1,0 +1,1205 @@
+#!/usr/bin/env bash
+# =============================================================================
+# MCP Hub 管理ツール (Linux / Ubuntu などの VPS) — これ1本でOK
+#
+# 使い方:
+#   curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh | sudo bash
+#     → 未導入ならインストール / 導入済みなら自動でメニュー [更新・設定・状態・登録コード・削除] が出ます。
+#       (導入済みのときに install を付けても、設定やデータは上書きしません)
+#
+#   sudo bash hub.sh install       # インストール (未導入で無指定ならこれ)
+#   sudo bash hub.sh update        # 最新リリース(または --version の版)へ更新 (別名: upgrade)
+#   sudo bash hub.sh configure     # URL・待受・データ置き場・Gemini キーの変更
+#   sudo bash hub.sh status        # 状態・設定の表示 (キーは非表示)
+#   sudo bash hub.sh bootstrap     # 最初のクライアント登録コードを発行
+#   sudo bash hub.sh uninstall     # アンインストール (--purge で設定とデータも消す)
+#
+# 主なオプション:
+#   --version vX.Y.Z    使うリリースを指定 (既定: latest)
+#   --repo owner/name   リポジトリを指定 (既定: DTT-JP/mcphub)
+#   --check             update の確認だけして終わる
+#   --force             update: 同じ版でも入れ直す / install: 導入済みでも上書き再インストール
+#   --non-interactive   質問せず、環境変数と既定値で進める
+#   --bootstrap         インストール後に登録コードまで発行する
+#   --no-bootstrap      インストール後に登録コードを発行しない
+#   --purge             uninstall で /etc/mcphub・データ・mcphub ユーザーも消す
+#   -y, --yes           確認を省く
+#
+# 非対話 (--non-interactive) で使う環境変数:
+#   MCPHUB_PUBLIC_URL / MCPHUB_WEB_CLIENT_URL / MCPHUB_LISTEN / MCPHUB_DATA_DIR /
+#   MCPHUB_GEMINI_MODEL / GEMINI_API_KEY / MCPHUB_REPO / MCPHUB_VERSION
+# =============================================================================
+set -euo pipefail
+
+# ---------- 既定値 ----------
+REPO="${MCPHUB_REPO:-DTT-JP/mcphub}"
+VERSION="${MCPHUB_VERSION:-latest}"
+MODE=""
+NON_INTERACTIVE=0
+INTERACTIVE=1
+DO_BOOTSTRAP="ask"   # ask | yes | no
+PURGE=0
+ASSUME_YES=0
+FORCE=0
+CHECK_ONLY=0
+
+BIN_DIR="/usr/local/bin"
+ETC_DIR="/etc/mcphub"
+CONF_FILE="$ETC_DIR/hub.toml"
+ENV_FILE="$ETC_DIR/env"
+VERSION_FILE="$ETC_DIR/VERSION"
+BACKUP_ROOT="/var/backups/mcphub"
+UNIT_FILE="/etc/systemd/system/mcphub.service"
+SERVICE_USER="mcphub"
+
+DEFAULT_PUBLIC_URL=""
+DEFAULT_LISTEN="127.0.0.1:8080"
+DEFAULT_DATA_DIR="/var/lib/mcphub"
+DEFAULT_GEMINI_MODEL="gemini-3.8-flash"
+
+TMP_ROOT=""
+
+# ---------- 表示 ----------
+if [[ -t 1 ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_RED=$'\033[31m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_BLUE=$'\033[34m'
+else
+  C_RESET="" C_BOLD="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE=""
+fi
+
+info() { printf '%s==>%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+ok()   { printf '%s[OK]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%s[注意]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+err()  { printf '%s[エラー]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+cleanup() {
+  if [[ -n "$TMP_ROOT" && -d "$TMP_ROOT" ]]; then
+    rm -rf "$TMP_ROOT"
+  fi
+}
+trap cleanup EXIT
+
+usage() {
+  cat <<'USAGE'
+MCP Hub 管理ツール (Linux) — インストールも更新も設定変更もこの1本でOK
+
+使い方:
+  curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh | sudo bash
+    → 未導入ならインストール / 導入済みならメニューが出ます (設定やデータは上書きしません)
+  sudo bash hub.sh [コマンド] [オプション]
+
+コマンド:
+  install       Hub をインストールして起動する (未導入で無指定ならこれ)
+  update        最新リリース(または --version の版)に更新して再起動 (別名: upgrade)
+  configure     URL・待受・データ置き場・Gemini API キーを変更して再起動
+  status        サービスの状態・設定の要約(キーは非表示)・待受ポートを表示
+  bootstrap     最初のクライアント登録用コードを発行
+  uninstall     停止・サービス削除・バイナリ削除 (設定とデータは残す)
+  help, -h      このヘルプ
+
+オプション:
+  --version vX.Y.Z   使うリリース (既定: latest)
+  --repo owner/name  リポジトリ (既定: DTT-JP/mcphub)
+  --check            update の確認だけして終わる
+  --force            update: 同じ版でも入れ直す / install: 導入済みでも上書き再インストール
+  --non-interactive  質問せず環境変数と既定値で進める
+  --bootstrap        install 後に登録コードも発行する
+  --no-bootstrap     install 後に登録コードを発行しない
+  --purge            uninstall で /etc/mcphub・データ・mcphub ユーザーも消す
+  -y, --yes          確認を省く
+
+非対話時の環境変数:
+  MCPHUB_PUBLIC_URL  MCPHUB_WEB_CLIENT_URL  MCPHUB_LISTEN  MCPHUB_DATA_DIR
+  MCPHUB_GEMINI_MODEL  GEMINI_API_KEY  MCPHUB_REPO  MCPHUB_VERSION
+USAGE
+}
+
+# ---------- 引数 ----------
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      install|update|upgrade|configure|status|bootstrap|uninstall)
+        [[ -z "$MODE" ]] || die "コマンドが2つ指定されました: $MODE / $1"
+        if [[ "$1" == "upgrade" ]]; then
+          MODE="update"
+        else
+          MODE="$1"
+        fi
+        ;;
+      help|-h|--help)
+        usage
+        exit 0
+        ;;
+      --version)
+        [[ $# -ge 2 ]] || die "--version の後にタグ (例: v0.1.3) を指定してください"
+        VERSION="$2"
+        shift
+        ;;
+      --version=*)
+        VERSION="${1#*=}"
+        ;;
+      --repo)
+        [[ $# -ge 2 ]] || die "--repo の後に owner/name を指定してください"
+        REPO="$2"
+        shift
+        ;;
+      --repo=*)
+        REPO="${1#*=}"
+        ;;
+      --non-interactive)
+        NON_INTERACTIVE=1
+        ;;
+      --bootstrap)
+        DO_BOOTSTRAP="yes"
+        ;;
+      --no-bootstrap)
+        DO_BOOTSTRAP="no"
+        ;;
+      --purge)
+        PURGE=1
+        ;;
+      --check)
+        CHECK_ONLY=1
+        ;;
+      --force)
+        FORCE=1
+        ;;
+      -y|--yes)
+        ASSUME_YES=1
+        ;;
+      *)
+        die "知らない引数です: $1 (--help で使い方を表示)"
+        ;;
+    esac
+    shift
+  done
+  [[ -n "$REPO" ]] || die "--repo が空です"
+  [[ -n "$VERSION" ]] || die "--version が空です"
+  if [[ "$CHECK_ONLY" -eq 1 && -n "$MODE" && "$MODE" != "update" ]]; then
+    die "--check は update と一緒に使ってください (例: hub.sh update --check)"
+  fi
+}
+
+# 標準入力が curl パイプのときは /dev/tty から質問を読む。TTY がなければ非対話にする。
+setup_stdin() {
+  if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+    INTERACTIVE=0
+    return
+  fi
+  if [[ -t 0 ]]; then
+    INTERACTIVE=1
+    return
+  fi
+  if [[ -r /dev/tty && -w /dev/tty ]]; then
+    exec < /dev/tty
+    INTERACTIVE=1
+  else
+    INTERACTIVE=0
+    NON_INTERACTIVE=1
+  fi
+}
+
+need_root() {
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    die "root 権限が必要です。sudo を付けて実行してください (例: curl ... | sudo bash)"
+  fi
+}
+
+# ---------- インストール状態の判定 ----------
+is_installed() {
+  [[ -e "$BIN_DIR/mcphub" || -e "$UNIT_FILE" || -e "$CONF_FILE" ]]
+}
+
+# /etc/mcphub/VERSION に控えた版 (無ければ空)
+read_version_file() {
+  local v=""
+  if [[ -f "$VERSION_FILE" ]]; then
+    v=$(tr -d '[:space:]' < "$VERSION_FILE" 2>/dev/null || true)
+  fi
+  printf '%s' "$v"
+}
+
+# ---------- 質問 ----------
+ask() {  # ask "表示文" "既定値" -> 答えを標準出力へ
+  local prompt="$1" def="${2:-}" reply=""
+  if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
+    printf '%s' "$def"
+    return 0
+  fi
+  if [[ -n "$def" ]]; then
+    read -r -p "$prompt [$def]: " reply || reply=""
+  else
+    read -r -p "$prompt: " reply || reply=""
+  fi
+  if [[ -z "$reply" ]]; then
+    reply="$def"
+  fi
+  printf '%s' "$reply"
+}
+
+confirm() {  # confirm "表示文" y|n
+  local prompt="$1" def="${2:-y}" reply=""
+  if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 || "$ASSUME_YES" -eq 1 ]]; then
+    [[ "$def" == "y" ]]
+    return
+  fi
+  if [[ "$def" == "y" ]]; then
+    read -r -p "$prompt [Y/n]: " reply || reply=""
+    reply="${reply:-y}"
+  else
+    read -r -p "$prompt [y/N]: " reply || reply=""
+    reply="${reply:-n}"
+  fi
+  case "$reply" in
+    y|Y|yes|YES|Yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+ask_secret() {  # ask_secret "表示文" 既定値(環境変数) -> 標準出力へ
+  local prompt="$1" def="${2:-}" reply=""
+  if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
+    printf '%s' "$def"
+    return 0
+  fi
+  if [[ -n "$def" ]]; then
+    read -r -s -p "$prompt [入力すると置き換え / 空欄なら既存を保持]: " reply || reply=""
+  else
+    read -r -s -p "$prompt [空欄なら設定しない]: " reply || reply=""
+  fi
+  printf '\n' >&2
+  if [[ -z "$reply" ]]; then
+    reply="$def"
+  fi
+  printf '%s' "$reply"
+}
+
+# ---------- 検証 ----------
+valid_public_url() {
+  local u="$1"
+  [[ "$u" =~ ^https://[^[:space:]]+$ ]] && return 0
+  [[ "$u" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]] && return 0
+  return 1
+}
+
+valid_listen() {
+  [[ "$1" =~ ^127(\.[0-9]{1,3}){3}:[0-9]{1,5}$ ]]
+}
+
+valid_data_dir() {
+  local d="$1"
+  [[ "$d" == /* ]] || return 1
+  [[ "$d" != "/" ]] || return 1
+  [[ "$d" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+  return 0
+}
+
+valid_model() {
+  [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+valid_api_key() {
+  [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+# ---------- 質問(検証つき) ----------
+prompt_public_url() {
+  local def val
+  def="${MCPHUB_PUBLIC_URL:-$DEFAULT_PUBLIC_URL}"
+  while true; do
+    val=$(ask "Hub の公開URL (例: https://mcp.example.com)" "$def")
+    val="${val%/}"
+    if valid_public_url "$val"; then
+      printf '%s' "$val"
+      return 0
+    fi
+    if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
+      die "public_url が不正です: '${val}'。https:// で始まる URL (テスト用は http://127.0.0.1 のみ可) を MCPHUB_PUBLIC_URL に設定してください。"
+    fi
+    warn "URL が正しくありません。https:// で始まる URL (テスト用は http://127.0.0.1 だけ) を入れてください。"
+  done
+}
+
+prompt_web_client_url() {
+  local def val
+  def="${MCPHUB_WEB_CLIENT_URL:-$1}"
+  while true; do
+    val=$(ask "Web クライアントの URL (OAuth の許可画面と CORS で使います。WebUI を使うまで不要)" "$def")
+    val="${val%/}"
+    if valid_public_url "$val"; then
+      printf '%s' "$val"
+      return 0
+    fi
+    if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
+      die "web_client_url が不正です: '${val}'。MCPHUB_WEB_CLIENT_URL を確認してください。"
+    fi
+    warn "URL が正しくありません。Hub の公開URL と同じか、https:// の URL を入れてください。"
+  done
+}
+
+prompt_listen() {
+  local def val
+  def="${MCPHUB_LISTEN:-$1}"
+  while true; do
+    val=$(ask "Hub の待受アドレス (127.0.0.1 などのループバックのみ)" "$def")
+    if valid_listen "$val"; then
+      printf '%s' "$val"
+      return 0
+    fi
+    if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
+      die "listen が不正です: '${val}'。127.0.0.1:8080 の形で MCPHUB_LISTEN に設定してください。"
+    fi
+    warn "listen は 127.0.0.1:8080 のようなループバックのアドレスにしてください。"
+  done
+}
+
+prompt_data_dir() {
+  local def val
+  def="${MCPHUB_DATA_DIR:-$1}"
+  while true; do
+    val=$(ask "データ置き場 (SQLite と共有ファイル)" "$def")
+    if valid_data_dir "$val"; then
+      printf '%s' "$val"
+      return 0
+    fi
+    if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
+      die "data_dir が不正です: '${val}'。絶対パス (例: /var/lib/mcphub) を MCPHUB_DATA_DIR に設定してください。"
+    fi
+    warn "/ で始まる絶対パス (空白なし) にしてください。例: /var/lib/mcphub"
+  done
+}
+
+prompt_gemini_model() {
+  local def val
+  def="${MCPHUB_GEMINI_MODEL:-$1}"
+  while true; do
+    val=$(ask "外部AI(Gemini)の既定モデル" "$def")
+    if valid_model "$val"; then
+      printf '%s' "$val"
+      return 0
+    fi
+    if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
+      die "gemini_model が不正です: '${val}'。MCPHUB_GEMINI_MODEL を確認してください。"
+    fi
+    warn "英数字と . _ - だけの名前を入れてください。"
+  done
+}
+
+prompt_api_key() {
+  local def val
+  def="${GEMINI_API_KEY:-}"
+  while true; do
+    val=$(ask_secret "Gemini API キー (外部AIを使う場合だけ)" "$def")
+    if [[ -z "$val" ]] || valid_api_key "$val"; then
+      printf '%s' "$val"
+      return 0
+    fi
+    if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
+      die "GEMINI_API_KEY の形が不正です (英数字と . _ - のみ)。"
+    fi
+    warn "キーに使えない文字が入っています。もう一度入力してください。"
+  done
+}
+
+# ---------- ダウンロード ----------
+sha_cmd() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf 'sha256sum'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf 'shasum -a 256'
+  else
+    die "sha256sum も shasum も見つかりません。coreutils を入れてください。"
+  fi
+}
+
+release_base() {
+  if [[ "$VERSION" == "latest" || -z "$VERSION" ]]; then
+    printf 'https://github.com/%s/releases/latest/download' "$REPO"
+  else
+    printf 'https://github.com/%s/releases/download/%s' "$REPO" "$VERSION"
+  fi
+}
+
+# GitHub の releases/latest が指すタグ (例: v0.1.3) を返す。取れなければ失敗。
+resolve_latest_tag() {
+  local url
+  if url=$(curl -fsSL -o /dev/null --connect-timeout 20 --max-time 60 -w '%{url_effective}' \
+      "https://github.com/$REPO/releases/latest" 2>/dev/null); then
+    case "$url" in
+      */tag/*)
+        printf '%s' "${url##*/}"
+        return 0
+        ;;
+    esac
+  fi
+  return 1
+}
+
+# いま入っている版を /etc/mcphub/VERSION に控える (update が使う)
+write_version_marker() {
+  local ver="$1"
+  [[ -n "$ver" ]] || ver="latest"
+  install -d -m 755 "$ETC_DIR"
+  printf '%s\n' "$ver" > "$ETC_DIR/.VERSION.new.$$"
+  chmod 644 "$ETC_DIR/.VERSION.new.$$"
+  mv -f "$ETC_DIR/.VERSION.new.$$" "$VERSION_FILE"
+}
+
+download_file() {  # download_file <url> <保存先>
+  local url="$1" dest="$2" code
+  if ! code=$(curl -sS -L --retry 2 --retry-delay 2 --connect-timeout 20 -o "$dest" -w '%{http_code}' "$url"); then
+    rm -f "$dest"
+    die "ダウンロードに失敗しました(通信できません): $url"
+  fi
+  if [[ "$code" == "200" ]]; then
+    return 0
+  fi
+  rm -f "$dest"
+  case "$code" in
+    404)
+      err "リリースのファイルが見つかりません (HTTP 404): $url"
+      cat >&2 <<EOF
+  確認してください:
+    ・リポジトリ $REPO が公開 (Public) になっていますか?
+      非公開 (Private) のままだと、認証なしでは Release からダウンロードできません。
+    ・その Version ($VERSION) の Release が公開済みですか?
+    ・別のリポジトリなら --repo owner/name を指定してください。
+EOF
+      ;;
+    401|403)
+      err "ダウンロードが拒否されました (HTTP $code): $url"
+      cat >&2 <<EOF
+  確認してください:
+    ・リポジトリ $REPO が公開 (Public) のままか (非公開だと認証が必要です)。
+    ・その Version ($VERSION) の Release が公開済みか。
+EOF
+      ;;
+    *)
+      err "ダウンロードに失敗しました (HTTP $code): $url"
+      ;;
+  esac
+  exit 1
+}
+
+# リリースからバイナリと SHA256SUMS.txt を取ってきて検証する。$1 = 保存先ディレクトリ
+fetch_release_binaries() {
+  local dest="$1" base sha name expected actual
+  base=$(release_base)
+  sha=$(sha_cmd)
+  info "リリース $VERSION ($REPO) から取得します: $base"
+  mkdir -p "$dest"
+  download_file "$base/SHA256SUMS.txt" "$dest/SHA256SUMS.txt"
+  download_file "$base/mcphub" "$dest/mcphub"
+  download_file "$base/hubctl" "$dest/hubctl"
+  chmod 755 "$dest/mcphub" "$dest/hubctl"
+  for name in mcphub hubctl; do
+    expected=$(awk -v n="$name" '{f=$2; sub(/^\*/,"",f); if (f==n) {print $1; exit}}' "$dest/SHA256SUMS.txt")
+    if [[ -z "$expected" ]]; then
+      die "SHA256SUMS.txt に $name のハッシュがありません。リリースの内容を確認してください。"
+    fi
+    # shellcheck disable=SC2086
+    actual=$($sha "$dest/$name" | awk '{print $1}')
+    if [[ "$actual" != "$expected" ]]; then
+      die "SHA-256 が一致しません: $name (期待値 $expected / 実際 $actual)。ダウンロードされたファイルを信用できないため中止します。"
+    fi
+    ok "$name の SHA-256 を確認しました ($actual)"
+  done
+}
+
+# ---------- 設定ファイル ----------
+toml_get() {  # toml_get <file> <key>
+  local file="$1" key="$2"
+  sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$file" | head -n 1
+}
+
+write_config() {  # write_config <public_url> <web_client_url> <listen> <data_dir> <gemini_model>
+  local public_url="$1" web_client_url="$2" listen="$3" data_dir="$4" gemini_model="$5"
+  local tmp bak
+  install -d -m 755 "$ETC_DIR"
+  if [[ -f "$CONF_FILE" ]]; then
+    bak="${CONF_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -p "$CONF_FILE" "$bak"
+    info "既存の設定をバックアップしました: $bak"
+  fi
+  tmp=$(mktemp "$ETC_DIR/.hub.toml.XXXXXX")
+  cat > "$tmp" <<EOF
+# MCP Hub 起動設定 (hub.sh が生成。変更したら: sudo systemctl restart mcphub)
+listen = "$listen"
+public_url = "$public_url"
+data_dir = "$data_dir"
+web_client_url = "$web_client_url"
+gemini_model = "$gemini_model"
+board_id = ""                                # 空なら初回起動時に自動生成
+# Gemini APIキーは /etc/mcphub/env の GEMINI_API_KEY で渡す(ここに書かない)
+EOF
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$CONF_FILE"
+  ok "設定を書きました: $CONF_FILE"
+}
+
+write_env() {  # write_env <gemini_api_key or "">
+  local key="$1" tmp
+  install -d -m 755 "$ETC_DIR"
+  if [[ -z "$key" ]]; then
+    if [[ -f "$ENV_FILE" ]]; then
+      chmod 600 "$ENV_FILE"
+      if grep -q '^GEMINI_API_KEY=.' "$ENV_FILE"; then
+        info "GEMINI_API_KEY は空欄なので、いまの値をそのまま使います"
+      fi
+    else
+      tmp=$(mktemp "$ETC_DIR/.env.XXXXXX")
+      chmod 600 "$tmp"
+      : > "$tmp"
+      mv -f "$tmp" "$ENV_FILE"
+    fi
+    return 0
+  fi
+  tmp=$(mktemp "$ETC_DIR/.env.XXXXXX")
+  chmod 600 "$tmp"
+  printf 'GEMINI_API_KEY=%s\n' "$key" > "$tmp"
+  mv -f "$tmp" "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+  ok "GEMINI_API_KEY を $ENV_FILE に保存しました (権限 600)"
+}
+
+write_unit() {
+  local tmp
+  tmp=$(mktemp)
+  cat > "$tmp" <<'UNIT'
+[Unit]
+Description=MCP Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/mcphub -config /etc/mcphub/hub.toml
+EnvironmentFile=-/etc/mcphub/env
+User=mcphub
+StateDirectory=mcphub
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  install -m 644 "$tmp" "$UNIT_FILE"
+  rm -f "$tmp"
+  ok "systemd ユニットを書きました: $UNIT_FILE"
+}
+
+# ---------- ユーザー・データ ----------
+ensure_user() {
+  if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v useradd >/dev/null 2>&1; then
+    local nologin="/usr/sbin/nologin"
+    if ! command -v nologin >/dev/null 2>&1; then
+      nologin="/sbin/nologin"
+    fi
+    if useradd --system --no-create-home --shell "$nologin" "$SERVICE_USER" 2>/dev/null \
+      || useradd --system --no-create-home "$SERVICE_USER" 2>/dev/null; then
+      ok "システムユーザー $SERVICE_USER を作成しました"
+      return 0
+    fi
+    warn "useradd で $SERVICE_USER を作れませんでした。既存の同名ユーザーがあるか確認してください"
+    return 0
+  fi
+  warn "useradd が見つかりません。$SERVICE_USER ユーザーを用意できないため、サービスが起動しない場合があります"
+}
+
+ensure_data_dir() {
+  local dir="$1"
+  mkdir -p "$dir"
+  if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    chown -R "$SERVICE_USER:$SERVICE_USER" "$dir" 2>/dev/null || true
+  fi
+  chmod 700 "$dir" 2>/dev/null || true
+}
+
+run_as_service_user() {
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$SERVICE_USER" -- "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -u "$SERVICE_USER" -- "$@"
+  else
+    su -s /bin/sh -c "$(printf '%q ' "$@")" "$SERVICE_USER"
+  fi
+}
+
+systemd_available() {
+  command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
+}
+
+start_service() {
+  if ! systemd_available; then
+    warn "systemd が見つからない環境のため、サービスの自動起動はスキップしました。手動で 'mcphub -config $CONF_FILE' を起動してください。"
+    return 0
+  fi
+  systemctl daemon-reload || true
+  systemctl enable mcphub >/dev/null 2>&1 || true
+  systemctl restart mcphub || true
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if systemctl is-active --quiet mcphub; then
+      ok "mcphub サービスは起動しています (systemctl is-active: active)"
+      return 0
+    fi
+    sleep 1
+  done
+  err "mcphub サービスが起動しませんでした。ログを確認してください: journalctl -u mcphub -n 50 --no-pager"
+  systemctl status mcphub --no-pager -l 2>&1 | head -n 15 || true
+  return 1
+}
+
+# ---------- bootstrap ----------
+print_register_steps() {  # print_register_steps <public_url> <code>
+  local public_url="$1" code="$2"
+  cat <<EOF
+
+  ${C_BOLD}登録コード: $code${C_RESET}   (10分間有効・1回限り)
+
+  次に、Hub に登録する端末(自分のPCなど)で次を実行してください:
+      hubctl register $public_url $code my-pc
+  (初回は PIN を2回聞かれます。6文字以上)
+
+  2台目以降の端末は、登録済みの端末から:
+      hubctl pair $public_url phone
+  と実行し、表示された承認コマンドを登録済み端末で実行します。
+EOF
+}
+
+do_bootstrap() {
+  local public_url="$1" out code
+  echo
+  info "最初のクライアント登録用コードを発行します..."
+  if ! out=$(run_as_service_user mcphub -config "$CONF_FILE" bootstrap 2>&1 | tail -n 1); then
+    :
+  fi
+  if [[ -z "$out" ]] || [[ "$out" == *"Fatal"* ]] || [[ "$out" == *"fatal"* ]]; then
+    err "登録コードを発行できませんでした: ${out:-出力なし}"
+    cat >&2 <<EOF
+  ・すでにクライアントが登録済みの場合:
+      sudo -u $SERVICE_USER mcphub -config $CONF_FILE recover
+    で登録コードを出し直せます(全端末の鍵が無効になります)。
+EOF
+    return 1
+  fi
+  code="$out"
+  print_register_steps "$public_url" "$code"
+}
+
+do_bootstrap_cmd() {
+  if [[ ! -f "$CONF_FILE" ]]; then
+    die "$CONF_FILE がありません。先に 'sudo bash hub.sh install' を実行してください。"
+  fi
+  local pu
+  pu=$(toml_get "$CONF_FILE" public_url)
+  do_bootstrap "$pu"
+}
+
+# ---------- インストール ----------
+do_install() {
+  echo
+  echo "${C_BOLD}== MCP Hub セットアップ ==${C_RESET}"
+  echo
+
+  local stamp
+  stamp=$(date +%Y%m%d-%H%M%S)
+  TMP_ROOT=$(mktemp -d "/tmp/mcphub-install-$stamp.XXXXXX")
+
+  fetch_release_binaries "$TMP_ROOT"
+
+  echo
+  info "設定を決めます (Enter で [ ] の中を使います)"
+  local public_url web_client_url listen data_dir gemini_model api_key
+  public_url=$(prompt_public_url)
+  web_client_url=$(prompt_web_client_url "$public_url")
+  listen=$(prompt_listen "$DEFAULT_LISTEN")
+  data_dir=$(prompt_data_dir "$DEFAULT_DATA_DIR")
+  gemini_model=$(prompt_gemini_model "$DEFAULT_GEMINI_MODEL")
+  api_key=$(prompt_api_key)
+
+  echo
+  info "バイナリを配置します"
+  ensure_user
+  install -d -m 755 "$BIN_DIR"
+  install -m 755 "$TMP_ROOT/mcphub" "$BIN_DIR/mcphub"
+  install -m 755 "$TMP_ROOT/hubctl" "$BIN_DIR/hubctl"
+  ok "$BIN_DIR/mcphub と $BIN_DIR/hubctl を配置しました"
+
+  install -d -m 755 "$ETC_DIR"
+  write_config "$public_url" "$web_client_url" "$listen" "$data_dir" "$gemini_model"
+  write_env "$api_key"
+  ensure_data_dir "$data_dir"
+  write_unit
+  start_service || die "サービスの起動に失敗しました。設定とログを確認してください。"
+
+  local installed_version="$VERSION"
+  if [[ "$installed_version" == "latest" || -z "$installed_version" ]]; then
+    installed_version=$(resolve_latest_tag || printf 'latest')
+  fi
+  write_version_marker "$installed_version"
+
+  echo
+  cat <<EOF
+${C_BOLD}== インストール完了 ==${C_RESET}
+  設定ファイル : $CONF_FILE
+  環境変数     : $ENV_FILE (GEMINI_API_KEY / 権限 600)
+  データ       : $data_dir
+  公開 URL     : $public_url
+  待受         : $listen
+  版           : $installed_version
+  サービス     : systemctl status mcphub
+EOF
+
+  local want_boot=0
+  case "$DO_BOOTSTRAP" in
+    yes) want_boot=1 ;;
+    no)  want_boot=0 ;;
+    ask)
+      if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
+        warn "非対話モードのため登録コードは発行しません (発行するには --bootstrap を付けてください)"
+        want_boot=0
+      elif confirm "今すぐ最初のクライアント登録用コードを発行しますか?" y; then
+        want_boot=1
+      fi
+      ;;
+  esac
+  if [[ "$want_boot" -eq 1 ]]; then
+    do_bootstrap "$public_url" || true
+  else
+    cat <<EOF
+
+  あとで登録コードを出すには:
+      sudo bash hub.sh bootstrap
+  または:
+      sudo -u $SERVICE_USER mcphub -config $CONF_FILE bootstrap
+EOF
+  fi
+
+  cat <<EOF
+
+  次回からは同じ1行コマンドだけでメニューが出ます:
+      curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh | sudo bash
+
+  役立つコマンド:
+      sudo bash hub.sh update       # 更新
+      sudo bash hub.sh configure    # 設定の変更
+      sudo bash hub.sh status       # 状態表示
+      sudo bash hub.sh uninstall    # アンインストール
+EOF
+}
+
+# ---------- 設定の変更 ----------
+do_configure() {
+  if [[ ! -f "$CONF_FILE" ]]; then
+    die "$CONF_FILE がありません。先に 'sudo bash hub.sh install' を実行してください。"
+  fi
+  echo
+  echo "${C_BOLD}== MCP Hub 設定の変更 ==${C_RESET}"
+  local cur_public cur_web cur_listen cur_data cur_model
+  cur_public=$(toml_get "$CONF_FILE" public_url)
+  cur_web=$(toml_get "$CONF_FILE" web_client_url)
+  cur_listen=$(toml_get "$CONF_FILE" listen)
+  cur_data=$(toml_get "$CONF_FILE" data_dir)
+  cur_model=$(toml_get "$CONF_FILE" gemini_model)
+  [[ -n "$cur_listen" ]] || cur_listen="$DEFAULT_LISTEN"
+  [[ -n "$cur_data" ]] || cur_data="$DEFAULT_DATA_DIR"
+  [[ -n "$cur_model" ]] || cur_model="$DEFAULT_GEMINI_MODEL"
+
+  DEFAULT_PUBLIC_URL="$cur_public"
+  local public_url web_client_url listen data_dir gemini_model api_key web_default
+  public_url=$(prompt_public_url)
+  web_default="$cur_web"
+  if [[ -z "$web_default" || "$web_default" == "$cur_public" || "$web_default" == "${cur_public%/}" ]]; then
+    web_default="$public_url"
+  fi
+  web_client_url=$(prompt_web_client_url "$web_default")
+  listen=$(prompt_listen "$cur_listen")
+  data_dir=$(prompt_data_dir "$cur_data")
+  gemini_model=$(prompt_gemini_model "$cur_model")
+  api_key=$(prompt_api_key)
+
+  if [[ "$public_url" == "$cur_public" && "$web_client_url" == "$cur_web" && \
+        "$listen" == "$cur_listen" && "$data_dir" == "$cur_data" && \
+        "$gemini_model" == "$cur_model" && -z "$api_key" ]]; then
+    info "変更はありません。設定はそのままです。"
+    return 0
+  fi
+
+  if ! confirm "この内容で設定を書き換えて mcphub を再起動しますか?" y; then
+    info "中止しました (変更していません)。"
+    return 0
+  fi
+
+  write_config "$public_url" "$web_client_url" "$listen" "$data_dir" "$gemini_model"
+  write_env "$api_key"
+  ensure_data_dir "$data_dir"
+  start_service || die "再起動に失敗しました。ログ: journalctl -u mcphub -n 50 --no-pager"
+  echo
+  ok "設定を反映しました。公開 URL: $public_url"
+}
+
+# ---------- 更新 ----------
+do_update() {
+  if ! is_installed; then
+    if [[ "$CHECK_ONLY" -eq 1 ]]; then
+      info "MCP Hub はまだインストールされていません (アップデートの必要はありません)。"
+      return 0
+    fi
+    die "MCP Hub はまだインストールされていません。先に 'sudo bash hub.sh install' を実行してください。"
+  fi
+
+  local cur
+  cur=$(read_version_file)
+
+  if [[ -z "$VERSION" || "$VERSION" == "latest" ]]; then
+    info "最新リリースを確認しています: https://github.com/$REPO/releases/latest"
+    if ! VERSION=$(resolve_latest_tag); then
+      die "最新リリースのタグを確認できませんでした。ネットワーク接続とリポジトリ($REPO)が公開かどうかを確認してください。"
+    fi
+  fi
+
+  echo
+  echo "${C_BOLD}== MCP Hub の更新確認 ==${C_RESET}"
+  echo "  いまの版 : ${cur:-未記録}"
+  echo "  入れ先   : $VERSION ($REPO)"
+
+  if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    if [[ -n "$cur" && "$cur" == "$VERSION" ]]; then
+      ok "すでに最新です ($cur)"
+    else
+      info "更新があります: ${cur:-未記録} -> $VERSION"
+    fi
+    return 0
+  fi
+
+  if [[ -n "$cur" && "$cur" == "$VERSION" && "$FORCE" -eq 0 ]]; then
+    ok "すでに最新です ($cur)。入れ直すには --force を付けてください。"
+    return 0
+  fi
+
+  if [[ ! -x "$BIN_DIR/mcphub" ]]; then
+    die "$BIN_DIR/mcphub がありません。先に 'sudo bash hub.sh install' を実行してください。"
+  fi
+
+  if ! confirm "いまの版 (${cur:-未記録}) を $VERSION に更新して mcphub を再起動しますか?" y; then
+    info "中止しました (何も変更していません)。"
+    return 0
+  fi
+
+  # ---- 取得と SHA-256 照合 ----
+  TMP_ROOT=$(mktemp -d "/tmp/mcphub-update.XXXXXX")
+  fetch_release_binaries "$TMP_ROOT"
+
+  # ---- バックアップして入れ替える ----
+  local stamp backup_dir backed_up name
+  stamp=$(date +%Y%m%d-%H%M%S)
+  backup_dir="$BACKUP_ROOT/$stamp"
+  mkdir -p "$backup_dir"
+  backed_up=""
+  for name in mcphub hubctl; do
+    if [[ -f "$BIN_DIR/$name" ]]; then
+      cp -p "$BIN_DIR/$name" "$backup_dir/$name"
+      backed_up="$backed_up $name"
+    fi
+  done
+  if [[ -n "$backed_up" ]]; then
+    ok "今のバイナリをバックアップしました: $backup_dir ($backed_up)"
+  fi
+
+  for name in mcphub hubctl; do
+    install -m 755 "$TMP_ROOT/$name" "$BIN_DIR/.$name.new"
+    mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name"
+    ok "$BIN_DIR/$name を入れ替えました"
+  done
+
+  if start_service; then
+    write_version_marker "$VERSION"
+    echo
+    ok "更新が完了しました: ${cur:-未記録} -> $VERSION"
+    echo "  前のバイナリ: $backup_dir"
+    echo "  設定とデータには触れていません: $CONF_FILE, $ENV_FILE"
+    return 0
+  fi
+
+  # ---- 起動しなかったら自動で元に戻す ----
+  warn "起動しなかったため、前のバイナリに戻します..."
+  local rollback_ok=1
+  for name in mcphub hubctl; do
+    if [[ -f "$backup_dir/$name" ]]; then
+      if install -m 755 "$backup_dir/$name" "$BIN_DIR/.$name.rollback" && mv -f "$BIN_DIR/.$name.rollback" "$BIN_DIR/$name"; then
+        ok "$BIN_DIR/$name を元に戻しました"
+      else
+        rollback_ok=0
+      fi
+    elif [[ "$backed_up" != *" $name"* ]]; then
+      rm -f "$BIN_DIR/$name"
+      warn "もともと無かった $BIN_DIR/$name を削除しました"
+    fi
+  done
+  if [[ "$rollback_ok" -eq 1 ]] && start_service; then
+    die "更新に失敗したため、前の版 (${cur:-未記録}) に戻しました。バックアップ: $backup_dir"
+  fi
+  die "元に戻しましたが、サービスが起動しません。ログ: journalctl -u mcphub -n 80 --no-pager"
+}
+
+# ---------- 状態 ----------
+do_status() {
+  echo
+  echo "${C_BOLD}== MCP Hub の状態 ==${C_RESET}"
+  if ! is_installed; then
+    echo "  状態 : 未インストール ($BIN_DIR/mcphub も $CONF_FILE もありません)"
+    echo "  入れるには: sudo bash hub.sh install"
+    return 0
+  fi
+  echo "  版     : $(read_version_file || true)"
+  if systemd_available; then
+    local state
+    state=$(systemctl is-active mcphub 2>/dev/null || true)
+    echo "  サービス : ${state:-unknown}"
+    systemctl status mcphub --no-pager -l 2>&1 | head -n 12 || true
+  else
+    echo "  サービス : systemd が見つかりません"
+  fi
+  echo
+  if [[ -f "$CONF_FILE" ]]; then
+    echo "設定 ($CONF_FILE):"
+    local k v
+    for k in public_url web_client_url listen data_dir gemini_model; do
+      v=$(toml_get "$CONF_FILE" "$k")
+      echo "  $k = $v"
+    done
+    if [[ -f "$ENV_FILE" ]] && grep -q '^GEMINI_API_KEY=.' "$ENV_FILE"; then
+      echo "  GEMINI_API_KEY = (設定済み / $ENV_FILE)"
+    else
+      echo "  GEMINI_API_KEY = (未設定)"
+    fi
+    local listen port
+    listen=$(toml_get "$CONF_FILE" listen)
+    port="${listen##*:}"
+    echo
+    echo "待受ポート $port の確認:"
+    if command -v ss >/dev/null 2>&1; then
+      ss -ltn 2>/dev/null | awk -v p=":$port" 'NR==1 || index($4, p) {print "  " $0}' || true
+    else
+      echo "  (ss コマンドがありません)"
+    fi
+  else
+    echo "設定ファイルがありません: $CONF_FILE"
+  fi
+  echo
+  echo "バイナリ:"
+  local b
+  for b in "$BIN_DIR/mcphub" "$BIN_DIR/hubctl"; do
+    if [[ -x "$b" ]]; then
+      echo "  $b (あり)"
+    else
+      echo "  $b (なし)"
+    fi
+  done
+  if [[ -f "$VERSION_FILE" ]]; then
+    local ver
+    ver=$(read_version_file || true)
+    if [[ -n "$ver" ]]; then
+      echo
+      echo "版 (VERSION): $ver"
+    fi
+  fi
+}
+
+# ---------- アンインストール ----------
+do_uninstall() {
+  echo
+  echo "${C_BOLD}== MCP Hub アンインストール ==${C_RESET}"
+  if ! is_installed; then
+    info "MCP Hub はインストールされていません。何もしません。"
+    return 0
+  fi
+  local data_dir="/var/lib/mcphub"
+  if [[ -f "$CONF_FILE" ]]; then
+    local cur
+    cur=$(toml_get "$CONF_FILE" data_dir)
+    if [[ -n "$cur" ]]; then
+      data_dir="$cur"
+    fi
+  fi
+
+  if systemd_available; then
+    systemctl disable --now mcphub >/dev/null 2>&1 || true
+    systemctl stop mcphub >/dev/null 2>&1 || true
+    ok "mcphub サービスを停止しました"
+  fi
+  if [[ -f "$UNIT_FILE" ]]; then
+    rm -f "$UNIT_FILE"
+    if systemd_available; then
+      systemctl daemon-reload || true
+    fi
+    ok "systemd ユニットを削除しました: $UNIT_FILE"
+  fi
+  local b
+  for b in "$BIN_DIR/mcphub" "$BIN_DIR/hubctl"; do
+    if [[ -f "$b" ]]; then
+      rm -f "$b"
+      ok "削除しました: $b"
+    fi
+  done
+
+  local purge="$PURGE"
+  if [[ "$purge" -eq 0 && "$NON_INTERACTIVE" -eq 0 && "$INTERACTIVE" -eq 1 && "$ASSUME_YES" -eq 0 ]]; then
+    echo
+    warn "設定 ($ETC_DIR) とデータ ($data_dir) はまだ残っています。"
+    if confirm "設定とデータ(mcphub の DB・トークン・共有ファイル)も削除しますか? 元に戻せません" n; then
+      purge=1
+    fi
+  fi
+
+  if [[ "$purge" -eq 1 ]]; then
+    if [[ "$data_dir" == /* && "$data_dir" != "/" && ${#data_dir} -gt 4 ]]; then
+      rm -rf "$data_dir"
+      ok "データを削除しました: $data_dir"
+    else
+      warn "データ置き場のパスが不正なので削除しませんでした: $data_dir"
+    fi
+    rm -rf "$ETC_DIR"
+    ok "設定を削除しました: $ETC_DIR"
+    if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+      if userdel "$SERVICE_USER" 2>/dev/null; then
+        ok "システムユーザー $SERVICE_USER を削除しました"
+      else
+        warn "ユーザー $SERVICE_USER を削除できませんでした (手動で userdel $SERVICE_USER)"
+      fi
+    fi
+  else
+    echo
+    echo "設定とデータは残しました:"
+    echo "  $ETC_DIR"
+    echo "  $data_dir"
+    echo "  消す場合は: sudo bash hub.sh uninstall --purge"
+  fi
+  echo
+  ok "アンインストールが完了しました。"
+}
+
+# ---------- メニュー (導入済みのとき) ----------
+show_overview() {
+  local ver service_state
+  ver=$(read_version_file)
+  echo
+  echo "${C_BOLD}== MCP Hub 管理メニュー ==${C_RESET}"
+  echo "  いまの版 : ${ver:-未記録}"
+  if [[ -n "$VERSION" && "$VERSION" != "latest" ]]; then
+    echo "  指定の版 : $VERSION"
+  fi
+  echo "  設定     : $CONF_FILE"
+  echo "  バイナリ : $BIN_DIR/mcphub"
+  if systemd_available; then
+    service_state=$(systemctl is-active mcphub 2>/dev/null || true)
+    echo "  サービス : ${service_state:-unknown}"
+  fi
+}
+
+run_menu() {
+  show_overview
+  if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
+    info "すでにインストール済みです。非対話モードのため何もせずに終了します (上書きしません)。"
+    echo "  更新: sudo bash hub.sh update / 状態: sudo bash hub.sh status / 削除: sudo bash hub.sh uninstall"
+    return 0
+  fi
+  while true; do
+    echo
+    echo "  やることを番号で選んでください:"
+    echo "    1) 最新版へアップデート（バックアップ＋自動ロールバック付き）"
+    echo "    2) 設定を変更する（URL・待受・Gemini キー等、再起動付き）"
+    echo "    3) 状態・設定を確認する（キーは非表示）"
+    echo "    4) クライアント登録コードを発行する（bootstrap）"
+    echo "    5) アンインストールする（設定・データを残す／完全削除も確認）"
+    echo "    0) 何もしない（終了）"
+    local choice=""
+    if ! read -r -p "番号 [0-5]: " choice; then
+      echo
+      return 0
+    fi
+    echo
+    case "$choice" in
+      1)
+        do_update
+        ;;
+      2)
+        do_configure
+        ;;
+      3)
+        do_status
+        ;;
+      4)
+        do_bootstrap_cmd || true
+        ;;
+      5)
+        do_uninstall
+        return 0
+        ;;
+      0|"")
+        info "何もせずに終了します。"
+        return 0
+        ;;
+      *)
+        warn "0〜5 の番号を入れてください。"
+        continue
+        ;;
+    esac
+    if ! is_installed; then
+      return 0
+    fi
+    echo
+    info "メニューに戻りました (終了するには 0)。"
+  done
+}
+
+# ---------- コマンドの振り分け ----------
+resolve_mode() {
+  if [[ -z "$MODE" && "$CHECK_ONLY" -eq 1 ]]; then
+    MODE="update"
+  fi
+  if [[ "$PURGE" -eq 1 && ( -z "$MODE" || "$MODE" == "uninstall" ) ]]; then
+    MODE="uninstall"
+  fi
+  if [[ -z "$MODE" ]]; then
+    if is_installed; then
+      MODE="menu"
+    else
+      MODE="install"
+    fi
+  fi
+  if [[ "$MODE" == "install" && "$FORCE" -eq 0 ]] && is_installed; then
+    warn "すでに MCP Hub がインストールされています。設定やデータを上書きしないため、インストールは実行しません。"
+    MODE="menu"
+  fi
+}
+
+main() {
+  parse_args "$@"
+  need_root
+  setup_stdin
+  resolve_mode
+  case "$MODE" in
+    menu)      run_menu ;;
+    install)   do_install ;;
+    update)    do_update ;;
+    configure) do_configure ;;
+    status)    do_status ;;
+    bootstrap) do_bootstrap_cmd ;;
+    uninstall) do_uninstall ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+main "$@"

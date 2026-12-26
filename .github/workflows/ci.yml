@@ -39,14 +39,15 @@ jobs:
             echo "bash -n OK: $f"
           done
 
-      - name: Installer scripts lint (shellcheck, if available)
+      - name: Installer scripts lint (shellcheck)
         run: |
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -s bash scripts/*.sh
-            echo "shellcheck OK"
-          else
-            echo "shellcheck はこのランナーにありません。スキップします。"
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq shellcheck
           fi
+          shellcheck -s bash scripts/*.sh
+          echo "shellcheck OK: scripts/*.sh"
 
   build:
     name: Build binaries
@@ -182,12 +183,13 @@ jobs:
           cp dist/windows-amd64/hubctl.exe release/hubctl.exe
           cp dist/windows-amd64/mcphub-agent.exe release/mcphub-agent.exe
           cp dist/installer/mcphub-agent-setup.exe release/mcphub-agent-setup.exe
+          cp scripts/hub.sh release/hub.sh
           cp scripts/hub-install.sh release/hub-install.sh
           cp scripts/hub-uninstall.sh release/hub-uninstall.sh
           cp scripts/hub-update.sh release/hub-update.sh
           cp deploy/windows/update.ps1 release/update.ps1
-          chmod +x release/hub-install.sh release/hub-uninstall.sh release/hub-update.sh
-          (cd release && sha256sum mcphub hubctl hubctl.exe mcphub-agent.exe mcphub-agent-setup.exe hub-install.sh hub-uninstall.sh hub-update.sh update.ps1 > SHA256SUMS.txt)
+          chmod +x release/hub.sh release/hub-install.sh release/hub-uninstall.sh release/hub-update.sh
+          (cd release && sha256sum mcphub hubctl hubctl.exe mcphub-agent.exe mcphub-agent-setup.exe hub.sh hub-install.sh hub-uninstall.sh hub-update.sh update.ps1 > SHA256SUMS.txt)
           (cd release && sha256sum -c SHA256SUMS.txt)
           ls -l release
           cat release/SHA256SUMS.txt
@@ -202,6 +204,7 @@ jobs:
             release/hubctl.exe
             release/mcphub-agent.exe
             release/mcphub-agent-setup.exe
+            release/hub.sh
             release/hub-install.sh
             release/hub-uninstall.sh
             release/hub-update.sh

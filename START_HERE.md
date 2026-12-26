@@ -13,37 +13,31 @@ Release に一式を添付しています → https://github.com/DTT-JP/mcphub/r
 ドメインを Cloudflare Tunnel で `http://127.0.0.1:8080` に向けてから、サーバーで **1行** 実行します。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh | sudo bash
 ```
 
-- 公開URL (`https://...`) などを聞かれるので答えるだけ。バイナリの取得と **SHA-256 検証**、
+- **この1本だけ**覚えれば OK。未導入ならインストール、**導入済みなら自動でメニュー**［更新・設定・状態・登録コード・削除］が出ます！
+  （すでに導入済みのときに間違えて `install` を付けても、設定やデータは上書きしません。上書き再インストールは `install --force`）
+- 未導入のときは、公開URL (`https://...`) などを聞かれるので答えるだけ。バイナリの取得と **SHA-256 検証**、
   `/etc/mcphub/hub.toml` と `/etc/mcphub/env` の作成、`mcphub` ユーザーと systemd の登録、起動まで自動です。
+- 導入済みのときのメニュー: `1` 最新版へアップデート（バックアップ＋自動ロールバック付き）/ `2` 設定を変更 /
+  `3` 状態・設定を確認（キーは非表示）/ `4` クライアント登録コードを発行 / `5` アンインストール / `0` 終了。
 - 最後に表示される **登録コード** を使って、自分のPCで次を実行します(初回だけPINを2回聞かれます):
   `hubctl register https://hub.example.com <登録コード> my-pc`
-- あとから (同じ1行の末尾にコマンドを付けるだけ):
+- メニューを出さず直接コマンドを指定するとき (同じ1行の末尾に付けるだけ):
 
   | やりたいこと | コマンド |
   |---|---|
-  | 設定変更 (URL・待受・データ置き場・Geminiキー) | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh \| sudo bash -s -- configure` |
-  | 更新 (最新リリースへ) | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh \| sudo bash -s -- upgrade` |
-  | 状態表示 | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh \| sudo bash -s -- status` |
-  | 登録コードの再発行 | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh \| sudo bash -s -- bootstrap` |
-  | アンインストール (設定とデータは残す) | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-install.sh \| sudo bash -s -- uninstall` |
+  | 更新 (最新リリースへ。バックアップ＋起動しなければ自動で元に戻す) | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh \| sudo bash -s -- update` |
+  | 設定変更 (URL・待受・データ置き場・Geminiキー) | `… \| sudo bash -s -- configure` |
+  | 状態表示 | `… \| sudo bash -s -- status` |
+  | 登録コードの再発行 | `… \| sudo bash -s -- bootstrap` |
+  | アンインストール (設定とデータは残す) | `… \| sudo bash -s -- uninstall` |
+  | 設定とデータも全部消す | `… \| sudo bash -s -- uninstall --purge` |
 
-- アンインストーラー単体 (設定とデータも消すときは末尾に `--purge`):
-
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-uninstall.sh | sudo bash
-  ```
-
-- 更新ツール単体 (今の版と latest Release を比べて更新。SHA-256 照合つき、起動しなければ自動で元に戻す):
-
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-update.sh | sudo bash
-  # 確認だけ: ... | sudo bash -s -- --check    版を指定: ... | sudo bash -s -- --version v0.1.1
-  ```
-
-  設定 (`/etc/mcphub/hub.toml`, `/etc/mcphub/env`) とデータ (`/var/lib/mcphub`) には触りません。
+  `update --check` で確認だけ、`update --version v0.1.3` で版指定、`update --force` で同じ版の入れ直し。
+  設定 (`/etc/mcphub/hub.toml`, `/etc/mcphub/env`) とデータ (`/var/lib/mcphub`) は更新では触りません。
+- 旧スクリプト (`hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh`) は互換用ラッパーとして残しています（中身は `hub.sh` へ取り次ぐだけ）。
 
 ### ② Windows エージェント (PC)
 
@@ -86,7 +80,7 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub-inst
 | `cmd/mcphub-agent` | Windows エージェントのソース |
 | `internal/hub` | Hub の処理(認証・権限・呼び出し・メール・共有ファイル・MCP・OAuth 等) |
 | `deploy/` | systemd ユニット、Windows のインストーラー(`deploy/windows/`: Inno Setup の `.iss`・`install.ps1`・`uninstall.ps1`・`pair.ps1`・`update.ps1`) |
-| `scripts/` | Hub の一括インストーラー (`hub-install.sh`)・アンインストーラー (`hub-uninstall.sh`)・更新ツール (`hub-update.sh`) |
+| `scripts/` | Hub の管理ツール `hub.sh`（インストール・更新・設定・状態・登録コード・アンインストールの全部入り）＋ 旧 `hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh`（互換用ラッパー） |
 | `dist/` | **ビルド済みバイナリ**と `SHA256SUMS.txt` |
 | `current/` | 初期の参考コード(互換性なし・動かさなくてよい) |
 
