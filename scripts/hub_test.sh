@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # hub.sh のメニュー入力 (空白・CR・q 終了) と bootstrap エラー処理のテスト。
 #   bash scripts/hub_test.sh
+# run_as_service_user などは hub.sh 内から間接的に呼ばれるため、未使用警告を止める。
+# shellcheck disable=SC1091,SC2317,SC2329
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # hub.sh は source 用の関数を定義する。set -euo pipefail / trap はここではやめる。
-# shellcheck disable=SC1091
 source "$HERE/hub.sh"
 set +euo pipefail
 trap - EXIT
@@ -66,7 +67,7 @@ NON_INTERACTIVE=0
 
 # ---- do_bootstrap のテスト ----
 # 1) 失敗 (終了コード 1) + 時刻付きログ行 → コードとして表示しない
-# shellcheck disable=SC2317 # hub.sh 内から呼ばれる
+# shellcheck disable=SC2317,SC2329 # hub.sh 内から間接的に呼ばれる
 run_as_service_user() {
   echo '2026/12/26 09:06:58 クライアントは登録済みです(全部なくした場合は mcphub recover)'
   return 1
@@ -81,7 +82,7 @@ check "do_bootstrap は 2台目以降の手順 (hubctl approve) を出す" "$(co
 check "do_bootstrap は recover を案内する" "$(contains "$out" 'recover' && echo 0 || echo 1)"
 
 # 2) 終了コード 0 でも時刻付きログ行だけならコードとみなさない
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329 # hub.sh 内から間接的に呼ばれる
 run_as_service_user() {
   echo '2026/12/26 09:06:58 something odd'
   return 0
@@ -92,7 +93,7 @@ check "do_bootstrap はログ行をコードとみなさない (rc=$rc)" "$([[ $
 check "do_bootstrap はその場合も登録コードを出さない" "$(not_contains "$out" '10分間有効' && echo 0 || echo 1)"
 
 # 3) 失敗で出力なし
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329 # hub.sh 内から間接的に呼ばれる
 run_as_service_user() { return 1; }
 out=$(do_bootstrap 'https://hub.example.com' 2>&1)
 rc=$?
@@ -100,7 +101,7 @@ check "do_bootstrap は出力なしの失敗で rc=1" "$([[ $rc -eq 1 ]] && echo
 check "do_bootstrap は出力なしでも説明を出す" "$(contains "$out" '初回専用' && echo 0 || echo 1)"
 
 # 4) 正しいコード (base64url 1 行) なら成功して登録コードを表示
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329 # hub.sh 内から間接的に呼ばれる
 run_as_service_user() {
   echo 'AbCd1234_-XyZaBcD'
   return 0
@@ -113,7 +114,7 @@ check "do_bootstrap は有効期限と手順を表示する" \
   "$(contains "$out" '10分間有効' && contains "$out" 'hubctl register' && echo 0 || echo 1)"
 
 # 5) 前後に空行があっても最後の非空行 (コード) を取る
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329 # hub.sh 内から間接的に呼ばれる
 run_as_service_user() {
   printf '\nAbCd1234_-XyZaBcD\n\n'
   return 0
