@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const agentVersion = "1.0.0"
+const agentVersion = "v0.1.5"
 
 // exitError はコマンドが 0 以外で終わったことを表す。
 type exitError struct{ code int }
@@ -589,6 +589,10 @@ func parseInputOp(args map[string]any) (InputOp, error) {
 		Action: strArg(args, "action"), Button: strArg(args, "button"), Text: strArg(args, "text"),
 		At: parsePoint(args["at"]), To: parsePoint(args["to"]),
 		DeltaX: int(numArg(args, "delta_x", 0)), DeltaY: int(numArg(args, "delta_y", 0)),
+		DelayMs: intPtrArg(args, "delay_ms"),
+	}
+	if b, ok := args["restore_clipboard"].(bool); ok {
+		op.RestoreClipboard = &b
 	}
 	if ks, ok := args["keys"].([]any); ok {
 		for _, k := range ks {

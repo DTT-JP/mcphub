@@ -62,11 +62,20 @@ go vet ./...
 CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o dist/linux-amd64/mcphub        ./cmd/mcphub
 CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o dist/linux-amd64/hubctl        ./cmd/hubctl
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64/hubctl.exe  ./cmd/hubctl
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64/mcphub-agent.exe ./cmd/mcphub-agent
+# mcphub-agent.exe は GUI 版 (アイコン・バージョン情報は go-winres で rsrc_windows_amd64.syso に生成)
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-H=windowsgui" -o dist/windows-amd64/mcphub-agent.exe ./cmd/mcphub-agent
 (cd dist && sha256sum linux-amd64/* windows-amd64/* > SHA256SUMS.txt)
 ```
 
 ## 今回の追加分(概要)
+- **mcphub-agent v0.1.5: Windows UX と実機入力/スクリーンショットの修正**
+  - マウス入力の絶対座標修正 (`MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` で仮想デスクトップを 0..65535 に正規化。マルチモニタの負の原点も対応): クリック/ドラッグのたびにカーソルが画面右下へ吹き飛んでいた不具合を修正
+  - ドラッグを押下→16 ステップ (各 8ms 待ち) →解除の順に送るように (Windows 11 ペイント等で 0ms のドラッグが無視される問題)
+  - `window_input` に `action: "paste"` (クリップボード経由の Ctrl+V。MS-IME や Electron で文字が分割される問題向け。`restore_clipboard` で貼り付け後に元のクリップボードへ戻す) と `action: "type_keys"` (ASCII を仮想キー+Shift で 1 文字ずつ送る。`delay_ms` 0..200、既定 15ms) を追加
+  - スクリーンショットの画素取得を修正 (トップダウン 32bit の DIB セクションで複写、`SRCCOPY | CAPTUREBLT`、PrintWindow が失敗または真っ黒な GPU 描画ウィンドウ (Edge/Chrome/Electron) はデスクトップ DC から BitBlt にフォールバック、エラーに原因を表示)
+  - `mcphub-agent.exe` を `-H=windowsgui` でビルドし、ネイティブ Win32 の **ペアリング画面** (`-pair`、8 文字コードを大きく表示・コピーボタン・承認待ち自動更新・承認後に常駐を自動起動) と**状態ウィンドウ** (トレイ左クリック/右クリック「状態を開く」、稼働中/一時停止中/切断・再接続中、Hub URL・PC名・版・最終通信、一時停止/再開・更新を確認・ログを開く・終了。×で閉じても常駐は続く) を追加
+  - 多サイズのオリジナルアイコン (16/32/48/64/128/256px × online/paused/offline の 3 色) を作成し、トレイアイコンが状態で自動的に切り替わる。`mcphub-agent-setup.exe` にも `SetupIconFile` を設定し、インストール後のペアリングはコンソールを使わず直接ネイティブ画面を起動
+  - `hub.sh`: メニュー入力の空白/CR を無視し `q`/`Q`/`exit` でも終了。`bootstrap` の終了コードを正しく見て、失敗時の時刻付きログ行を登録コードとして表示しない (2台目以降はペアリング+`hubctl approve` の案内を表示)
 - **hubctl v0.1.4: TUI＋非対話CLI＋日本語ヘルプ**（1つのバイナリに統合）
   - 端末で引数なしの `hubctl` で対話画面（TUI）が開く: 概要 / PC / AI / 権限（チェックボックス＋プリセット、ETag自動）/ 承認待ち / 端末 / 緊急停止 / 監査ログの8タブ、`?` で日本語ヘルプ、抹消・無効化・削除・否認・緊急停止は `y/n` 確認
   - 非対話コマンド: `hubctl status` / `approve <コード>` / `devices` / `device disable|enable|rm <ID|名前>` / `ai` / `ai add|token|rm` / `grants` / `grant <ID|名前> <プリセット|権限,...> [--replace]`（ETag自動で If-Match）/ `approvals` / `allow|deny <ID>` / `audit [件数]` / `stops` / `stop` / `resume` / `clients` / `client rm` / `help` / `version`

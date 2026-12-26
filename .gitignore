@@ -1,6 +1,7 @@
 # Build output (built by GitHub Actions, not committed)
 /dist/
 *.exe
+*.syso
 
 # Local database / runtime data
 *.db

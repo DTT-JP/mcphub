@@ -61,6 +61,39 @@ function Get-ExpectedHash {
     return ''
 }
 
+# mcphub-agent.exe は GUI 版 (-H=windowsgui) なので、普通に & $Exe -version と書くと
+# PowerShell が出力を待たずに次へ進む。標準出力をリダイレクトして確実に受け取る。
+# 取れなければ exe に埋め込んだ FileVersion を見る (go-winres)。
+function Get-AgentVersion {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return '' }
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $Path
+        $psi.Arguments = '-version'
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $out = $proc.StandardOutput.ReadToEnd()
+        if (-not $proc.WaitForExit(8000)) {
+            try { $proc.Kill() } catch {}
+            $out = ''
+        }
+        $line = ($out -split "`r?`n" | Where-Object { $_.Trim() -ne '' } | Select-Object -First 1)
+        if ($line) { return $line.Trim() }
+    } catch {
+    }
+    try {
+        $vi = (Get-Item $Path).VersionInfo
+        if ($vi -and $vi.FileVersion) { return ('mcphub-agent ' + $vi.FileVersion.Trim()) }
+        if ($vi -and $vi.ProductVersion) { return ('mcphub-agent ' + $vi.ProductVersion.Trim()) }
+    } catch {
+    }
+    return ''
+}
+
 # 同じフォルダに一時ファイルを作ってから入れ替える
 # (フォルダの ACL・継承を引き継ぎ、ほぼ原子的に入れ替わる)
 function Install-Replace {
@@ -95,7 +128,7 @@ try {
     $agentVer = ''
     if (Test-Path $Exe) {
         try {
-            $agentVer = [string](& $Exe -version 2>&1 | Select-Object -First 1)
+            $agentVer = Get-AgentVersion $Exe
         } catch {
             $agentVer = ''
         }
@@ -197,7 +230,7 @@ try {
     # 新しい exe が動くか確かめる
     $newVer = ''
     try {
-        $newVer = [string](& $Exe -version 2>&1 | Select-Object -First 1)
+        $newVer = Get-AgentVersion $Exe
     } catch {
         $newVer = ''
     }

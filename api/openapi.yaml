@@ -326,14 +326,16 @@ components:
       required: [capture_id, action]
       properties:
         capture_id: {type: string}
-        action: {enum: [move, click, double_click, drag, scroll, keys, text]}
+        action: {enum: [move, click, double_click, drag, scroll, keys, text, paste, type_keys]}
         button: {enum: [left, right, middle], default: left}
         at: {$ref: '#/components/schemas/Point'}
         to: {$ref: '#/components/schemas/Point'}
         delta_x: {type: integer}
         delta_y: {type: integer}
         keys: {type: array, items: {type: string}}
-        text: {type: string}
+        text: {type: string, description: text / paste / type_keys の文字列}
+        delay_ms: {type: integer, minimum: 0, maximum: 200, default: 15, description: type_keys で文字どうしの待ち時間(ms)}
+        restore_clipboard: {type: boolean, default: true, description: paste のあと元のクリップボードの文字列へ戻すか}
     Command:
       type: object
       required: [command]

@@ -68,22 +68,63 @@ var (
 	pIsWindowVisible               = modUser32.NewProc("IsWindowVisible")
 	pEnumDisplayMonitors           = modUser32.NewProc("EnumDisplayMonitors")
 	pDestroyMenu                   = modUser32.NewProc("DestroyMenu")
+	pOpenClipboard                 = modUser32.NewProc("OpenClipboard")
+	pCloseClipboard                = modUser32.NewProc("CloseClipboard")
+	pEmptyClipboard                = modUser32.NewProc("EmptyClipboard")
+	pSetClipboardData              = modUser32.NewProc("SetClipboardData")
+	pGetClipboardData              = modUser32.NewProc("GetClipboardData")
+	pIsClipboardFormatAvailable    = modUser32.NewProc("IsClipboardFormatAvailable")
+	pMapVirtualKeyW                = modUser32.NewProc("MapVirtualKeyW")
+	pCreateIconIndirect            = modUser32.NewProc("CreateIconIndirect")
+	pDestroyIcon                   = modUser32.NewProc("DestroyIcon")
+	pSetWindowTextW                = modUser32.NewProc("SetWindowTextW")
+	pGetDlgItem                    = modUser32.NewProc("GetDlgItem")
+	pSendMessageW                  = modUser32.NewProc("SendMessageW")
+	pMoveWindow                    = modUser32.NewProc("MoveWindow")
+	pGetClientRect                 = modUser32.NewProc("GetClientRect")
+	pInvalidateRect                = modUser32.NewProc("InvalidateRect")
+	pUpdateWindow                  = modUser32.NewProc("UpdateWindow")
+	pEnableWindow                  = modUser32.NewProc("EnableWindow")
+	pSetWindowLongPtrW             = modUser32.NewProc("SetWindowLongPtrW")
+	pLoadCursorW                   = modUser32.NewProc("LoadCursorW")
+	pGetDpiForSystem               = modUser32.NewProc("GetDpiForSystem")
+	pGetSysColor                   = modUser32.NewProc("GetSysColor")
+	pGetSysColorBrush              = modUser32.NewProc("GetSysColorBrush")
 
 	pCreateCompatibleDC     = modGdi32.NewProc("CreateCompatibleDC")
 	pDeleteDC               = modGdi32.NewProc("DeleteDC")
 	pCreateCompatibleBitmap = modGdi32.NewProc("CreateCompatibleBitmap")
+	pCreateDIBSection       = modGdi32.NewProc("CreateDIBSection")
+	pCreateBitmap           = modGdi32.NewProc("CreateBitmap")
 	pSelectObject           = modGdi32.NewProc("SelectObject")
 	pBitBlt                 = modGdi32.NewProc("BitBlt")
 	pGetDIBits              = modGdi32.NewProc("GetDIBits")
 	pDeleteObject           = modGdi32.NewProc("DeleteObject")
+	pCreateFontW            = modGdi32.NewProc("CreateFontW")
+	pCreateSolidBrush       = modGdi32.NewProc("CreateSolidBrush")
+	pCreatePen              = modGdi32.NewProc("CreatePen")
+	pSetBkMode              = modGdi32.NewProc("SetBkMode")
+	pSetTextColor           = modGdi32.NewProc("SetTextColor")
+	pSetBkColor             = modGdi32.NewProc("SetBkColor")
+	pEllipse                = modGdi32.NewProc("Ellipse")
 
 	pShellNotifyIconW = modShell32.NewProc("Shell_NotifyIconW")
+	pShellExecuteW    = modShell32.NewProc("ShellExecuteW")
 
 	pGlobalMemoryStatusEx = modKernel32.NewProc("GlobalMemoryStatusEx")
 	pGetSystemTimes       = modKernel32.NewProc("GetSystemTimes")
 	pGetCurrentThreadId   = modKernel32.NewProc("GetCurrentThreadId")
 	pGetModuleHandleW     = modKernel32.NewProc("GetModuleHandleW")
 	pTerminateProcess     = modKernel32.NewProc("TerminateProcess")
+	pGlobalAlloc          = modKernel32.NewProc("GlobalAlloc")
+	pGlobalLock           = modKernel32.NewProc("GlobalLock")
+	pGlobalUnlock         = modKernel32.NewProc("GlobalUnlock")
+	pGlobalFree           = modKernel32.NewProc("GlobalFree")
+	pMulDiv               = modKernel32.NewProc("MulDiv")
+	pAttachConsole        = modKernel32.NewProc("AttachConsole")
+	pAllocConsole         = modKernel32.NewProc("AllocConsole")
+	pGetFileType          = modKernel32.NewProc("GetFileType")
+	pGetConsoleMode       = modKernel32.NewProc("GetConsoleMode")
 	pOpenInputDesktop     = modUser32.NewProc("OpenInputDesktop")
 	pGetUserObjectInfoW   = modUser32.NewProc("GetUserObjectInformationW")
 	pCloseDesktop         = modUser32.NewProc("CloseDesktop")
@@ -119,6 +160,25 @@ func unsafeSlice[T any](p uintptr, n int) []T {
 		return nil
 	}
 	return unsafe.Slice((*T)(*(*unsafe.Pointer)(unsafe.Pointer(&p))), n)
+}
+
+// ptrAs は LazyProc.Call やウィンドウプロシージャが返したポインタを構造体ポインタにする。
+func ptrAs[T any](p uintptr) *T {
+	if p == 0 {
+		return nil
+	}
+	return (*T)(*(*unsafe.Pointer)(unsafe.Pointer(&p)))
+}
+
+// utf16PtrToString は NUL 終端された UTF-16 へのポインタ (uintptr) を文字列にする。
+func utf16PtrToString(ptr uintptr, max int) string {
+	u := unsafeSlice[uint16](ptr, max)
+	for i, c := range u {
+		if c == 0 {
+			return windows.UTF16ToString(u[:i])
+		}
+	}
+	return windows.UTF16ToString(u)
 }
 
 func utf16Ptr(s string) *uint16 {

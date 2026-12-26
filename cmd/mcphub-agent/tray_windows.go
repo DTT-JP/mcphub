@@ -13,27 +13,26 @@ import (
 
 const (
 	trayCallbackMsg = 0x8001 // WM_APP+1
-	trayCmdToggle   = 1
-	trayCmdQuit     = 2
+	trayCmdOpen     = 1
+	trayCmdToggle   = 2
+	trayCmdQuit     = 3
 
 	nimAdd    = 0
 	nimDelete = 2
 	nimModify = 1
 
-	nifMessage     = 0x01
-	nifIcon        = 0x02
-	nifTip         = 0x04
-	nifInfo        = 0x10
-	niifInfo       = 0x01
-	wmClose        = 0x0010
-	wmDestroy      = 0x0002
-	wmRButtonUp    = 0x0205
-	wmLButtonDbl   = 0x0203
-	mfString       = 0x0000
-	tpmRightBtn    = 0x0002
-	tpmReturnCmd   = 0x0100
-	idiApplication = 32512
-	swShowHidden   = 0
+	nifMessage = 0x01
+	nifIcon    = 0x02
+	nifTip     = 0x04
+	nifInfo    = 0x10
+	niifInfo   = 0x01
+
+	trayTimerID = 1
+
+	mfString     = 0x0000
+	mfSeparator  = 0x0800
+	tpmRightBtn  = 0x0002
+	tpmReturnCmd = 0x0100
 )
 
 type notifyIconDataW struct {
@@ -85,15 +84,19 @@ var (
 	trayHWnd   uintptr
 	trayAgent  *Agent
 	trayQuit   func()
+	trayMeta   trayInfo
+	trayState  string
 	trayWndPrc = syscall.NewCallback(trayWndProc)
 )
 
-func startTray(a *Agent, quit func()) func() {
+// startTray は通知領域のアイコンとメッセージループを別スレッドで始める。
+// 戻り値の関数を呼ぶとトレイを片付けて終わる。
+func startTray(a *Agent, info trayInfo, quit func()) func() {
 	ready := make(chan uintptr, 1)
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		hwnd := createTrayWindow(a, quit)
+		hwnd := createTrayWindow(a, info, quit)
 		ready <- hwnd
 		if hwnd == 0 {
 			return
@@ -115,13 +118,19 @@ func startTray(a *Agent, quit func()) func() {
 	return func() { pPostMessageW.Call(hwnd, wmClose, 0, 0) }
 }
 
-func createTrayWindow(a *Agent, quit func()) uintptr {
+func createTrayWindow(a *Agent, info trayInfo, quit func()) uintptr {
 	trayMu.Lock()
-	trayAgent, trayQuit = a, quit
+	trayAgent, trayQuit, trayMeta, trayState = a, quit, info, ""
 	trayMu.Unlock()
 	hinst, _, _ := pGetModuleHandleW.Call(0)
 	className := utf16Ptr("McphubAgentTrayWnd")
-	wc := wndClassExW{CbSize: uint32(unsafe.Sizeof(wndClassExW{})), LpfnWndProc: trayWndPrc, HInstance: hinst, LpszClassName: className}
+	wc := wndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		LpfnWndProc:   trayWndPrc,
+		HInstance:     hinst,
+		HIcon:         stateHICON(statusKeyOnline, 32),
+		LpszClassName: className,
+	}
 	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 	hwnd, _, _ := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(utf16Ptr("MCP Hub Agent"))),
 		0, 0, 0, 0, 0, 0, 0, hinst, 0)
@@ -131,13 +140,27 @@ func createTrayWindow(a *Agent, quit func()) uintptr {
 	trayMu.Lock()
 	trayHWnd = hwnd
 	trayMu.Unlock()
-	icon, _, _ := pLoadIconW.Call(0, idiApplication)
+
+	key, label, _ := a.agentStatusKey()
+	trayMu.Lock()
+	trayState = key
+	trayMu.Unlock()
 	nid := notifyIconDataW{CbSize: uint32(unsafe.Sizeof(notifyIconDataW{})), HWnd: hwnd, UID: 1,
-		UFlags: nifMessage | nifIcon | nifTip, UCallbackMessage: trayCallbackMsg, HIcon: icon}
-	copy(nid.SzTip[:], windows.StringToUTF16("MCP Hub Agent (右クリックで停止/終了)"))
+		UFlags: nifMessage | nifIcon | nifTip, UCallbackMessage: trayCallbackMsg, HIcon: stateHICON(key, 32)}
+	copy(nid.SzTip[:], windows.StringToUTF16(trayStateTip(label)))
 	pShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
-	showBalloon("MCP Hub Agent", "常駐を始めました。右クリックで停止できます。")
+	pSetTimer.Call(hwnd, trayTimerID, 1000, 0)
+	showBalloon("MCP Hub Agent", "常駐を始めました。通知領域のアイコンをクリックすると状態を表示します。")
 	return hwnd
+}
+
+func currentTrayState() string {
+	trayMu.Lock()
+	defer trayMu.Unlock()
+	if trayState == "" {
+		return statusKeyOnline
+	}
+	return trayState
 }
 
 func showBalloon(title, text string) {
@@ -147,9 +170,8 @@ func showBalloon(title, text string) {
 	if hwnd == 0 {
 		return
 	}
-	icon, _, _ := pLoadIconW.Call(0, idiApplication)
 	nid := notifyIconDataW{CbSize: uint32(unsafe.Sizeof(notifyIconDataW{})), HWnd: hwnd, UID: 1,
-		UFlags: nifInfo | nifIcon, HIcon: icon, DwInfoFlags: niifInfo}
+		UFlags: nifInfo | nifIcon, HIcon: stateHICON(currentTrayState(), 32), DwInfoFlags: niifInfo}
 	copy(nid.SzInfoTitle[:], windows.StringToUTF16(title))
 	copy(nid.SzInfo[:], windows.StringToUTF16(text))
 	pShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
@@ -160,17 +182,56 @@ func removeTrayIcon(hwnd uintptr) {
 	pShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 }
 
+// updateTrayState はエージェントの状態を見て、トレイアイコンの色とツールチップ、
+// 開いていれば状態ウィンドウの表示を更新する。UI スレッド (タイマー) から呼ぶ。
+func updateTrayState() {
+	trayMu.Lock()
+	a, hwnd := trayAgent, trayHWnd
+	trayMu.Unlock()
+	if a == nil || hwnd == 0 {
+		return
+	}
+	key, label, _ := a.agentStatusKey()
+	trayMu.Lock()
+	prev := trayState
+	trayState = key
+	trayMu.Unlock()
+	if key != prev {
+		nid := notifyIconDataW{CbSize: uint32(unsafe.Sizeof(notifyIconDataW{})), HWnd: hwnd, UID: 1,
+			UFlags: nifIcon | nifTip, HIcon: stateHICON(key, 32)}
+		copy(nid.SzTip[:], windows.StringToUTF16(trayStateTip(label)))
+		pShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	}
+	if statusWin.hwnd != 0 {
+		refreshStatusWindow()
+	}
+}
+
 func trayWndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	switch msg {
 	case trayCallbackMsg:
 		switch lparam {
 		case wmRButtonUp:
 			showTrayMenu(hwnd)
-		case wmLButtonDbl:
-			toggleLocalStop()
+		case wmLButtonUp, wmLButtonDblClk:
+			openStatusWindow()
 		}
 		return 0
+	case wmTimer:
+		if wparam == trayTimerID {
+			updateTrayState()
+		}
+		return 0
+	case wmClose:
+		// 常駐の終了 (終了メニュー / quit から)。状態ウィンドウも閉じる。
+		if statusWin.hwnd != 0 {
+			pDestroyWindow.Call(statusWin.hwnd)
+		}
+		removeTrayIcon(hwnd)
+		pDestroyWindow.Call(hwnd)
+		return 0
 	case wmDestroy:
+		pKillTimer.Call(hwnd, trayTimerID)
 		removeTrayIcon(hwnd)
 		pPostQuitMessage.Call(0)
 		return 0
@@ -179,6 +240,7 @@ func trayWndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	return r
 }
 
+// toggleLocalStop は一時停止 / 再開 を切り替える (トレイメニューと状態ウィンドウのボタン)。
 func toggleLocalStop() {
 	trayMu.Lock()
 	a := trayAgent
@@ -192,17 +254,18 @@ func toggleLocalStop() {
 	a.mu.Unlock()
 	if stop {
 		a.CancelAll()
-		showBalloon("MCP Hub Agent", "停止しました。画面操作は止まっています。")
+		showBalloon("MCP Hub Agent", "一時停止しました。画面操作は止まっています。")
 	} else {
 		showBalloon("MCP Hub Agent", "再開しました。")
 	}
+	updateTrayState()
 }
 
 func showTrayMenu(hwnd uintptr) {
 	trayMu.Lock()
 	a := trayAgent
 	trayMu.Unlock()
-	label := "停止 (画面操作を止める)"
+	label := "一時停止 (画面操作を止める)"
 	if a != nil {
 		a.mu.Lock()
 		loc := a.localStop
@@ -212,6 +275,8 @@ func showTrayMenu(hwnd uintptr) {
 		}
 	}
 	menu, _, _ := pCreatePopupMenu.Call()
+	pAppendMenuW.Call(menu, mfString, trayCmdOpen, uintptr(unsafe.Pointer(utf16Ptr("状態を開く"))))
+	pAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	pAppendMenuW.Call(menu, mfString, trayCmdToggle, uintptr(unsafe.Pointer(utf16Ptr(label))))
 	pAppendMenuW.Call(menu, mfString, trayCmdQuit, uintptr(unsafe.Pointer(utf16Ptr("終了 (エージェントを閉じる)"))))
 	var pt wPOINT
@@ -220,6 +285,8 @@ func showTrayMenu(hwnd uintptr) {
 	cmd, _, _ := pTrackPopupMenu.Call(menu, tpmReturnCmd|tpmRightBtn, uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
 	pDestroyMenu.Call(menu)
 	switch cmd {
+	case trayCmdOpen:
+		openStatusWindow()
 	case trayCmdToggle:
 		toggleLocalStop()
 	case trayCmdQuit:

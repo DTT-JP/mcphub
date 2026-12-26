@@ -1,8 +1,13 @@
 // MCP Hub の Windows エージェント。
 //
 //	mcphub-agent.exe -pair https://hub.example.com   … 端末を登録(表示されたコードを持ち主が承認)
-//	mcphub-agent.exe                                  … 常駐(トレイアイコン、停止ボタン)
+//	mcphub-agent.exe                                  … 常駐(トレイアイコン、状態ウィンドウ、停止ボタン)
 //	mcphub-agent.exe -unpair                          … 保存した端末トークンを消す
+//	mcphub-agent.exe -version                         … バージョンを表示
+//
+// Windows 版は -H=windowsgui でビルドする (黒いコンソール窓を出さない)。
+// -pair はネイティブの Win32 ペアリング画面を開き、-version / -unpair / -console は
+// リダイレクト先または親コンソールに書き、どちらも無ければダイアログで見せる。
 //
 // 認証は端末トークン(Authorization: Bearer)。トークンは DPAPI で暗号化して保存し、ログに出さない。
 package main
@@ -24,7 +29,8 @@ import (
 )
 
 type config struct {
-	URL string `json:"url"`
+	URL  string `json:"url"`
+	Name string `json:"name,omitempty"`
 }
 
 func exeDir() string {
@@ -71,9 +77,10 @@ func main() {
 	name := flag.String("name", "", "端末の名前(省略時はホスト名)")
 	unpair := flag.Bool("unpair", false, "保存した端末トークンを消す")
 	version := flag.Bool("version", false, "バージョンを表示")
+	consoleMode := flag.Bool("console", false, "コンソールで実行する (ペアリング画面などの GUI を使わない)")
 	flag.Parse()
 	if *version {
-		fmt.Println("mcphub-agent", agentVersion)
+		cliPrint("mcphub-agent "+agentVersion, *consoleMode)
 		return
 	}
 	cfgPath := filepath.Join(*dir, "config.json")
@@ -82,12 +89,13 @@ func main() {
 		if err := store.remove(); err != nil {
 			log.Fatal("トークンを消せません")
 		}
-		fmt.Println("端末トークンを消しました")
+		cliPrint("端末トークンを消しました", *consoleMode)
 		return
 	}
 	if *pair != "" {
 		base, err := validHubURL(*pair)
 		if err != nil {
+			showErrorDialog("MCP Hub Agent", err.Error())
 			log.Fatal(err)
 		}
 		n := *name
@@ -99,6 +107,18 @@ func main() {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		if !*consoleMode {
+			// Windows ではネイティブの Win32 ペアリング画面を出す (黒いコンソールを開かない)
+			if handled, code := runPairGUI(ctx, base, n, cfgPath, *dir, store); handled {
+				if code != 0 {
+					os.Exit(code)
+				}
+				return
+			}
+		}
+		if *consoleMode {
+			prepareStdout(true)
+		}
 		pairDevice(ctx, base, n, cfgPath, store)
 		return
 	}
@@ -107,14 +127,14 @@ func main() {
 	cfg, err := loadConfig(cfgPath)
 	if err != nil {
 		lg.Println("config.json がありません。先に mcphub-agent.exe -pair <URL> で登録してください")
-		fmt.Println("設定がありません。先に `mcphub-agent.exe -pair https://..." + "` で端末を登録してください。")
+		cliPrint("設定がありません。先に `mcphub-agent.exe -pair https://...` で端末を登録してください。", *consoleMode)
 		time.Sleep(3 * time.Second)
 		os.Exit(2)
 	}
 	token, err := store.load()
 	if err != nil {
 		lg.Println("端末トークンがありません。先に -pair で登録してください")
-		fmt.Println("端末トークンがありません。先に `mcphub-agent.exe -pair <URL>` で端末を登録してください。")
+		cliPrint("端末トークンがありません。先に `mcphub-agent.exe -pair <URL>` で端末を登録してください。", *consoleMode)
 		time.Sleep(3 * time.Second)
 		os.Exit(2)
 	}
@@ -123,13 +143,18 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	quit := func() { stop() }
-	shutdownTray := startTray(agent, quit)
-	if shutdownTray != nil {
-		defer shutdownTray()
+	pcName := cfg.Name
+	if pcName == "" {
+		pcName, _ = os.Hostname()
 	}
+	shutdownTray := startTray(agent, trayInfo{Dir: *dir, HubURL: cfg.URL, PCName: pcName}, quit)
 	lg.Println("started", agentVersion)
 	if err := agent.Run(ctx); err != nil && ctx.Err() == nil {
 		lg.Println("stopped:", err)
+	}
+	if shutdownTray != nil {
+		shutdownTray()
+		time.Sleep(150 * time.Millisecond) // トレイアイコンを片付けてから終わる
 	}
 	lg.Println("exit")
 }
@@ -143,7 +168,7 @@ func newFileLogger(dir string) *log.Logger {
 	return log.New(f, "", log.LstdFlags)
 }
 
-// pairDevice は端末の登録を行う。表示されたコードを持ち主が hubctl で承認するとトークンがもらえる。
+// pairDevice は端末の登録を行う (コンソール版)。表示されたコードを持ち主が hubctl で承認するとトークンがもらえる。
 func pairDevice(ctx context.Context, base, name, cfgPath string, store tokenStore) {
 	c := newClient(base, "")
 	p, err := c.startPairing(ctx, name)
@@ -153,7 +178,8 @@ func pairDevice(ctx context.Context, base, name, cfgPath string, store tokenStor
 	fmt.Println("この端末を MCP Hub に登録します。")
 	fmt.Println("持ち主は次のコードを承認してください(10分以内):")
 	fmt.Printf("\n    %s\n\n", p.Code)
-	fmt.Printf("承認コマンドの例: hubctl POST /api/admin/pairing/approve '{\"code\":\"%s\"}'\n\n", p.Code)
+	fmt.Printf("承認コマンド: %s\n", approveCommand(p.Code))
+	fmt.Printf("(旧来の REST: hubctl POST /api/admin/pairing/approve '{\"code\":\"%s\"}')\n\n", p.Code)
 	deadline := time.Now().Add(10 * time.Minute)
 	for time.Now().Before(deadline) {
 		select {
@@ -176,7 +202,7 @@ func pairDevice(ctx context.Context, base, name, cfgPath string, store tokenStor
 			if st.Token == "" {
 				log.Fatal("トークンを受け取れませんでした")
 			}
-			if err := saveConfig(cfgPath, config{URL: base}); err != nil {
+			if err := saveConfig(cfgPath, config{URL: base, Name: name}); err != nil {
 				log.Fatal("config.json を書けません")
 			}
 			if err := store.save(st.Token); err != nil {

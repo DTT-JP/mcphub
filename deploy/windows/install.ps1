@@ -103,6 +103,6 @@ if (-not $Paired) {
     Write-Host ''
     Write-Host '次に、端末を登録してください(管理者 PowerShell で1回だけ):'
     Write-Host "  & `"$Exe`" -pair https://hub.example.com"
-    Write-Host '表示されたコードを持ち主が承認します:'
-    Write-Host '  hubctl POST /api/admin/pairing/approve ''{"code":"XXXXXXXX"}'''
+    Write-Host 'ペアリング画面に表示されたコードを持ち主が承認します:'
+    Write-Host '  hubctl approve <コード>'
 }

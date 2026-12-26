@@ -49,17 +49,55 @@ jobs:
           shellcheck -s bash scripts/*.sh
           echo "shellcheck OK: scripts/*.sh"
 
+      - name: hub.sh tests (menu input / bootstrap error handling)
+        run: bash scripts/hub_test.sh
+
   build:
     name: Build binaries
     needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Compute build version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            latest="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+            ver="${latest#v}"
+            [[ -n "$ver" ]] || ver="0.0.0"
+            ver="${ver}-dev.${GITHUB_SHA:0:7}"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "build version: $ver"
+
+      - name: Generate Windows resources (icon + version info) for mcphub-agent.exe
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install github.com/tc-hib/go-winres@v0.3.3
+          "$(go env GOPATH)/bin/go-winres" simply \
+            --arch amd64 \
+            --out cmd/mcphub-agent/rsrc \
+            --product-version "${{ steps.ver.outputs.version }}" \
+            --file-version "${{ steps.ver.outputs.version }}" \
+            --manifest gui \
+            --file-description "MCP Hub Agent" \
+            --product-name "MCP Hub Agent" \
+            --original-filename mcphub-agent.exe \
+            --icon deploy/windows/icons/mcphub-online.ico
+          ls -l cmd/mcphub-agent/*.syso
 
       - name: Build all binaries
         run: |
@@ -68,7 +106,8 @@ jobs:
           CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o dist/linux-amd64/mcphub          ./cmd/mcphub
           CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o dist/linux-amd64/hubctl          ./cmd/hubctl
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64/hubctl.exe      ./cmd/hubctl
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64/mcphub-agent.exe ./cmd/mcphub-agent
+          # mcphub-agent.exe は GUI 版 (-H=windowsgui): 黒いコンソール窓なし + 埋め込みアイコン/バージョン情報 (rsrc_windows_amd64.syso)
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-H=windowsgui" -o dist/windows-amd64/mcphub-agent.exe ./cmd/mcphub-agent
           (cd dist && sha256sum linux-amd64/mcphub linux-amd64/hubctl windows-amd64/hubctl.exe windows-amd64/mcphub-agent.exe > SHA256SUMS.txt)
           (cd dist && sha256sum -c SHA256SUMS.txt)
           ls -l dist/linux-amd64 dist/windows-amd64

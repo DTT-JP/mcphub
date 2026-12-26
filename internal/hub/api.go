@@ -169,6 +169,10 @@ func clientIP(r *http.Request) string {
 	return ip
 }
 
+// inputActions は window_input  (/windows/{window_id}/input) で受け付ける action。
+// エージェント側の cmd/mcphub-agent/screen.go の検証と同じ一覧。
+var inputActions = []string{"move", "click", "double_click", "drag", "scroll", "keys", "text", "paste", "type_keys"}
+
 func (h *Hub) Handler() http.Handler {
 	m := http.NewServeMux()
 	for pattern, rt := range map[string]struct {
@@ -193,8 +197,7 @@ func (h *Hub) Handler() http.Handler {
 		"POST /api/admin/oauth/requests/{id}":                      {"admin", h.decideOAuth},
 		"GET /api/v1/devices/{id}/windows":                         {"api", h.listWindows},
 		"POST /api/v1/devices/{id}/windows/{window_id}/screenshot": {"api", h.screenshot},
-		"POST /api/v1/devices/{id}/windows/{window_id}/input": {"api", h.windowOp("input",
-			[]string{"move", "click", "double_click", "drag", "scroll", "keys", "text"})},
+		"POST /api/v1/devices/{id}/windows/{window_id}/input": {"api", h.windowOp("input", inputActions)},
 		"POST /api/v1/devices/{id}/windows/{window_id}/state": {"api", h.windowOp("window_state",
 			[]string{"focus", "minimize", "maximize", "restore", "move", "resize", "close"})},
 		"POST /api/v1/devices/{id}/jobs":         {"api", h.createJob},

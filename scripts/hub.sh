@@ -677,20 +677,41 @@ print_register_steps() {  # print_register_steps <public_url> <code>
 EOF
 }
 
+# print_bootstrap_help は bootstrap が失敗したときの説明を出す。
+# 失敗時のログ行 (2026/12/26 09:06:58 ...) を登録コードとして表示しない。
+print_bootstrap_help() {  # print_bootstrap_help <raw_output> <last_line> <exit_code>
+  local raw="$1" last="$2" rc="$3"
+  if [[ -n "$last" ]]; then
+    err "登録コードを発行できませんでした (bootstrap 終了コード $rc): $last"
+  else
+    err "登録コードを発行できませんでした (bootstrap 終了コード $rc・出力なし)"
+  fi
+  if [[ -n "$raw" && "$raw" != "$last" ]]; then
+    printf '  bootstrap の出力:\n%s\n' "$raw" | sed 's/^/    /' >&2
+  fi
+  cat >&2 <<EOF
+
+  ・bootstrap（登録コードの発行）は「まだ1台もクライアントが無い」初回専用です。
+    すでに端末が登録済みのときは失敗します。2台目以降の端末 (WebUI や Windows など) は、
+    端末のインストーラー / WebUI からペアリングして、持ち主が承認します:
+        hubctl approve <8文字のコード>
+    (端末側は POST /api/v1/pairing でコードを発行します。インストーラーが自動で行います)
+  ・全部の端末を無効にして登録コードを出し直したい場合:
+        sudo -u $SERVICE_USER mcphub -config $CONF_FILE recover
+EOF
+}
+
 do_bootstrap() {
-  local public_url="$1" out code
+  local public_url="$1" raw rc out code
   echo
   info "最初のクライアント登録用コードを発行します..."
-  if ! out=$(run_as_service_user mcphub -config "$CONF_FILE" bootstrap 2>&1 | tail -n 1); then
-    :
-  fi
-  if [[ -z "$out" ]] || [[ "$out" == *"Fatal"* ]] || [[ "$out" == *"fatal"* ]]; then
-    err "登録コードを発行できませんでした: ${out:-出力なし}"
-    cat >&2 <<EOF
-  ・すでにクライアントが登録済みの場合:
-      sudo -u $SERVICE_USER mcphub -config $CONF_FILE recover
-    で登録コードを出し直せます(全端末の鍵が無効になります)。
-EOF
+  rc=0
+  # パイプラインに通すと終了コードが消えるため、まず出力と終了コードをそのまま受け取る
+  raw=$(run_as_service_user mcphub -config "$CONF_FILE" bootstrap 2>&1) || rc=$?
+  out=$(printf '%s\n' "$raw" | sed '/^[[:space:]]*$/d' | tail -n 1)
+  # 登録コードは英数字だけの 1 行 (base64url)。時刻付きのログ行などはコードではない。
+  if [[ "$rc" -ne 0 ]] || [[ ! "$out" =~ ^[A-Za-z0-9_-]{8,32}$ ]]; then
+    print_bootstrap_help "$raw" "$out" "$rc"
     return 1
   fi
   code="$out"
@@ -1123,14 +1144,16 @@ run_menu() {
     echo "    3) 状態・設定を確認する（キーは非表示）"
     echo "    4) クライアント登録コードを発行する（bootstrap）"
     echo "    5) アンインストールする（設定・データを残す／完全削除も確認）"
-    echo "    0) 何もしない（終了）"
+    echo "    0) 何もしない（終了）  ※ q でも終了できます"
     local choice=""
-    if ! read -r -p "番号 [0-5]: " choice; then
+    if ! read -r -p "番号 [0-5] (q で終了): " choice; then
       echo
       return 0
     fi
+    # 空白と CR (Windows の CRLF など) を取り除き、大文字小文字をそろえる
+    choice="${choice//[[:space:]]/}"
     echo
-    case "$choice" in
+    case "${choice,,}" in
       1)
         do_update
         ;;
@@ -1147,12 +1170,12 @@ run_menu() {
         do_uninstall
         return 0
         ;;
-      0|"")
+      0|q|exit|quit|"")
         info "何もせずに終了します。"
         return 0
         ;;
       *)
-        warn "0〜5 の番号を入れてください。"
+        warn "0〜5 の番号 (または q) を入れてください。"
         continue
         ;;
     esac
@@ -1202,4 +1225,9 @@ main() {
   esac
 }
 
-main "$@"
+# 直接実行されたときだけ main を呼ぶ (テストから source して関数を確かめられるように)。
+# curl ... | bash のように標準入力から実行されたときは BASH_SOURCE[0] が未定義になるので、
+# その場合も直接実行として扱う。
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

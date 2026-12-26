@@ -18,6 +18,7 @@
 - mail {to: [id], subject, body, attachment_ids?, reply_to?, urgency?}
 - sign {state: free|in_use|forbidden, reason?, ttl_sec?}
 - window state {action: focus|minimize|maximize|restore|move|resize|close, x?, y?, width?, height?}
+- window input {capture_id, action: move|click|double_click|drag|scroll|keys|text|paste|type_keys, button?, at?, to?, delta_x?, delta_y?, keys?, text?, delay_ms?, restore_clipboard?} (paste=クリップボード経由の Ctrl+V、type_keys=ASCII を仮想キー+Shift で 1 文字ずつ)
 - uploads {name, size, sha256} → {upload_id, part_size}
 - uploads/complete {sha256}
 - ai/tasks {prompt, file_ids?, model?}

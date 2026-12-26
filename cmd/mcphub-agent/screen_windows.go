@@ -30,6 +30,11 @@ var captureHook func(hwnd uintptr, rect Rect) (img []byte, mime string, ok bool)
 // newBackend は Windows 用のバックエンドを作る。起動時に Per-Monitor DPI Aware v2 にする。
 func newBackend(_ *log.Logger) Backend {
 	setDPIAwareness()
+	// SendInput のキーボード入力にスキャンコードを入れる (Raw Input / ゲーム向け)
+	vkScanCode = func(vk uint16) uint16 {
+		r, _, _ := pMapVirtualKeyW.Call(uintptr(vk), 0 /*MAPVK_VK_TO_VSC*/)
+		return uint16(r)
+	}
 	return winBackend{}
 }
 
@@ -325,64 +330,124 @@ func encodeCaptureRGBA(rgba []byte, rect Rect, maxBytes int64) ([]byte, string, 
 	return buf.Bytes(), "image/jpeg", nil
 }
 
-// captureSurface は画面と互換のメモリ DC に 32bit ビットマップを用意する。
+// captureSurface は画面と互換のメモリ DC に、トップダウン 32bit の描画先を用意する。
+// 通常は CreateDIBSection で作った DIB セクションに直接描き、画素はそのメモリから読む
+// (GetDIBits の取り回しより確実)。DIB セクションが作れない環境では
+// CreateCompatibleBitmap + GetDIBits にフォールバックする。
 type captureSurface struct {
 	screenDC uintptr
 	memDC    uintptr
 	hbmp     uintptr
 	oldBmp   uintptr
+	dibBits  uintptr // CreateDIBSection の画素へのポインタ (0 なら GetDIBits を使う)
+	w, h     int
+}
+
+// srcCopyCaptureBlt は画面複写の定数 (SRCCOPY | CAPTUREBLT)。
+// CAPTUREBLT を付けるとレイヤードウィンドウ (DWM 合成) も写る。
+const srcCopyCaptureBlt = 0x00CC0020 | 0x40000000
+
+func makeTopDownBMI(w, h int) []byte {
+	bmi := make([]byte, 40+16) // BITMAPINFOHEADER + 余裕
+	binary.LittleEndian.PutUint32(bmi[0:], 40)                     // biSize
+	binary.LittleEndian.PutUint32(bmi[4:], uint32(int32(w)))       // biWidth
+	binary.LittleEndian.PutUint32(bmi[8:], uint32(-int32(h)))      // biHeight = -h (top-down)
+	binary.LittleEndian.PutUint16(bmi[12:], 1)                     // biPlanes
+	binary.LittleEndian.PutUint16(bmi[14:], 32)                    // biBitCount
+	binary.LittleEndian.PutUint32(bmi[16:], 0)                     // biCompression = BI_RGB
+	return bmi
 }
 
 func newCaptureSurface(rect Rect) (*captureSurface, error) {
-	screenDC, _, _ := pGetDC.Call(0)
+	w, h := rect.Width, rect.Height
+	screenDC, _, dcErr := pGetDC.Call(0)
 	if screenDC == 0 {
-		return nil, jobErr("io_error", "画面を取得できません")
+		return nil, jobErr("io_error", fmt.Sprintf("画面を取得できません (GetDC: %v)", dcErr))
 	}
 	memDC, _, _ := pCreateCompatibleDC.Call(screenDC)
 	if memDC == 0 {
 		pReleaseDC.Call(0, screenDC)
-		return nil, jobErr("io_error", "描画領域を作れません")
+		return nil, jobErr("io_error", "描画領域を作れません (CreateCompatibleDC)")
 	}
-	hbmp, _, _ := pCreateCompatibleBitmap.Call(screenDC, uintptr(rect.Width), uintptr(rect.Height))
-	if hbmp == 0 {
-		pDeleteDC.Call(memDC)
-		pReleaseDC.Call(0, screenDC)
-		return nil, jobErr("io_error", "ビットマップを作れません")
+	bmi := makeTopDownBMI(w, h)
+	var bits uintptr
+	hbmp, _, _ := pCreateDIBSection.Call(screenDC, uintptr(unsafe.Pointer(&bmi[0])), 0 /*DIB_RGB_COLORS*/,
+		uintptr(unsafe.Pointer(&bits)), 0, 0)
+	if hbmp == 0 || bits == 0 {
+		// フォールバック: 互換ビットマップ + GetDIBits
+		bits = 0
+		hbmp, _, _ = pCreateCompatibleBitmap.Call(screenDC, uintptr(w), uintptr(h))
+		if hbmp == 0 {
+			pDeleteDC.Call(memDC)
+			pReleaseDC.Call(0, screenDC)
+			return nil, jobErr("io_error", "ビットマップを作れません (CreateDIBSection / CreateCompatibleBitmap)")
+		}
 	}
 	old, _, _ := pSelectObject.Call(memDC, hbmp)
-	return &captureSurface{screenDC: screenDC, memDC: memDC, hbmp: hbmp, oldBmp: old}, nil
+	if old == 0 || old == ^uintptr(0) {
+		pDeleteObject.Call(hbmp)
+		pDeleteDC.Call(memDC)
+		pReleaseDC.Call(0, screenDC)
+		return nil, jobErr("io_error", "ビットマップを描画領域に選べません (SelectObject)")
+	}
+	s := &captureSurface{screenDC: screenDC, memDC: memDC, hbmp: hbmp, oldBmp: old, dibBits: bits, w: w, h: h}
+	if bits != 0 {
+		// 前の内容を消しておく (PrintWindow が描かなかった領域を黒と判定するため)
+		clear(unsafeSlice[byte](bits, w*h*4))
+	}
+	return s, nil
 }
 
 func (s *captureSurface) close() {
-	pSelectObject.Call(s.memDC, s.oldBmp)
-	pDeleteObject.Call(s.hbmp)
-	pDeleteDC.Call(s.memDC)
-	pReleaseDC.Call(0, s.screenDC)
+	if s.memDC != 0 && s.oldBmp != 0 {
+		pSelectObject.Call(s.memDC, s.oldBmp)
+	}
+	if s.hbmp != 0 {
+		pDeleteObject.Call(s.hbmp)
+	}
+	if s.memDC != 0 {
+		pDeleteDC.Call(s.memDC)
+	}
+	if s.screenDC != 0 {
+		pReleaseDC.Call(0, s.screenDC)
+	}
 }
 
 // pixels は描いた内容をトップダウンの 32bit RGBA で取り出す。
-func (s *captureSurface) pixels(w, h int) ([]byte, error) {
-	bmi := make([]byte, 40+16)
-	binary.LittleEndian.PutUint32(bmi[0:], 40)                   // biSize
-	binary.LittleEndian.PutUint32(bmi[4:], uint32(w))            // biWidth
-	binary.LittleEndian.PutUint32(bmi[8:], uint32(^uint32(h-1))) // biHeight = -h (top-down)
-	binary.LittleEndian.PutUint16(bmi[12:], 1)                   // biPlanes
-	binary.LittleEndian.PutUint16(bmi[14:], 32)                  // biBitCount
-	// biCompression=BI_RGB(0)
-	buf := make([]byte, w*h*4)
-	lines, _, _ := pGetDIBits.Call(s.memDC, s.hbmp, 0, uintptr(h), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&bmi[0])), 0)
-	if lines == 0 {
-		return nil, jobErr("io_error", "画素を取得できません")
+// allBlack は全画素が黒 (RGB すべて 0) かどうか。
+func (s *captureSurface) pixels() (rgba []byte, allBlack bool, err error) {
+	w, h := s.w, s.h
+	n := w * h * 4
+	var buf []byte
+	if s.dibBits != 0 {
+		buf = make([]byte, n)
+		copy(buf, unsafeSlice[byte](s.dibBits, n))
+	} else {
+		// GetDIBits はビットマップが DC に選ばれたままだと失敗することがあるので、いったん外す
+		pSelectObject.Call(s.memDC, s.oldBmp)
+		bmi := makeTopDownBMI(w, h)
+		buf = make([]byte, n)
+		lines, _, lastErr := pGetDIBits.Call(s.memDC, s.hbmp, 0, uintptr(h),
+			uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&bmi[0])), 0 /*DIB_RGB_COLORS*/)
+		if int(lines) != h {
+			return nil, false, jobErr("io_error", fmt.Sprintf("画素を取得できません (GetDIBits: %d/%d 行: %v)", int(lines), h, lastErr))
+		}
 	}
-	// BGRA → RGBA (alpha は 255)
-	for i := 0; i < len(buf); i += 4 {
-		buf[i], buf[i+2] = buf[i+2], buf[i]
+	allBlack = true
+	for i := 0; i < n; i += 4 {
+		b, g, r := buf[i], buf[i+1], buf[i+2]
+		if b != 0 || g != 0 || r != 0 {
+			allBlack = false
+		}
+		buf[i], buf[i+2] = r, b // BGRA → RGBA
 		buf[i+3] = 0xff
 	}
-	return buf, nil
+	return buf, allBlack, nil
 }
 
-// grabWindowBGRA は PrintWindow(できなければ画面からの BitBlt)で 32bit BGRA の画素を取る。
+// grabWindowRGBA は PrintWindow でウィンドウ自身に描かせる。失敗したとき、または
+// 結果が真っ黒 (Edge/Chrome/Electron などの GPU 描画でよくある) のときは、
+// デスクトップ DC の該当位置から BitBlt (SRCCOPY | CAPTUREBLT) で複写する。
 func grabWindowBGRA(hwnd uintptr, rect Rect) ([]byte, error) {
 	w, h := rect.Width, rect.Height
 	s, err := newCaptureSurface(rect)
@@ -391,16 +456,27 @@ func grabWindowBGRA(hwnd uintptr, rect Rect) ([]byte, error) {
 	}
 	defer s.close()
 
-	// 1) PrintWindow でウィンドウ自身に描かせる(重なりの影響を受けない)
-	ok, _, _ := pPrintWindow.Call(hwnd, s.memDC, 2 /*PW_RENDERFULLCONTENT*/)
-	if ok == 0 {
-		// 2) 失敗したら画面の該当位置から複写する
-		pBitBlt.Call(s.memDC, 0, 0, uintptr(w), uintptr(h), s.screenDC, uintptr(rect.X), uintptr(rect.Y), 0x00CC0020 /*SRCCOPY*/)
+	pwOk, _, _ := pPrintWindow.Call(hwnd, s.memDC, 2 /*PW_RENDERFULLCONTENT*/)
+	if pwOk != 0 {
+		rgba, allBlack, err := s.pixels()
+		if err == nil && !allBlack {
+			return rgba, nil
+		}
 	}
-	return s.pixels(w, h)
+	// デスクトップ DC から複写 (画面に見えている内容)
+	r, _, bltErr := pBitBlt.Call(s.memDC, 0, 0, uintptr(w), uintptr(h),
+		s.screenDC, uintptr(int32(rect.X)), uintptr(int32(rect.Y)), srcCopyCaptureBlt)
+	if r == 0 {
+		return nil, jobErr("io_error", fmt.Sprintf("画面を複写できません (BitBlt: %v)", bltErr))
+	}
+	rgba, _, err := s.pixels()
+	if err != nil {
+		return nil, err
+	}
+	return rgba, nil
 }
 
-// grabScreenBGRA は画面全体の指定矩形を BitBlt で複写して 32bit BGRA の画素を取る。
+// grabScreenBGRA は画面全体の指定矩形を BitBlt で複写して 32bit RGBA の画素を取る。
 func grabScreenBGRA(rect Rect) ([]byte, error) {
 	w, h := rect.Width, rect.Height
 	s, err := newCaptureSurface(rect)
@@ -408,11 +484,16 @@ func grabScreenBGRA(rect Rect) ([]byte, error) {
 		return nil, err
 	}
 	defer s.close()
-	r, _, _ := pBitBlt.Call(s.memDC, 0, 0, uintptr(w), uintptr(h), s.screenDC, uintptr(rect.X), uintptr(rect.Y), 0x00CC0020 /*SRCCOPY*/)
+	r, _, bltErr := pBitBlt.Call(s.memDC, 0, 0, uintptr(w), uintptr(h),
+		s.screenDC, uintptr(int32(rect.X)), uintptr(int32(rect.Y)), srcCopyCaptureBlt)
 	if r == 0 {
-		return nil, jobErr("io_error", "画面を複写できません")
+		return nil, jobErr("io_error", fmt.Sprintf("画面を複写できません (BitBlt: %v)", bltErr))
 	}
-	return s.pixels(w, h)
+	rgba, _, err := s.pixels()
+	if err != nil {
+		return nil, err
+	}
+	return rgba, nil
 }
 
 // ---- 入力 ----
@@ -429,56 +510,217 @@ func sendInputs(list []winINPUT) error {
 	return nil
 }
 
+// ---- クリップボード ----
+
+const clipboardFormatUnicodeText = 13 // CF_UNICODETEXT
+
+// clipboardOpen はクリップボードを開く。他のアプリが握っていることがあるので少し再試行する。
+func clipboardOpen() bool {
+	for try := 0; try < 8; try++ {
+		if ok, _, _ := pOpenClipboard.Call(0); ok != 0 {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return false
+}
+
+// clipboardGetText は今のクリップボードの文字列 (CF_UNICODETEXT) を読む。無ければ空。
+func clipboardGetText() string {
+	if ok, _, _ := pIsClipboardFormatAvailable.Call(clipboardFormatUnicodeText); ok == 0 {
+		return ""
+	}
+	if !clipboardOpen() {
+		return ""
+	}
+	defer pCloseClipboard.Call()
+	h, _, _ := pGetClipboardData.Call(clipboardFormatUnicodeText)
+	if h == 0 {
+		return ""
+	}
+	ptr, _, _ := pGlobalLock.Call(h)
+	if ptr == 0 {
+		return ""
+	}
+	defer pGlobalUnlock.Call(h)
+	return utf16PtrToString(ptr, 1<<20)
+}
+
+// clipboardSetText はクリップボードに文字列 (UTF-16, CF_UNICODETEXT) を書き込む。
+func clipboardSetText(text string) error {
+	units, err := syscall.UTF16FromString(text)
+	if err != nil {
+		return jobErr("bad_args", "クリップボードに入れられない文字列です")
+	}
+	if !clipboardOpen() {
+		return jobErr("io_error", "クリップボードを開けません (OpenClipboard)")
+	}
+	defer pCloseClipboard.Call()
+	if ok, _, _ := pEmptyClipboard.Call(); ok == 0 {
+		return jobErr("io_error", "クリップボードを空にできません (EmptyClipboard)")
+	}
+	hmem, _, _ := pGlobalAlloc.Call(0x0002 /*GMEM_MOVEABLE*/, uintptr(len(units)*2))
+	if hmem == 0 {
+		return jobErr("io_error", "クリップボードのメモリを確保できません (GlobalAlloc)")
+	}
+	ptr, _, _ := pGlobalLock.Call(hmem)
+	if ptr == 0 {
+		pGlobalFree.Call(hmem)
+		return jobErr("io_error", "クリップボードのメモリをロックできません (GlobalLock)")
+	}
+	copy(unsafeSlice[uint16](ptr, len(units)), units)
+	pGlobalUnlock.Call(hmem)
+	// 成功すると hmem の所有権は Windows に移る (こちらでは解放しない)
+	if h, _, _ := pSetClipboardData.Call(clipboardFormatUnicodeText, hmem); h == 0 {
+		pGlobalFree.Call(hmem)
+		return jobErr("io_error", "クリップボードに書き込めません (SetClipboardData)")
+	}
+	return nil
+}
+
+func mouseButtons(button string) (down, up uint32) {
+	switch button {
+	case "right":
+		return mouseRightDown, mouseRightUp
+	case "middle":
+		return mouseMiddleDown, mouseMiddleUp
+	default:
+		return mouseLeftDown, mouseLeftUp
+	}
+}
+
+// currentVirtualDesk は仮想デスクトップ全体の範囲を返す (マルチモニタでは負の原点).
+func currentVirtualDesk() virtualDeskRect {
+	vd := virtualDeskRect{X: getSystemMetrics(76 /*SM_XVIRTUALSCREEN*/), Y: getSystemMetrics(77 /*SM_YVIRTUALSCREEN*/),
+		W: getSystemMetrics(78 /*SM_CXVIRTUALSCREEN*/), H: getSystemMetrics(79 /*SM_CYVIRTUALSCREEN*/)}
+	if vd.W <= 0 || vd.H <= 0 {
+		vd = virtualDeskRect{W: getSystemMetrics(0 /*SM_CXSCREEN*/), H: getSystemMetrics(1 /*SM_CYSCREEN*/)}
+	}
+	return vd
+}
+
+// inputPaste はクリップボード経由で貼り付ける (Ctrl+V)。
+// MS-IME や Electron のアプリで KEYEVENTF_UNICODE の文字が分割される問題を避ける。
+func inputPaste(op InputOp) error {
+	restore := op.RestoreClipboard == nil || *op.RestoreClipboard
+	var prev string
+	if restore {
+		prev = clipboardGetText()
+	}
+	if err := clipboardSetText(op.Text); err != nil {
+		return err
+	}
+	if err := sendInputs([]winINPUT{keyInput(vkControl, 0)}); err != nil {
+		return err
+	}
+	time.Sleep(10 * time.Millisecond)
+	if err := sendInputs([]winINPUT{keyInput('V', 0)}); err != nil {
+		return err
+	}
+	time.Sleep(12 * time.Millisecond)
+	if err := sendInputs([]winINPUT{keyInput('V', keyUp)}); err != nil {
+		return err
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := sendInputs([]winINPUT{keyInput(vkControl, keyUp)}); err != nil {
+		return err
+	}
+	// 貼り付け先のアプリがクリップボードを読むのを待ってから元に戻す
+	time.Sleep(120 * time.Millisecond)
+	if restore && prev != "" {
+		_ = clipboardSetText(prev)
+	}
+	return nil
+}
+
+// inputTypeKeys は ASCII 文字を仮想キー (+ Shift) で 1 文字ずつ送る。
+// Canvas/JS のゲーム (JS の keydown) やローカル操作向け。
+func inputTypeKeys(op InputOp) error {
+	delay := clampTypeKeysDelay(op.DelayMs)
+	runes := []rune(op.Text)
+	for i, r := range runes {
+		ks, ok := charToKeyStroke(r)
+		if !ok {
+			return jobErr("bad_args", fmt.Sprintf("type_keys で使えない文字です: %q", r))
+		}
+		if err := sendInputs(typeKeyDownInputs(ks)); err != nil {
+			return err
+		}
+		time.Sleep(6 * time.Millisecond)
+		if err := sendInputs(typeKeyUpInputs(ks)); err != nil {
+			return err
+		}
+		if i < len(runes)-1 && delay > 0 {
+			time.Sleep(delay)
+		}
+	}
+	return nil
+}
+
 func (winBackend) Input(op InputOp, rect Rect) error {
 	toScreen := func(p Point) (int32, int32) { return int32(rect.X + p.X), int32(rect.Y + p.Y) }
+	vd := currentVirtualDesk()
+	// 絶対座標 (MOVE|ABSOLUTE|VIRTUALDESK) 付きのマウス入力を作る。
+	// 相対移動 (MOUSEEVENTF_MOVE だけ) を送るとカーソルが吹き飛ぶので必ず正規化座標を付ける。
+	abs := func(buttonFlags uint32, x, y int32) winINPUT {
+		nx, ny := normalizeVirtualDesk(int(x), int(y), vd)
+		return absMouseInput(buttonFlags, nx, ny, 0)
+	}
 	switch op.Action {
 	case "move":
 		x, y := toScreen(*op.At)
 		pSetCursorPos.Call(uintptr(x), uintptr(y))
-		return sendInputs([]winINPUT{mouseInput(mouseMove, x, y, 0)})
+		return sendInputs([]winINPUT{abs(mouseMove, x, y)})
 	case "click", "double_click":
 		x, y := toScreen(*op.At)
-		var down, up uint32
-		switch op.Button {
-		case "right":
-			down, up = mouseRightDown, mouseRightUp
-		case "middle":
-			down, up = mouseMiddleDown, mouseMiddleUp
-		default:
-			down, up = mouseLeftDown, mouseLeftUp
-		}
+		down, up := mouseButtons(op.Button)
 		pSetCursorPos.Call(uintptr(x), uintptr(y))
-		var list []winINPUT
 		count := 1
 		if op.Action == "double_click" {
 			count = 2
 		}
 		for i := 0; i < count; i++ {
-			list = append(list, mouseInput(mouseMove, x, y, 0), mouseInput(down, x, y, 0), mouseInput(up, x, y, 0))
+			if err := sendInputs([]winINPUT{abs(down, x, y)}); err != nil {
+				return err
+			}
+			time.Sleep(14 * time.Millisecond)
+			if err := sendInputs([]winINPUT{abs(up, x, y)}); err != nil {
+				return err
+			}
+			if i+1 < count {
+				time.Sleep(55 * time.Millisecond)
+			}
 		}
-		return sendInputs(list)
+		return nil
 	case "drag":
+		// Windows 11 のペイントなどは 0ms で一気に送ったドラッグを無視するため、
+		// 押下 → 16 ステップを 1 つずつ 8ms 間隔で送る → 解除。
 		x1, y1 := toScreen(*op.At)
 		x2, y2 := toScreen(*op.To)
-		var down, up uint32
-		switch op.Button {
-		case "right":
-			down, up = mouseRightDown, mouseRightUp
-		case "middle":
-			down, up = mouseMiddleDown, mouseMiddleUp
-		default:
-			down, up = mouseLeftDown, mouseLeftUp
-		}
+		down, up := mouseButtons(op.Button)
 		pSetCursorPos.Call(uintptr(x1), uintptr(y1))
-		list := []winINPUT{mouseInput(mouseMove, x1, y1, 0), mouseInput(down, x1, y1, 0)}
-		const steps = 12
+		if err := sendInputs([]winINPUT{abs(mouseMove, x1, y1)}); err != nil {
+			return err
+		}
+		time.Sleep(8 * time.Millisecond)
+		if err := sendInputs([]winINPUT{abs(down, x1, y1)}); err != nil {
+			return err
+		}
+		time.Sleep(12 * time.Millisecond)
+		const steps = 16
 		for i := 1; i <= steps; i++ {
 			t := float64(i) / steps
-			list = append(list, mouseInput(mouseMove, int32(math.Round(float64(x1)+float64(x2-x1)*t)), int32(math.Round(float64(y1)+float64(y2-y1)*t)), 0))
-			time.Sleep(10 * time.Millisecond)
+			px := int32(math.Round(float64(x1) + float64(x2-x1)*t))
+			py := int32(math.Round(float64(y1) + float64(y2-y1)*t))
+			pSetCursorPos.Call(uintptr(px), uintptr(py))
+			if err := sendInputs([]winINPUT{abs(mouseMove, px, py)}); err != nil {
+				_ = sendInputs([]winINPUT{abs(up, px, py)})
+				return err
+			}
+			time.Sleep(8 * time.Millisecond)
 		}
-		list = append(list, mouseInput(up, x2, y2, 0))
-		return sendInputs(list)
+		time.Sleep(8 * time.Millisecond)
+		return sendInputs([]winINPUT{abs(up, x2, y2)})
 	case "scroll":
 		if op.At != nil {
 			x, y := toScreen(*op.At)
@@ -516,6 +758,10 @@ func (winBackend) Input(op InputOp, rect Rect) error {
 			list = append(list, keyUnicodeInput(u, 0), keyUnicodeInput(u, keyUp))
 		}
 		return sendInputs(list)
+	case "paste":
+		return inputPaste(op)
+	case "type_keys":
+		return inputTypeKeys(op)
 	}
 	return jobErr("bad_args", "知らない action です")
 }

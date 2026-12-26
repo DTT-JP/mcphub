@@ -24,7 +24,7 @@
 ;   install.ps1 / uninstall.ps1 / pair.ps1 / update.ps1 … このスクリプトと同じフォルダ
 
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.1.5"
 #endif
 #ifndef OutDir
   #define OutDir "..\..\dist\installer"
@@ -57,6 +57,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir={#OutDir}
 OutputBaseFilename=mcphub-agent-setup
+SetupIconFile=icons\mcphub-online.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -91,10 +92,10 @@ Filename: "powershell.exe"; \
   StatusMsg: "常駐の設定 (ACL・タスクスケジューラ) を登録しています..."; \
   Flags: runhidden waituntilterminated
 
-Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\pair.ps1"" -HubUrl ""{code:GetHubUrl}"" -Name ""{code:GetDeviceName}"""; \
-  Description: "端末の登録 (ペアリング) を今すぐ始める — 8文字のコードが表示されます"; \
-  Flags: postinstall nowait runascurrentuser skipifsilent; \
+Filename: "{app}\{#MyAppExeName}"; \
+  Parameters: "-pair ""{code:GetHubUrl}"" -name ""{code:GetDeviceName}"" -dir ""{app}""; \
+  Description: "端末の登録 (ペアリング) を今すぐ始める — 承認用のコードが画面に表示されます"; \
+  Flags: postinstall nowait skipifsilent; \
   Check: ShouldPair
 
 [UninstallRun]

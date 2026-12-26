@@ -47,7 +47,7 @@ var tools = []tool{
 	{"screenshot", "ウィンドウを撮影。window_id はウィンドウID、または画面全体の screen(主モニタ) / screen:all(全モニタ) / monitor:0(番号でモニタ指定)", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/screenshot", "device_id:s! window_id:s!"},
 	{"sign_get", "PCの表札を確認", "GET", "/api/v1/devices/{device_id}/sign", "device_id:s!"},
 	{"sign_set", "PCの表札を設定(free,in_use,forbidden)", "PUT", "/api/v1/devices/{device_id}/sign", "device_id:s! state:s! reason:s ttl_sec:i"},
-	{"window_input", "撮影したウィンドウをマウスとキーで操作。at,toは{x,y}", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/input", "device_id:s! window_id:s! capture_id:s! action:s! button:s at:o to:o delta_x:i delta_y:i keys:a text:s"},
+	{"window_input", "撮影したウィンドウをマウスとキーで操作。at,toは{x,y}。action: move/click/double_click/drag/scroll/keys/text/paste/type_keys。paste=クリップボード経由で貼り付け(IME/Electron向け, restore_clipboardで元に戻す, 既定true)、type_keys=ASCII文字を仮想キーで1文字ずつ送る(delay_ms: 0..200, 既定15)", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/input", "device_id:s! window_id:s! capture_id:s! action:s! button:s at:o to:o delta_x:i delta_y:i keys:a text:s delay_ms:i restore_clipboard:b"},
 	{"window_state", "前面化・最小化・移動などの操作", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/state", "device_id:s! window_id:s! action:s! x:i y:i width:i height:i"},
 	{"windows_list", "PCのウィンドウ一覧", "GET", "/api/v1/devices/{device_id}/windows", "device_id:s!"},
 }

@@ -55,6 +55,10 @@ type InputOp struct {
 	DeltaY    int
 	Keys      []string
 	Text      string
+	// type_keys: 文字どうしの待ち時間 (ms)。nil なら既定 15ms (0..200 に丸める)。
+	DelayMs *int
+	// paste: 貼り付け後に元のクリップボードの文字列へ戻すか。nil なら true。
+	RestoreClipboard *bool
 }
 
 type WindowStateOp struct {
@@ -363,6 +367,16 @@ func (a *Agent) inputOp(op InputOp) error {
 	case "text":
 		if op.Text == "" || len(op.Text) > 4096 {
 			return jobErr("bad_args", "text が空か長すぎます")
+		}
+	case "paste":
+		// クリップボード経由の貼り付け (MS-IME や Electron で分割されない)
+		if e := validatePasteText(op.Text); e != nil {
+			return e
+		}
+	case "type_keys":
+		// ASCII 文字を仮想キーで 1 文字ずつ送る (JS ゲームやローカル操作向け)
+		if e := validateTypeKeysText(op.Text); e != nil {
+			return e
 		}
 	default:
 		return jobErr("bad_args", "知らない action です")

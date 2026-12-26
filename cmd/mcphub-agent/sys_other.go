@@ -34,4 +34,4 @@ func (stubBackend) Command(ctx context.Context, _ CommandReq, _ func(string, []b
 }
 
 // startTray は Windows だけ。それ以外では何もしない。
-func startTray(_ *Agent, _ func()) func() { return nil }
+func startTray(_ *Agent, _ trayInfo, _ func()) func() { return nil }
