@@ -93,7 +93,7 @@ Filename: "powershell.exe"; \
   Flags: runhidden waituntilterminated
 
 Filename: "{app}\{#MyAppExeName}"; \
-  Parameters: "-pair ""{code:GetHubUrl}"" -name ""{code:GetDeviceName}"" -dir ""{app}""; \
+  Parameters: "-pair ""{code:GetHubUrl}"" -name ""{code:GetDeviceName}"" -dir ""{app}"""; \
   Description: "端末の登録 (ペアリング) を今すぐ始める — 承認用のコードが画面に表示されます"; \
   Flags: postinstall nowait skipifsilent; \
   Check: ShouldPair
