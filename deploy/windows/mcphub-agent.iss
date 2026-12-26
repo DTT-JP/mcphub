@@ -174,7 +174,7 @@ end;
 
 { 導入済みかを Uninstall レジストリキー (InstallLocation) と
   version.txt + mcphub-agent.exe の痕跡で判定する }
-function DetectExistingInstall(): Boolean;
+function DetectExistingInstall: Boolean;
 var
   Dir: String;
 begin
@@ -190,7 +190,7 @@ begin
     ExistingDir := Dir;
 end;
 
-{ config.json ({"url": "https://..."}) から Hub の URL を読む }
+{ config.json の "url" (https://...) から Hub の URL を読む }
 function ExtractJsonString(const Json, Key: String): String;
 var
   P, Q: Integer;
@@ -232,7 +232,7 @@ begin
   end;
 end;
 
-function GetUninstallerExe(): String;
+function GetUninstallerExe: String;
 var
   S: String;
   P: Integer;
@@ -261,7 +261,7 @@ begin
 end;
 
 { メンテナンス画面で「更新 / 設定変更」を選んだときに、既存の値を画面に入れる }
-procedure ApplyMaintenancePrefill();
+procedure ApplyMaintenancePrefill;
 begin
   if ExistingDir <> '' then
     WizardForm.DirEdit.Text := ExistingDir;
@@ -270,7 +270,7 @@ begin
 end;
 
 { [Files] の hubctl.exe 用: 更新/修復で、すでに hubctl.exe が入っているときだけ一緒に更新する }
-function KeepExistingHubctl(): Boolean;
+function KeepExistingHubctl: Boolean;
 begin
   Result := AlreadyInstalled and (MaintenanceMode = 0) and
             FileExists(AddBackslash(ExpandConstant('{app}')) + 'hubctl.exe');
@@ -347,7 +347,7 @@ begin
   DeleteSavedData := False;
   MaintenanceMode := 0;
   CancelWithoutPrompt := False;
-  AlreadyInstalled := DetectExistingInstall();
+  AlreadyInstalled := DetectExistingInstall;
   ExistingHubUrl := '';
   MaintPage := nil;
   ConfigPage := CreateInputQueryPage(wpSelectTasks,
@@ -392,7 +392,7 @@ begin
                 'アンインストーラーが起動します（トークンと設定を残すか消すかは、そこで選べます）。',
                 mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       begin
-        UninstExe := GetUninstallerExe();
+        UninstExe := GetUninstallerExe;
         if UninstExe = '' then
         begin
           MsgBox('アンインストーラーが見つかりませんでした。Windows の「設定 > アプリ」から削除してください。', mbError, MB_OK);
@@ -417,7 +417,7 @@ begin
       MaintenanceMode := 1
     else
       MaintenanceMode := 0;
-    ApplyMaintenancePrefill();
+    ApplyMaintenancePrefill;
     Exit;
   end;
   if CurPageID = ConfigPage.ID then
