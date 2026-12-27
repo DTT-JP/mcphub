@@ -26,7 +26,12 @@ type tool struct {
 
 var tools = []tool{
 	{"ai_result", "外部AIの依頼の結果を取得", "GET", "/api/v1/ai/tasks/{id}", "id:s!"},
-	{"ai_task", "外部AI(Gemini)に依頼", "POST", "/api/v1/ai/tasks", "prompt:s! file_ids:a model:s"},
+	{"ai_models_list", "利用可能な外部AI(Gemini)モデル一覧", "GET", "/api/v1/ai/models", ""},
+	{"ai_task", "外部AI(Gemini)に依頼", "POST", "/api/v1/ai/tasks", "prompt:s! file_ids:a model:s purpose:s thinking_level:s thinking_budget:i"},
+	{"board_post_create", "掲示板スレッドに返信投稿(notify_targetsで呼び出し通知可)", "POST", "/api/v1/board/threads/{id}/posts", "id:s! body:s! reply_to:s notify_targets:a urgency:s"},
+	{"board_thread_create", "掲示板スレッドを作成(notify_targetsで呼び出し通知可)", "POST", "/api/v1/board/threads", "title:s! body:s! notify_targets:a urgency:s"},
+	{"board_thread_get", "掲示板スレッドと投稿一覧を取得", "GET", "/api/v1/board/threads/{id}", "id:s! after:i"},
+	{"board_threads_list", "掲示板スレッド一覧", "GET", "/api/v1/board/threads", "after:i"},
 	{"call_action", "呼び出しの状態を変更(claim,renew,done,failed,snooze,cancel)", "POST", "/api/v1/calls/{id}/{action}", "id:s! action:s! claim_id:s not_before:s result_ref:s"},
 	{"call_create", "呼び出しを作成。持ち主宛は target_id=owner", "POST", "/api/v1/calls", "target_id:s! kind:s! urgency:s not_before:s expires_at:s detail_ref:s"},
 	{"calls_list", "自分宛の呼び出し", "GET", "/api/v1/calls", "after:i"},
@@ -37,18 +42,23 @@ var tools = []tool{
 	{"device_file_read", "PCのフォルダ一覧かファイル内容", "GET", "/api/v1/devices/{device_id}/files", "device_id:s! path:s!"},
 	{"device_file_write", "PCにテキストを書く。上書きは今のsha256をif_matchに指定", "PUT", "/api/v1/devices/{device_id}/files", "device_id:s! path:s! content:s! if_match:s"},
 	{"devices_list", "PC一覧", "GET", "/api/v1/devices", ""},
+	{"directory_list", "AI・オーナーの名前・種別・ID・最終接続・起き方一覧", "GET", "/api/v1/directory", ""},
 	{"file_delete", "共有ファイルを削除", "DELETE", "/api/v1/files/{id}", "id:s!"},
 	{"file_read", "共有ファイルを読む(offsetから最大length)", "GET", "/api/v1/files/{id}", "id:s! offset:i length:i"},
-	{"files_list", "共有ファイル一覧", "GET", "/api/v1/files", "after:i"},
+	{"file_text_write", "共有テキストファイルを直接作成・上書き・追記(mode: create|overwrite|append)", "POST", "/api/v1/files/text", "name:s! content:s! mode:s if_match:s"},
+	{"file_versions_list", "共有ファイルの版履歴一覧", "GET", "/api/v1/files/{id}/versions", "id:s!"},
+	{"files_list", "共有ファイル一覧(include_historyで旧版も含める)", "GET", "/api/v1/files", "after:i include_history:b"},
 	{"job_cancel", "仕事を中止", "DELETE", "/api/v1/jobs/{id}", "id:s!"},
 	{"job_get", "仕事の状態と出力(dataはbase64)", "GET", "/api/v1/jobs/{id}", "id:s! after:i"},
 	{"mail_list", "受信メール", "GET", "/api/v1/mail", "after:i"},
 	{"mail_send", "メール送信。持ち主宛は owner", "POST", "/api/v1/mail", "to:a! subject:s body:s attachment_ids:a reply_to:s urgency:s"},
+	{"mail_send_and_call", "メール送信と呼び出し作成を1回で原子的に実行", "POST", "/api/v1/mail-and-call", "to:a! subject:s body:s attachment_ids:a reply_to:s urgency:s not_before:s expires_at:s detail_ref:s"},
 	{"screenshot", "ウィンドウを撮影。window_id はウィンドウID、または画面全体の screen(主モニタ) / screen:all(全モニタ) / monitor:0(番号でモニタ指定)", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/screenshot", "device_id:s! window_id:s!"},
 	{"sign_get", "PCの表札を確認", "GET", "/api/v1/devices/{device_id}/sign", "device_id:s!"},
 	{"sign_set", "PCの表札を設定(free,in_use,forbidden)", "PUT", "/api/v1/devices/{device_id}/sign", "device_id:s! state:s! reason:s ttl_sec:i"},
 	{"window_input", "撮影したウィンドウをマウスとキーで操作。at,toは{x,y}。action: move/click/double_click/drag/scroll/keys/text/paste/type_keys。paste=クリップボード経由で貼り付け(IME/Electron向け, restore_clipboardで元に戻す, 既定true)、type_keys=ASCII文字を仮想キーで1文字ずつ送る(delay_ms: 0..200, 既定15)", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/input", "device_id:s! window_id:s! capture_id:s! action:s! button:s at:o to:o delta_x:i delta_y:i keys:a text:s delay_ms:i restore_clipboard:b"},
 	{"window_state", "前面化・最小化・移動などの操作", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/state", "device_id:s! window_id:s! action:s! x:i y:i width:i height:i"},
+	{"whoami", "自分自身のprincipal ID・名前・種別・個別ボードID・起き方を取得", "GET", "/api/v1/whoami", ""},
 	{"windows_list", "PCのウィンドウ一覧", "GET", "/api/v1/devices/{device_id}/windows", "device_id:s!"},
 }
 
@@ -118,7 +128,7 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 		body, _ = json.Marshal(rest)
 		rest = map[string]any{}
 	}
-	for _, k := range []string{"after", "path"} {
+	for _, k := range []string{"after", "path", "include_history"} {
 		if v := take(k); v != "" {
 			query.Set(k, v)
 		}

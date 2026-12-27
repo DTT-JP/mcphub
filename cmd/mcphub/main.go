@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"flag"
 	"fmt"
 	"log"
@@ -22,12 +20,18 @@ import (
 )
 
 type config struct {
-	Listen       string `toml:"listen"`
-	PublicURL    string `toml:"public_url"`
-	DataDir      string `toml:"data_dir"`
-	WebClientURL string `toml:"web_client_url"`
-	BoardID      string `toml:"board_id"`
-	GeminiModel  string `toml:"gemini_model"`
+	Listen               string   `toml:"listen"`
+	PublicURL            string   `toml:"public_url"`
+	DataDir              string   `toml:"data_dir"`
+	WebClientURL         string   `toml:"web_client_url"`
+	BoardID              string   `toml:"board_id"`
+	GeminiModel          string   `toml:"gemini_model"`
+	GeminiFallbackModels []string `toml:"gemini_fallback_models"`
+	NotifyDriver         string   `toml:"notify_driver"`
+	NotifyFrom           string   `toml:"notify_from"`
+	SMTPHost             string   `toml:"smtp_host"`
+	SMTPPort             int      `toml:"smtp_port"`
+	SMTPUser             string   `toml:"smtp_user"`
 }
 
 func main() {
@@ -68,6 +72,17 @@ func main() {
 	h.PublicURL = strings.TrimRight(c.PublicURL, "/")
 	h.WebClientURL = strings.TrimRight(c.WebClientURL, "/")
 	h.GeminiKey, h.GeminiModel = os.Getenv("GEMINI_API_KEY"), c.GeminiModel
+	h.GeminiFallbackModels = c.GeminiFallbackModels
+	h.NotifyDriver = strings.TrimSpace(strings.ToLower(c.NotifyDriver))
+	h.NotifyFrom = strings.TrimSpace(c.NotifyFrom)
+	h.ResendAPIKey = os.Getenv("RESEND_API_KEY")
+	h.SMTPHost = strings.TrimSpace(c.SMTPHost)
+	h.SMTPPort = c.SMTPPort
+	if h.SMTPPort <= 0 {
+		h.SMTPPort = 587
+	}
+	h.SMTPUser = c.SMTPUser
+	h.SMTPPass = os.Getenv("SMTP_PASS")
 	if h.BoardID, err = boardID(c); err != nil {
 		log.Fatal(err)
 	}
@@ -75,6 +90,12 @@ func main() {
 		for {
 			h.Cleanup()
 			time.Sleep(time.Hour)
+		}
+	}()
+	go func() {
+		for {
+			time.Sleep(time.Minute)
+			h.SweepReminders()
 		}
 	}()
 	srv := &http.Server{Addr: c.Listen, Handler: h.Handler(), ReadHeaderTimeout: 10 * time.Second,
@@ -92,21 +113,8 @@ func main() {
 	log.Fatal(srv.ListenAndServe())
 }
 
-// boardID は設定が空なら初回に生成して data_dir に保存する。
+// boardID は hub.toml で明示された場合のみグローバル公開ボードを有効化する。
+// 空の場合は無効とし、各主体ごとの個別 board_id を使用する。
 func boardID(c config) (string, error) {
-	if c.BoardID != "" {
-		return c.BoardID, nil
-	}
-	path := filepath.Join(c.DataDir, "board_id")
-	if b, err := os.ReadFile(path); err == nil {
-		return strings.TrimSpace(string(b)), nil
-	} else if !os.IsNotExist(err) {
-		return "", err
-	}
-	b := make([]byte, 24)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	id := base64.RawURLEncoding.EncodeToString(b)
-	return id, os.WriteFile(path, []byte(id), 0o600)
+	return strings.TrimSpace(c.BoardID), nil
 }

@@ -26,11 +26,107 @@ type Call struct {
 	Kind      string `json:"kind,omitempty"`
 	Urgency   string `json:"urgency"`
 	State     string `json:"state"`
+	ClaimID   string `json:"claim_id,omitempty"`
 	NotBefore string `json:"not_before,omitempty"`
 	ExpiresAt string `json:"expires_at,omitempty"`
 	DetailRef string `json:"detail_ref,omitempty"`
 	ResultRef string `json:"result_ref,omitempty"`
 	UpdatedAt string `json:"updated_at"`
+}
+
+type createdCall struct {
+	Seq              int64  `json:"-"`
+	ID               string `json:"id"`
+	TargetID         string `json:"target_id"`
+	Urgency          string `json:"urgency"`
+	RequestedUrgency string `json:"requested_urgency,omitempty"`
+	DowngradedReason string `json:"downgraded_reason,omitempty"`
+	ExpiresAt        string `json:"expires_at"`
+}
+
+func (h *Hub) defaultCallExpireSec(urgency string) int64 {
+	return h.defaultCallExpireSecQ(h.db, urgency)
+}
+
+func (h *Hub) defaultCallExpireSecQ(q rowQuerier, urgency string) int64 {
+	switch urgency {
+	case "low":
+		return h.settingQ(q, "call_expire_low_sec")
+	case "normal":
+		return h.settingQ(q, "call_expire_normal_sec")
+	case "high":
+		return h.settingQ(q, "call_expire_high_sec")
+	case "urgent":
+		return h.settingQ(q, "call_expire_urgent_sec")
+	default:
+		return h.settingQ(q, "call_expire_sec")
+	}
+}
+
+func (h *Hub) applyUrgencyBudgetTx(tx *sql.Tx, s *session, requested string, now int64) (effective, reason string, err error) {
+	effective = requested
+	if s.Kind != "ai" || (requested != "high" && requested != "urgent") {
+		return effective, "", nil
+	}
+	var limit int64
+	if requested == "high" {
+		limit = h.settingTx(tx, "call_high_quota_per_window")
+	} else {
+		limit = h.settingTx(tx, "call_urgent_quota_per_window")
+	}
+	window := h.settingTx(tx, "call_urgency_window_sec")
+	var used int64
+	if err := tx.QueryRow(`SELECT count(*) FROM call_urgency_usage WHERE principal_id=? AND urgency=? AND at>?`,
+		s.ID, requested, now-window).Scan(&used); err != nil {
+		return "", "", err
+	}
+	if used >= limit {
+		return "normal", requested + "_quota_exceeded", nil
+	}
+	if _, err := tx.Exec(`INSERT INTO call_urgency_usage(principal_id,urgency,at) VALUES(?,?,?)`, s.ID, requested, now); err != nil {
+		return "", "", err
+	}
+	return effective, "", nil
+}
+
+// insertCallTx は呼び出しの作成(重要度予算・重要度別既定TTL適用)をトランザクション内で行う。
+// expiresAtRaw が 0 の場合は有効重要度に応じた既定TTLを使う。
+func (h *Hub) insertCallTx(tx *sql.Tx, s *session, targetID, kind, urgency string, notBeforeUnix, expiresAtRaw, now int64, detailRef string) (createdCall, *apiError) {
+	requested := urgency
+	effective, reason, err := h.applyUrgencyBudgetTx(tx, s, urgency, now)
+	if err != nil {
+		return createdCall{}, errInternal
+	}
+	exp := expiresAtRaw
+	if exp == 0 {
+		exp = now + h.defaultCallExpireSecQ(tx, effective)
+	}
+	if exp <= now || exp > now+h.defs["call_expire_sec"].Max || notBeforeUnix >= exp {
+		return createdCall{}, errBad
+	}
+	var nb any
+	if notBeforeUnix > 0 {
+		nb = notBeforeUnix
+	}
+	id := randString(12)
+	res, err := tx.Exec(`INSERT INTO calls(id,creator_id,target_id,kind,urgency,state,not_before,expires_at,detail_ref,updated_at)
+		VALUES(?,?,?,?,?,'pending',?,?,?,?)`, id, s.ID, targetID, kind, effective, nb, exp, detailRef, now)
+	if err != nil {
+		return createdCall{}, errInternal
+	}
+	seq, _ := res.LastInsertId()
+	cc := createdCall{
+		Seq:       seq,
+		ID:        id,
+		TargetID:  targetID,
+		Urgency:   effective,
+		ExpiresAt: rfc(exp),
+	}
+	if reason != "" {
+		cc.RequestedUrgency = requested
+		cc.DowngradedReason = reason
+	}
+	return cc, nil
 }
 
 // canReceive は呼び出しやメールの宛先になれるか。PCは宛先にできない。
@@ -62,8 +158,56 @@ func (h *Hub) sweep() error {
 	return err
 }
 
+// SweepReminders は期限切れ間近の pending 呼び出しに対して作成者へ1回だけ再通知する。
+func (h *Hub) SweepReminders() {
+	_ = h.sweep()
+	now := h.now().Unix()
+	before := h.setting("call_remind_before_sec")
+	rows, err := h.db.Query(`SELECT id,creator_id,target_id,expires_at FROM calls
+		WHERE state='pending' AND reminded_at IS NULL AND expires_at>? AND expires_at<=? AND (expires_at-updated_at)>?
+		LIMIT 100`, now, now+before, before)
+	if err != nil {
+		return
+	}
+	type cand struct {
+		id, creator, target string
+		expires             int64
+	}
+	var list []cand
+	for rows.Next() {
+		var c cand
+		if rows.Scan(&c.id, &c.creator, &c.target, &c.expires) == nil {
+			list = append(list, c)
+		}
+	}
+	rows.Close()
+	for _, c := range list {
+		res, err := h.db.Exec(`UPDATE calls SET reminded_at=? WHERE id=? AND state='pending' AND reminded_at IS NULL`, now, c.id)
+		if err != nil {
+			continue
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			continue
+		}
+		if !h.canReceive(c.creator) {
+			continue
+		}
+		remID := randString(12)
+		remExp := now + h.defaultCallExpireSec("normal")
+		insRes, err := h.db.Exec(`INSERT INTO calls(id,creator_id,target_id,kind,urgency,state,expires_at,detail_ref,updated_at,reminded_at)
+			VALUES(?,?,?,'job_done','normal','pending',?,?,?,?)`,
+			remID, c.creator, c.creator, remExp, "remind:"+c.id, now, now)
+		if err == nil {
+			seq, _ := insRes.LastInsertId()
+			h.audit(c.creator, "call.remind", c.id, true, remID)
+			h.emit(resCalls, c.creator)
+			h.notifyCallTrigger(seq, remID, c.creator)
+		}
+	}
+}
+
 func (h *Hub) queryCalls(where string, args ...any) ([]Call, error) {
-	rows, err := h.db.Query(`SELECT seq,id,creator_id,target_id,kind,urgency,state,not_before,expires_at,
+	rows, err := h.db.Query(`SELECT seq,id,creator_id,target_id,kind,urgency,state,coalesce(claim_id,''),not_before,expires_at,
 		coalesce(detail_ref,''),coalesce(result_ref,''),updated_at FROM calls `+where+` ORDER BY seq LIMIT 200`, args...)
 	if err != nil {
 		return nil, err
@@ -74,7 +218,7 @@ func (h *Hub) queryCalls(where string, args ...any) ([]Call, error) {
 		var c Call
 		var notBefore sql.NullInt64
 		var expires, updated int64
-		if err := rows.Scan(&c.Seq, &c.ID, &c.CreatorID, &c.TargetID, &c.Kind, &c.Urgency, &c.State,
+		if err := rows.Scan(&c.Seq, &c.ID, &c.CreatorID, &c.TargetID, &c.Kind, &c.Urgency, &c.State, &c.ClaimID,
 			&notBefore, &expires, &c.DetailRef, &c.ResultRef, &updated); err != nil {
 			return nil, err
 		}
@@ -137,27 +281,35 @@ func (h *Hub) createCall(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	now := h.now().Unix()
 	nb, ok1 := parseTime(in.NotBefore, 0)
-	exp, ok2 := parseTime(in.ExpiresAt, now+h.setting("call_expire_sec"))
-	if !ok1 || !ok2 || exp <= now || exp > now+h.defs["call_expire_sec"].Max || nb >= exp ||
-		!slices.Contains(callKinds, in.Kind) || !slices.Contains(urgencies, in.Urgency) || len(in.DetailRef) > 1024 {
+	exp, ok2 := parseTime(in.ExpiresAt, 0)
+	if !ok1 || !ok2 || !slices.Contains(callKinds, in.Kind) || !slices.Contains(urgencies, in.Urgency) || len(in.DetailRef) > 1024 {
 		return 0, nil, errBad
 	}
 	in.TargetID = h.resolveTarget(in.TargetID)
 	if !h.canReceive(in.TargetID) {
 		return 0, nil, errNotFound
 	}
-	var notBefore any
-	if nb > 0 {
-		notBefore = nb
-	}
-	id := randString(12)
-	if _, err := h.db.Exec(`INSERT INTO calls(id,creator_id,target_id,kind,urgency,state,not_before,expires_at,detail_ref,updated_at)
-		VALUES(?,?,?,?,?,'pending',?,?,?,?)`, id, s.ID, in.TargetID, in.Kind, in.Urgency, notBefore, exp, in.DetailRef, now); err != nil {
+	tx, err := h.db.Begin()
+	if err != nil {
 		return 0, nil, errInternal
 	}
-	h.audit(s.ID, "call.create", id, true, "")
+	defer tx.Rollback()
+	cc, ce := h.insertCallTx(tx, s, in.TargetID, in.Kind, in.Urgency, nb, exp, now, in.DetailRef)
+	if ce != nil {
+		return 0, nil, ce
+	}
+	if tx.Commit() != nil {
+		return 0, nil, errInternal
+	}
+	h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
 	h.emit(resCalls, in.TargetID)
-	return 201, map[string]any{"id": id, "expires_at": rfc(exp)}, nil
+	h.notifyCallTrigger(cc.Seq, cc.ID, in.TargetID)
+	out := map[string]any{"id": cc.ID, "urgency": cc.Urgency, "expires_at": cc.ExpiresAt}
+	if cc.DowngradedReason != "" {
+		out["requested_urgency"] = cc.RequestedUrgency
+		out["downgraded_reason"] = cc.DowngradedReason
+	}
+	return 201, out, nil
 }
 
 // actCall の状態変更はすべて条件付きUPDATE1回なので、同時に来ても成功は1件。
@@ -240,29 +392,49 @@ func (h *Hub) actCall(r *http.Request, s *session) (int, any, *apiError) {
 	return 200, out, nil
 }
 
-// board は認証なし。最小限の情報だけを出し、board_id が違えば404。
+// board は認証なし。最小限の情報(seq, id, target_id, kind, urgency, state, not_before, updated_at)だけを返す。
+// 宛先個別の board_id が指定された場合は、その宛先宛の呼び出しだけを返す。
 func (h *Hub) board(w http.ResponseWriter, r *http.Request) {
 	if !h.allowRate(clientIP(r)) {
 		write(w, 429, fail(429, "rate_limited", "回数の上限を超えました"))
 		return
 	}
-	if h.BoardID == "" || subtle.ConstantTimeCompare([]byte(r.PathValue("board_id")), []byte(h.BoardID)) != 1 {
-		write(w, 404, errNotFound)
-		return
+	bid := r.PathValue("board_id")
+	var targetFilter string
+	isGlobal := h.BoardID != "" && subtle.ConstantTimeCompare([]byte(bid), []byte(h.BoardID)) == 1
+	if !isGlobal {
+		if bid == "" || h.db.QueryRow(`SELECT id FROM principals WHERE board_id=? AND kind<>'device' AND disabled=0`, bid).Scan(&targetFilter) != nil {
+			write(w, 404, errNotFound)
+			return
+		}
 	}
 	var items []Call
 	err := h.sweep()
 	if err == nil {
-		// 未完了と、保持期間内に終わったもの。新しい順に200件
-		items, err = h.queryCalls(`WHERE seq IN(SELECT seq FROM calls WHERE state IN('pending','claimed') OR updated_at>?
-			ORDER BY seq DESC LIMIT 200)`, h.now().Add(-time.Duration(h.setting("history_retention_hours"))*time.Hour).Unix())
+		ret := h.now().Add(-time.Duration(h.setting("history_retention_hours")) * time.Hour).Unix()
+		if targetFilter != "" {
+			items, err = h.queryCalls(`WHERE target_id=? AND seq IN(SELECT seq FROM calls WHERE target_id=? AND (state IN('pending','claimed') OR updated_at>?)
+				ORDER BY seq DESC LIMIT 200)`, targetFilter, targetFilter, ret)
+		} else {
+			items, err = h.queryCalls(`WHERE seq IN(SELECT seq FROM calls WHERE state IN('pending','claimed') OR updated_at>?
+				ORDER BY seq DESC LIMIT 200)`, ret)
+		}
 	}
 	if err != nil {
 		write(w, 500, errInternal)
 		return
 	}
 	for i, c := range items {
-		items[i] = Call{Seq: c.Seq, ID: c.ID, TargetID: c.TargetID, Urgency: c.Urgency, State: c.State, UpdatedAt: c.UpdatedAt}
+		items[i] = Call{
+			Seq:       c.Seq,
+			ID:        c.ID,
+			TargetID:  c.TargetID,
+			Kind:      c.Kind,
+			Urgency:   c.Urgency,
+			State:     c.State,
+			NotBefore: c.NotBefore,
+			UpdatedAt: c.UpdatedAt,
+		}
 	}
 	body, _ := json.Marshal(map[string]any{"items": items})
 	sum := sha256.Sum256(body)

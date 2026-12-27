@@ -76,6 +76,8 @@ func (h *Hub) authenticate(r *http.Request) *session {
 	if err != nil || s.Disabled {
 		return nil
 	}
+	now := h.now().Unix()
+	_, _ = h.db.Exec(`UPDATE principals SET last_seen_at=? WHERE id=? AND (last_seen_at IS NULL OR last_seen_at<?)`, now, s.ID, now-60)
 	return s
 }
 
@@ -109,6 +111,9 @@ func (h *Hub) wrap(level string, fn handler) http.HandlerFunc {
 			case r.Pattern == "PUT "+agentContentPattern && s.Kind == "device":
 				large = h.defs["transfer_max_bytes"].Max
 				readTimeout = h.seconds("transfer_timeout_sec")
+			case (r.Pattern == "POST /api/v1/files/text" || r.Pattern == "PUT /api/v1/files/{id}/text") && s.Kind != "device":
+				large = h.defs["shared_text_max_bytes"].Max
+				readTimeout = time.Minute
 			}
 			if large > 0 {
 				limit = large
@@ -229,6 +234,8 @@ func (h *Hub) Handler() http.Handler {
 		"GET /api/v1/pairing/{id}":               {"public", h.pollPairing},
 		"POST /api/admin/pairing/approve":        {"admin", h.approvePairing},
 		"PUT /api/admin/principals/{id}":         {"admin", h.setDisabled},
+		"PUT /api/admin/principals/{id}/notify":  {"admin", h.setPrincipalNotify},
+		"PUT /api/admin/principals/{id}/wake":    {"admin", h.setPrincipalWake},
 		"DELETE /api/admin/principals/{id}":      {"admin", h.deletePrincipal},
 		"GET /api/admin/principals":              {"admin", h.listPrincipals},
 		"POST /api/admin/principals":             {"admin", h.addPrincipal},
@@ -242,6 +249,44 @@ func (h *Hub) Handler() http.Handler {
 		"GET /api/admin/settings":                {"admin", h.getSettings},
 		"PUT /api/admin/settings":                {"admin", h.putSettings},
 		"GET /api/admin/audit":                   {"admin", h.listAudit},
+		"GET /api/admin/overview":                {"admin", h.adminOverview},
+		"GET /api/admin/mail":                    {"admin", h.adminListMail},
+		"GET /api/admin/mail/{id}":               {"admin", h.adminGetMail},
+		"GET /api/admin/calls":                   {"admin", h.adminListCalls},
+		"POST /api/admin/calls/{id}/cancel":      {"admin", h.adminCancelCall},
+		"GET /api/admin/files":                   {"admin", h.adminListFiles},
+		"GET /api/admin/files/{id}/content":      {"admin", h.adminDownloadFile},
+		"DELETE /api/admin/files/{id}":           {"admin", h.adminDeleteFile},
+		"GET /api/admin/uploads":                 {"admin", h.adminListUploads},
+		"DELETE /api/admin/uploads/{id}":         {"admin", h.adminDeleteUpload},
+		"GET /api/admin/jobs":                    {"admin", h.adminListJobs},
+		"POST /api/admin/jobs/{id}/cancel":       {"admin", h.adminCancelJob},
+		"GET /api/admin/signs":                   {"admin", h.adminListSigns},
+		"DELETE /api/admin/signs/{device_id}":    {"admin", h.adminDeleteSign},
+		"GET /api/admin/ai/tasks":                {"admin", h.adminListAITasks},
+		"POST /api/admin/ai/tasks/{id}/cancel":   {"admin", h.adminCancelAITask},
+		"GET /api/admin/devices/{id}/transfers":  {"admin", h.adminDeviceTransfers},
+		"GET /api/admin/tokens":                  {"admin", h.adminListTokens},
+		"GET /api/admin/principals/{id}/tokens":  {"admin", h.adminListPrincipalTokens},
+		"GET /api/admin/oauth/requests":          {"admin", h.adminListOAuthRequests},
+		"GET /api/admin/oauth/clients":           {"admin", h.adminListOAuthClients},
+		"DELETE /api/admin/oauth/clients/{id}":   {"admin", h.adminDeleteOAuthClient},
+		"GET /api/admin/sessions":                {"admin", h.adminListSessions},
+		"DELETE /api/admin/sessions/{id}":        {"admin", h.adminDeleteSession},
+		"GET /api/admin/pairing/pending":         {"admin", h.adminListPendingPairing},
+		"PUT /api/admin/board/threads/{id}":      {"admin", h.adminUpdateBoardThread},
+		"DELETE /api/admin/board/threads/{id}":   {"admin", h.adminDeleteBoardThread},
+		"GET /api/v1/whoami":                     {"api", h.whoami},
+		"GET /api/v1/directory":                  {"api", h.directory},
+		"POST /api/v1/mail-and-call":             {"api", h.sendMailAndCall},
+		"GET /api/v1/board/threads":              {"api", h.listBoardThreads},
+		"POST /api/v1/board/threads":             {"api", h.createBoardThread},
+		"GET /api/v1/board/threads/{id}":         {"api", h.getBoardThread},
+		"POST /api/v1/board/threads/{id}/posts":  {"api", h.createBoardPost},
+		"GET /api/v1/files/{id}/versions":        {"api", h.listFileVersions},
+		"POST /api/v1/files/text":                {"api", h.writeTextFile},
+		"PUT /api/v1/files/{id}/text":            {"api", h.updateTextFile},
+		"GET /api/v1/ai/models":                  {"api", h.listAIModels},
 	} {
 		m.HandleFunc(pattern, h.wrap(rt.level, rt.fn))
 	}
@@ -250,7 +295,9 @@ func (h *Hub) Handler() http.Handler {
 	m.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", h.resourceMetadata)
 	m.HandleFunc("GET /.well-known/oauth-authorization-server", h.serverMetadata)
 	m.HandleFunc("POST /register", h.register)
+	m.HandleFunc("GET /api/admin/events", h.adminEvents)
 	m.HandleFunc("GET /authorize", h.authorizeRequest)
+	m.HandleFunc("GET /oauth/approve", h.oauthApprovePage)
 	m.HandleFunc("POST /token", h.token)
 	m.HandleFunc("POST /mcp", h.mcp(m))
 	return securityHeaders(h.cors(m))

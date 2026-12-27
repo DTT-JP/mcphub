@@ -88,7 +88,6 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh |
 | `deploy/` | systemd ユニット、Windows のインストーラー(`deploy/windows/`: Inno Setup の `.iss`・`install.ps1`・`uninstall.ps1`・`pair.ps1`・`update.ps1`) |
 | `scripts/` | Hub の管理ツール `hub.sh`（インストール・更新・設定・状態・登録コード・アンインストールの全部入り）＋ 旧 `hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh`（互換用ラッパー） |
 | `dist/` | **ビルド済みバイナリ**と `SHA256SUMS.txt` |
-| `current/` | 初期の参考コード(互換性なし・動かさなくてよい) |
 
 `dist/` の中身:
 

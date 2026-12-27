@@ -1145,6 +1145,13 @@ run_menu() {
     echo "    4) クライアント登録コードを発行する（bootstrap）"
     echo "    5) アンインストールする（設定・データを残す／完全削除も確認）"
     echo "    0) 何もしない（終了）  ※ q でも終了できます"
+    echo ""
+    echo "  管理コマンド案内:"
+    echo "    hubctl status                  # 接続・登録状態を確認"
+    echo "    hubctl approve <コード>        # 新規PCのペアリング承認"
+    echo "    hubctl clients                 # 登録済みクライアント一覧"
+    echo "    sudo -u $SERVICE_USER mcphub -config $CONF_FILE recover"
+    echo "      ※注意: recover は全クライアント・全端末・全セッションを無効化し登録コードを再発行します"
     local choice=""
     if ! read -r -p "番号 [0-5] (q で終了): " choice; then
       echo

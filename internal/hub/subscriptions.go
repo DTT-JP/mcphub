@@ -17,6 +17,7 @@ const (
 	resCalls   = "mcphub://calls"
 	resMail    = "mcphub://mail"
 	resFiles   = "mcphub://files"
+	resBoard   = "mcphub://board"
 	resJobsPfx = "mcphub://jobs/"
 
 	// 1つの接続に溜める通知の上限(溢れたら古い分は塊として1件にまとめる)
@@ -77,7 +78,7 @@ func (h *Hub) subAllowed(p Principal, uri string) bool {
 		return false
 	}
 	switch {
-	case uri == resCalls:
+	case uri == resCalls || uri == resBoard:
 		return true
 	case uri == resMail:
 		return h.decide(p, Access{Permission: "mail.use"}) == Allow

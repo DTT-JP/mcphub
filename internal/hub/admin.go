@@ -35,11 +35,12 @@ func (h *Hub) principals(where string) ([]Principal, error) {
 	return out, rows.Err()
 }
 
-func (h *Hub) listPrincipals(_ *http.Request, _ *session) (int, any, *apiError) {
+func (h *Hub) listPrincipals(_ *http.Request, s *session) (int, any, *apiError) {
 	items, err := h.principals("")
 	if err != nil {
 		return 0, nil, errInternal
 	}
+	h.audit(s.ID, "admin.principals.list", "", true, "")
 	return 200, map[string]any{"items": items}, nil
 }
 
@@ -53,29 +54,130 @@ func (h *Hub) addPrincipal(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errBad
 	}
 	id := randString(12)
-	if _, err := h.db.Exec(`INSERT INTO principals(id,name,kind,created_at) VALUES(?,?,?,?)`,
-		id, in.Name, in.Kind, h.now().Unix()); err != nil {
+	var boardID any
+	if in.Kind != "device" {
+		boardID = randString(24)
+	}
+	if _, err := h.db.Exec(`INSERT INTO principals(id,name,kind,created_at,board_id) VALUES(?,?,?,?,?)`,
+		id, in.Name, in.Kind, h.now().Unix(), boardID); err != nil {
 		return 0, nil, fail(409, "conflict", "同じ名前があります")
 	}
 	h.audit(s.ID, "principal.create", id, true, in.Kind)
 	return 201, Principal{ID: id, Name: in.Name, Kind: in.Kind}, nil
 }
 
-// setDisabled は主体の無効化と再開。持ち主は対象外(締め出しを防ぐ)。
+// setDisabled は主体の無効化と名前を更新する。持ち主の無効化は不可。
 func (h *Hub) setDisabled(r *http.Request, s *session) (int, any, *apiError) {
-	var in struct{ Disabled *bool }
-	if e := decode(r, &in); e != nil || in.Disabled == nil {
+	var in struct {
+		Disabled *bool   `json:"disabled"`
+		Name     *string `json:"name"`
+	}
+	if e := decode(r, &in); e != nil {
+		return 0, nil, e
+	}
+	if in.Disabled == nil && in.Name == nil {
 		return 0, nil, errBad
 	}
 	id := r.PathValue("id")
-	res, err := h.db.Exec(`UPDATE principals SET disabled=? WHERE id=? AND kind<>'admin'`, *in.Disabled, id)
-	if err != nil {
-		return 0, nil, errInternal
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	var kind string
+	if err := h.db.QueryRow(`SELECT kind FROM principals WHERE id=?`, id).Scan(&kind); err != nil {
 		return 0, nil, errNotFound
 	}
-	h.audit(s.ID, "principal.disable", id, true, strconv.FormatBool(*in.Disabled))
+	if in.Disabled != nil {
+		if kind == "admin" {
+			return 0, nil, fail(403, "forbidden", "管理者は無効化できません")
+		}
+		if _, err := h.db.Exec(`UPDATE principals SET disabled=? WHERE id=?`, *in.Disabled, id); err != nil {
+			return 0, nil, errInternal
+		}
+		h.audit(s.ID, "principal.disable", id, true, strconv.FormatBool(*in.Disabled))
+	}
+	if in.Name != nil {
+		name := strings.TrimSpace(*in.Name)
+		if name == "" || len(name) > 100 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+			return 0, nil, errBad
+		}
+		if _, err := h.db.Exec(`UPDATE principals SET name=? WHERE id=?`, name, id); err != nil {
+			return 0, nil, fail(409, "conflict", "同じ名前があります")
+		}
+		h.audit(s.ID, "principal.rename", id, true, "")
+	}
+	return 204, nil, nil
+}
+
+// setPrincipalNotify は主体のメール通知設定だけを更新する。
+func (h *Hub) setPrincipalNotify(r *http.Request, s *session) (int, any, *apiError) {
+	var in struct {
+		NotifyEmail   *string `json:"notify_email"`
+		NotifyEnabled *bool   `json:"notify_enabled"`
+	}
+	if e := decode(r, &in); e != nil {
+		return 0, nil, e
+	}
+	if in.NotifyEmail == nil && in.NotifyEnabled == nil {
+		return 0, nil, errBad
+	}
+	id := r.PathValue("id")
+	var kind string
+	if err := h.db.QueryRow(`SELECT kind FROM principals WHERE id=?`, id).Scan(&kind); err != nil {
+		return 0, nil, errNotFound
+	}
+	if in.NotifyEmail != nil {
+		em := strings.TrimSpace(*in.NotifyEmail)
+		if len(em) > 254 || strings.ContainsAny(em, "\r\n") || (em != "" && !strings.Contains(em, "@")) {
+			return 0, nil, errBad
+		}
+		if _, err := h.db.Exec(`UPDATE principals SET notify_email=? WHERE id=?`, em, id); err != nil {
+			return 0, nil, errInternal
+		}
+		h.audit(s.ID, "principal.notify_email", id, true, "")
+	}
+	if in.NotifyEnabled != nil {
+		if _, err := h.db.Exec(`UPDATE principals SET notify_enabled=? WHERE id=?`, *in.NotifyEnabled, id); err != nil {
+			return 0, nil, errInternal
+		}
+		h.audit(s.ID, "principal.notify_enabled", id, true, strconv.FormatBool(*in.NotifyEnabled))
+	}
+	return 204, nil, nil
+}
+
+// setPrincipalWake は主体の起き方(wake_policy / wake_detail)だけを更新する。
+func (h *Hub) setPrincipalWake(r *http.Request, s *session) (int, any, *apiError) {
+	var in struct {
+		WakePolicy *string `json:"wake_policy"`
+		WakeDetail *string `json:"wake_detail"`
+	}
+	if e := decode(r, &in); e != nil {
+		return 0, nil, e
+	}
+	if in.WakePolicy == nil && in.WakeDetail == nil {
+		return 0, nil, errBad
+	}
+	id := r.PathValue("id")
+	var kind string
+	if err := h.db.QueryRow(`SELECT kind FROM principals WHERE id=?`, id).Scan(&kind); err != nil {
+		return 0, nil, errNotFound
+	}
+	if in.WakePolicy != nil {
+		wp := strings.TrimSpace(*in.WakePolicy)
+		if len(wp) > 64 || strings.IndexFunc(wp, unicode.IsControl) >= 0 {
+			return 0, nil, errBad
+		}
+		if _, err := h.db.Exec(`UPDATE principals SET wake_policy=? WHERE id=?`, wp, id); err != nil {
+			return 0, nil, errInternal
+		}
+		h.audit(s.ID, "principal.wake_policy", id, true, wp)
+	}
+	if in.WakeDetail != nil {
+		wd := strings.TrimSpace(*in.WakeDetail)
+		if len(wd) > 256 || strings.IndexFunc(wd, unicode.IsControl) >= 0 {
+			return 0, nil, errBad
+		}
+		if _, err := h.db.Exec(`UPDATE principals SET wake_detail=? WHERE id=?`, wd, id); err != nil {
+			return 0, nil, errInternal
+		}
+		h.audit(s.ID, "principal.wake_detail", id, true, "")
+	}
 	return 204, nil, nil
 }
 
@@ -244,7 +346,7 @@ func (h *Hub) grantsVersion(id string) (v int64, e *apiError) {
 	return v, nil
 }
 
-func (h *Hub) getGrants(r *http.Request, _ *session) (int, any, *apiError) {
+func (h *Hub) getGrants(r *http.Request, s *session) (int, any, *apiError) {
 	id := r.PathValue("id")
 	v, e := h.grantsVersion(id)
 	if e != nil {
@@ -351,7 +453,7 @@ type Stop struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-func (h *Hub) listStops(_ *http.Request, _ *session) (int, any, *apiError) {
+func (h *Hub) listStops(_ *http.Request, s *session) (int, any, *apiError) {
 	rows, err := h.db.Query(`SELECT id,scope,coalesce(target,''),coalesce(reason,'') FROM stops ORDER BY rowid`)
 	if err != nil {
 		return 0, nil, errInternal
@@ -412,12 +514,13 @@ func (h *Hub) deleteStop(r *http.Request, s *session) (int, any, *apiError) {
 
 // ---- 設定と監査 ----
 
-func (h *Hub) getSettings(_ *http.Request, _ *session) (int, any, *apiError) {
+func (h *Hub) getSettings(_ *http.Request, s *session) (int, any, *apiError) {
 	out := map[string]bound{}
 	for k, d := range h.defs {
 		d.Value = h.setting(k)
 		out[k] = d
 	}
+	h.audit(s.ID, "admin.settings.read", "", true, "")
 	return 200, out, nil
 }
 
@@ -452,13 +555,59 @@ func (h *Hub) putSettings(r *http.Request, s *session) (int, any, *apiError) {
 	return h.getSettings(r, s)
 }
 
-func (h *Hub) listAudit(r *http.Request, _ *session) (int, any, *apiError) {
+func (h *Hub) listAudit(r *http.Request, s *session) (int, any, *apiError) {
 	from, e := after(r)
 	if e != nil {
 		return 0, nil, e
 	}
+	q := r.URL.Query()
+	where := []string{"seq>?"}
+	args := []any{from}
+	if v := strings.TrimSpace(q.Get("actor_id")); v != "" {
+		where = append(where, "actor_id=?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(q.Get("action")); v != "" {
+		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(v)
+		where = append(where, `action LIKE ? ESCAPE '\'`)
+		args = append(args, esc+"%")
+	}
+	if v := strings.TrimSpace(q.Get("target")); v != "" {
+		where = append(where, "target=?")
+		args = append(args, v)
+	}
+	if v := q.Get("allowed"); v == "true" || v == "1" {
+		where = append(where, "allowed=1")
+	} else if v == "false" || v == "0" {
+		where = append(where, "allowed=0")
+	}
+	if v := q.Get("from"); v != "" {
+		if t, err := time.Parse(time.RFC3339, v); err == nil {
+			where = append(where, "at>=?")
+			args = append(args, t.Unix())
+		} else {
+			return 0, nil, errBad
+		}
+	}
+	if v := q.Get("to"); v != "" {
+		if t, err := time.Parse(time.RFC3339, v); err == nil {
+			where = append(where, "at<=?")
+			args = append(args, t.Unix())
+		} else {
+			return 0, nil, errBad
+		}
+	}
+	limit := 200
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 500 {
+			limit = n
+		} else {
+			return 0, nil, errBad
+		}
+	}
+	args = append(args, limit)
 	rows, err := h.db.Query(`SELECT seq,at,coalesce(actor_id,''),action,coalesce(target,''),allowed,coalesce(detail,'')
-		FROM audit WHERE seq>? ORDER BY seq LIMIT 200`, from)
+		FROM audit WHERE `+strings.Join(where, " AND ")+` ORDER BY seq LIMIT ?`, args...)
 	if err != nil {
 		return 0, nil, errInternal
 	}
@@ -475,5 +624,61 @@ func (h *Hub) listAudit(r *http.Request, _ *session) (int, any, *apiError) {
 		items = append(items, map[string]any{"seq": seq, "at": rfc(at), "actor_id": actor,
 			"action": action, "target": target, "allowed": allowed, "detail": detail})
 	}
+	h.audit(s.ID, "admin.audit.list", "", true, "")
 	return 200, map[string]any{"items": items, "next_after": next}, nil
+}
+
+// whoami は認証された主体自身のID・名前・種別・個別ボードID・起き方を返す。
+func (h *Hub) whoami(_ *http.Request, s *session) (int, any, *apiError) {
+	var lastSeen sql.NullInt64
+	var wakePolicy, wakeDetail, boardID string
+	_ = h.db.QueryRow(`SELECT last_seen_at,coalesce(wake_policy,''),coalesce(wake_detail,''),coalesce(board_id,'') FROM principals WHERE id=?`, s.ID).
+		Scan(&lastSeen, &wakePolicy, &wakeDetail, &boardID)
+	if boardID == "" && s.Kind != "device" {
+		boardID = randString(24)
+		_, _ = h.db.Exec(`UPDATE principals SET board_id=? WHERE id=? AND (board_id IS NULL OR board_id='')`, boardID, s.ID)
+	}
+	out := map[string]any{
+		"id": s.ID, "name": s.Name, "kind": s.Kind, "disabled": s.Disabled,
+		"wake_policy": wakePolicy, "wake_detail": wakeDetail, "board_id": boardID,
+	}
+	if lastSeen.Valid && lastSeen.Int64 > 0 {
+		out["last_seen_at"] = rfc(lastSeen.Int64)
+	}
+	return 200, out, nil
+}
+
+// directory は device 以外の主体(AI・オーナー・人間)の名前・種別・ID・最終接続・起き方一覧を返す。
+// 他主体の board_id やパスワードハッシュ、トークン情報は絶対に返さない。
+func (h *Hub) directory(_ *http.Request, s *session) (int, any, *apiError) {
+	if !h.Active(s.Principal) {
+		return 0, nil, errForbid
+	}
+	rows, err := h.db.Query(`SELECT id,name,kind,disabled,last_seen_at,coalesce(wake_policy,''),coalesce(wake_detail,'')
+		FROM principals WHERE kind<>'device' ORDER BY kind, name`)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer rows.Close()
+	items := []map[string]any{}
+	for rows.Next() {
+		var id, name, kind, wakePolicy, wakeDetail string
+		var disabled bool
+		var lastSeen sql.NullInt64
+		if rows.Scan(&id, &name, &kind, &disabled, &lastSeen, &wakePolicy, &wakeDetail) != nil {
+			return 0, nil, errInternal
+		}
+		m := map[string]any{
+			"id": id, "name": name, "kind": kind, "disabled": disabled,
+			"wake_policy": wakePolicy, "wake_detail": wakeDetail,
+		}
+		if lastSeen.Valid && lastSeen.Int64 > 0 {
+			m["last_seen_at"] = rfc(lastSeen.Int64)
+		}
+		items = append(items, m)
+	}
+	if rows.Err() != nil {
+		return 0, nil, errInternal
+	}
+	return 200, map[string]any{"items": items}, nil
 }

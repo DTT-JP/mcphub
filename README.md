@@ -42,7 +42,6 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh |
 6. config/ … 設定値(settings.json は API で変更可、hub.toml は起動時)
 7. IMPLEMENTATION.md … 実装状況・決めごと・未確認事項
 8. SECURITY_AUDIT.md … セキュリティ監査の結果
-9. current/ … 初期の参考コード(互換性なし。ビルド対象ではない)
 
 ## 構成
 - `cmd/mcphub` … Hub 本体(Linux/amd64、CGO 不要、SQLite は modernc.org/sqlite)

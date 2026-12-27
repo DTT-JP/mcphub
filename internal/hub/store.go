@@ -39,7 +39,16 @@ type Hub struct {
 
 	// 起動時の設定(hub.toml と環境変数)
 	PublicURL, WebClientURL, GeminiKey, GeminiModel string
+	GeminiFallbackModels                            []string
 	geminiBase                                      string
+	// AI起動用メール通知フック
+	NotifyDriver string
+	NotifyFrom   string
+	ResendAPIKey string
+	SMTPHost     string
+	SMTPPort     int
+	SMTPUser     string
+	SMTPPass     string
 
 	changed   chan struct{}
 	agents    map[string]*agentState
@@ -49,6 +58,16 @@ type Hub struct {
 	// MCP subscriptions/listen の購読者
 	subMu sync.Mutex
 	subs  map[*subscriber]struct{}
+
+	// 管理者向け SSE (/api/admin/events) の購読者
+	adminSubMu sync.Mutex
+	adminSubs  map[chan adminEvent]struct{}
+
+	// 外部AI のモデルキャッシュと実行中タスクのキャンセル関数
+	aiMu           sync.Mutex
+	aiCancels      map[string]context.CancelFunc
+	aiModelsCache  []aiModelInfo
+	aiModelsAt     time.Time
 
 	// OAuth CIMD のメタデータ取得(キャッシュと同時取得の上限)
 	cimdMu    sync.Mutex
@@ -63,9 +82,18 @@ type Hub struct {
 
 // Open はDBを開き、空ならschema.sqlを適用する。
 func Open(dbPath string) (*Hub, error) {
-	h := &Hub{now: time.Now, buckets: map[string]*bucket{}, challenges: map[string]challenge{},
-		changed: make(chan struct{}), agents: map[string]*agentState{}, geminiBase: geminiURL,
-		subs: map[*subscriber]struct{}{}, cimdCache: map[string]cimdEntry{}}
+	h := &Hub{
+		now:        time.Now,
+		buckets:    map[string]*bucket{},
+		challenges: map[string]challenge{},
+		changed:    make(chan struct{}),
+		agents:     map[string]*agentState{},
+		geminiBase: geminiURL,
+		subs:       map[*subscriber]struct{}{},
+		adminSubs:  map[chan adminEvent]struct{}{},
+		aiCancels:  map[string]context.CancelFunc{},
+		cimdCache:  map[string]cimdEntry{},
+	}
 	if err := json.Unmarshal(assets.Settings, &h.defs); err != nil {
 		return nil, fmt.Errorf("settings.json: %w", err)
 	}
@@ -81,7 +109,7 @@ func Open(dbPath string) (*Hub, error) {
 	}
 	schema := assets.Schema
 	if n > 0 { // 既存DB: PRAGMAだけ適用
-		schema = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;"
+		schema = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;"
 	}
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
@@ -109,17 +137,45 @@ func Open(dbPath string) (*Hub, error) {
 			return nil, err
 		}
 	}
-	// 直接転送(PC⇔Hub)の記録
+	// 直接転送(PC⇔Hub)、掲示板、重要度予算、AIトークン利用履歴
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS transfers(job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
 		kind TEXT NOT NULL CHECK(kind IN('push','pull')), requester_id TEXT NOT NULL, device_id TEXT NOT NULL, path TEXT NOT NULL,
 		name TEXT, file_id TEXT, size INTEGER NOT NULL DEFAULT 0, sha256 TEXT, received INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
-		CREATE INDEX IF NOT EXISTS transfers_device ON transfers(device_id);`); err != nil {
+		CREATE INDEX IF NOT EXISTS transfers_device ON transfers(device_id);
+		CREATE TABLE IF NOT EXISTS board_threads(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
+			creator_id TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+		CREATE TABLE IF NOT EXISTS board_posts(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+			thread_id TEXT NOT NULL REFERENCES board_threads(id) ON DELETE CASCADE, author_id TEXT NOT NULL, body TEXT NOT NULL, reply_to TEXT, created_at INTEGER NOT NULL);
+		CREATE INDEX IF NOT EXISTS board_posts_thread ON board_posts(thread_id,seq);
+		CREATE TABLE IF NOT EXISTS call_urgency_usage(principal_id TEXT NOT NULL, urgency TEXT NOT NULL, at INTEGER NOT NULL);
+		CREATE INDEX IF NOT EXISTS call_urgency_usage_idx ON call_urgency_usage(principal_id,urgency,at);
+		CREATE TABLE IF NOT EXISTS ai_token_usage(principal_id TEXT NOT NULL, model TEXT NOT NULL, total_tokens INTEGER NOT NULL, at INTEGER NOT NULL);
+		CREATE INDEX IF NOT EXISTS ai_token_usage_idx ON ai_token_usage(principal_id,at);`); err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
 	}
-	// 承認、PC操作、OAuth、外部AIで使う列
-	for _, c := range [][3]string{{"approvals", "device_id", "TEXT"}, {"approvals", "path", "TEXT"}, {"approvals", "file_id", "TEXT"},
-		{"approvals", "valid_until", "INTEGER"}, {"jobs", "cancel", "INTEGER NOT NULL DEFAULT 0"},
-		{"jobs", "deadline", "INTEGER NOT NULL DEFAULT 0"}, {"oauth_clients", "principal_id", "TEXT"}} {
+	// 承認、PC操作、OAuth、外部AI、主体拡張、ファイル版管理、呼び出し再通知で使う列
+	for _, c := range [][3]string{
+		{"approvals", "device_id", "TEXT"},
+		{"approvals", "path", "TEXT"},
+		{"approvals", "file_id", "TEXT"},
+		{"approvals", "valid_until", "INTEGER"},
+		{"approvals", "decided_by", "TEXT"},
+		{"approvals", "decided_at", "INTEGER"},
+		{"approvals", "decision_reason", "TEXT"},
+		{"jobs", "cancel", "INTEGER NOT NULL DEFAULT 0"},
+		{"jobs", "deadline", "INTEGER NOT NULL DEFAULT 0"},
+		{"oauth_clients", "principal_id", "TEXT"},
+		{"principals", "last_seen_at", "INTEGER"},
+		{"principals", "wake_policy", "TEXT NOT NULL DEFAULT ''"},
+		{"principals", "wake_detail", "TEXT NOT NULL DEFAULT ''"},
+		{"principals", "board_id", "TEXT"},
+		{"principals", "notify_email", "TEXT NOT NULL DEFAULT ''"},
+		{"principals", "notify_enabled", "INTEGER NOT NULL DEFAULT 0"},
+		{"calls", "reminded_at", "INTEGER"},
+		{"files", "logical_id", "TEXT"},
+		{"files", "version", "INTEGER NOT NULL DEFAULT 1"},
+		{"files", "is_latest", "INTEGER NOT NULL DEFAULT 1"},
+	} {
 		if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, c[0], c[1]).Scan(&n); err != nil {
 			return nil, err
 		}
@@ -128,6 +184,17 @@ func Open(dbPath string) (*Hub, error) {
 				return nil, err
 			}
 		}
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS principals_board_id ON principals(board_id) WHERE board_id IS NOT NULL;
+		CREATE INDEX IF NOT EXISTS calls_remind ON calls(state,reminded_at,expires_at);
+		CREATE INDEX IF NOT EXISTS files_name_latest ON files(name,is_latest);
+		CREATE INDEX IF NOT EXISTS files_logical ON files(logical_id,version);
+		UPDATE files SET logical_id=id WHERE logical_id IS NULL OR logical_id='';`); err != nil {
+		return nil, fmt.Errorf("schema index: %w", err)
+	}
+	// device 以外の主体に個別ボードIDが無ければ割り当てる
+	if err := h.ensurePrincipalBoardIDs(); err != nil {
+		return nil, err
 	}
 	// 前回の起動で実行中だった依頼は続けられない
 	if _, err := db.Exec(`UPDATE ai_tasks SET state='failed',result='Hubが再起動しました' WHERE state='running'`); err != nil {
@@ -140,15 +207,48 @@ func Open(dbPath string) (*Hub, error) {
 	return h, nil
 }
 
+func (h *Hub) ensurePrincipalBoardIDs() error {
+	rows, err := h.db.Query(`SELECT id FROM principals WHERE kind<>'device' AND (board_id IS NULL OR board_id='')`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		if _, err := h.db.Exec(`UPDATE principals SET board_id=? WHERE id=? AND (board_id IS NULL OR board_id='')`, randString(24), id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (h *Hub) Close() error { return h.db.Close() }
 
 func (h *Hub) setting(key string) int64 {
+	return h.settingQ(h.db, key)
+}
+
+func (h *Hub) settingTx(tx *sql.Tx, key string) int64 {
+	return h.settingQ(tx, key)
+}
+
+type rowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func (h *Hub) settingQ(q rowQuerier, key string) int64 {
 	d, ok := h.defs[key]
 	if !ok {
 		panic("unknown setting " + key)
 	}
 	var v int64
-	if h.db.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&v) == nil && v >= d.Min && v <= d.Max {
+	if q.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&v) == nil && v >= d.Min && v <= d.Max {
 		return v
 	}
 	return d.Default
@@ -168,8 +268,13 @@ func hashToken(s string) []byte { x := sha256.Sum256([]byte(s)); return x[:] }
 
 // audit には本文やトークンを渡さない。
 func (h *Hub) audit(actor, action, target string, allowed bool, detail string) {
-	h.db.Exec(`INSERT INTO audit(at,actor_id,action,target,allowed,detail) VALUES(?,?,?,?,?,?)`,
-		h.now().Unix(), actor, action, target, allowed, detail)
+	now := h.now().Unix()
+	res, err := h.db.Exec(`INSERT INTO audit(at,actor_id,action,target,allowed,detail) VALUES(?,?,?,?,?,?)`,
+		now, actor, action, target, allowed, detail)
+	if err == nil {
+		seq, _ := res.LastInsertId()
+		h.publishAdminEvent(adminEvent{Seq: seq, At: rfc(now), ActorID: actor, Action: action, Target: target, Allowed: allowed, Detail: detail})
+	}
 }
 
 // NewBootstrapCode は最初のクライアントを登録する一回限りのコードを発行する。
@@ -213,6 +318,8 @@ func (h *Hub) Cleanup() {
 	h.db.Exec(`DELETE FROM calls WHERE state NOT IN('pending','claimed') AND updated_at<?`,
 		h.now().Add(-time.Duration(h.setting("history_retention_hours"))*time.Hour).Unix())
 	h.db.Exec(`DELETE FROM idempotency WHERE expires_at<?`, h.now().Unix())
+	h.db.Exec(`DELETE FROM call_urgency_usage WHERE at<?`, h.now().Unix()-h.defs["call_urgency_window_sec"].Max)
+	h.db.Exec(`DELETE FROM ai_token_usage WHERE at<?`, h.now().AddDate(0, 0, -7).Unix())
 	h.cleanupUploads()
 	h.sweepJobs()
 	old := h.now().Add(-time.Duration(h.setting("history_retention_hours")) * time.Hour).Unix()
@@ -220,8 +327,9 @@ func (h *Hub) Cleanup() {
 	h.db.Exec(`DELETE FROM ai_tasks WHERE state<>'running' AND created_at<?`, old)
 	h.db.Exec(`DELETE FROM approvals WHERE state<>'pending' AND expires_at<? AND coalesce(valid_until,0)<?`, old, h.now().Unix())
 	h.db.Exec(`DELETE FROM tokens WHERE type IN('oauth_access','oauth_refresh') AND expires_at<?`, h.now().Unix())
-	// 一度も許可されなかったOAuthクライアントは消す
-	h.db.Exec(`DELETE FROM oauth_clients WHERE principal_id IS NULL AND created_at<?`, old)
+	// 一度も許可されなかったOAuthクライアントは早めに消す(既定12時間)
+	dcrOld := h.now().Add(-time.Duration(h.setting("oauth_unused_client_hours")) * time.Hour).Unix()
+	h.db.Exec(`DELETE FROM oauth_clients WHERE principal_id IS NULL AND created_at<?`, dcrOld)
 	h.db.Exec(`DELETE FROM transfers WHERE job_id NOT IN(SELECT id FROM jobs)`)
 	h.cleanTransferFiles()
 	h.mu.Lock()
@@ -251,6 +359,31 @@ func (h *Hub) allowRate(key string) bool {
 		h.buckets[key] = b
 	}
 	b.tokens = min(burst, b.tokens+max(0, now.Sub(b.last).Seconds())*rate) // 時計が戻っても減らさない
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+func (h *Hub) allowDCRRate(ip string) bool {
+	perMin := float64(h.setting("oauth_register_per_min"))
+	rate := perMin / 60.0
+	burst := max(float64(2), perMin)
+	key := "dcr:" + ip
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
+	b := h.buckets[key]
+	if b == nil {
+		if len(h.buckets) > 65536 {
+			h.buckets = map[string]*bucket{}
+		}
+		b = &bucket{tokens: burst, last: now}
+		h.buckets[key] = b
+	}
+	b.tokens = min(burst, b.tokens+max(0, now.Sub(b.last).Seconds())*rate)
 	b.last = now
 	if b.tokens < 1 {
 		return false

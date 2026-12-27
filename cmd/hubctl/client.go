@@ -69,6 +69,14 @@ type apiError struct {
 }
 
 func (e *apiError) Error() string {
+	if e.Status == 401 {
+		switch e.Code {
+		case "signature_required":
+			return fmt.Sprintf("Hub側の署名拒否: %s (401 %s - チャレンジ期限切れ・鍵不一致・端末失効を確認)", e.Message, e.Code)
+		case "unauthorized":
+			return fmt.Sprintf("Hub側のトークン拒否: %s (401 %s - セッション期限切れ・失効を確認)", e.Message, e.Code)
+		}
+	}
 	if e.Code != "" {
 		return fmt.Sprintf("%s (%d %s)", e.Message, e.Status, e.Code)
 	}

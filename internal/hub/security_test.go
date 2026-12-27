@@ -83,7 +83,7 @@ func TestSnoozeAndMailLimits(t *testing.T) {
 	e.putGrants(a.ID, 1, `[{"permission":"call.create","effect":"allow"}]`)
 	id := e.want(201, "POST", "/api/v1/calls", aTok, `{"target_id":"`+b.ID+`","kind":"task"}`)["id"].(string)
 	claim := e.want(200, "POST", "/api/v1/calls/"+id+"/claim", bTok, `{}`)["claim_id"].(string)
-	far := e.clock.Add(2 * time.Hour).UTC().Format(time.RFC3339) // 期限(1時間)より先
+	far := e.clock.Add(time.Duration(e.h.setting("call_expire_normal_sec")+60) * time.Second).UTC().Format(time.RFC3339) // 既定TTLより先
 	e.want(400, "POST", "/api/v1/calls/"+id+"/snooze", bTok, `{"claim_id":"`+claim+`","not_before":"`+far+`"}`)
 	soon := e.clock.Add(10 * time.Minute).UTC().Format(time.RFC3339)
 	e.want(200, "POST", "/api/v1/calls/"+id+"/snooze", bTok, `{"claim_id":"`+claim+`","not_before":"`+soon+`"}`)

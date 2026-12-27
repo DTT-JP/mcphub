@@ -274,10 +274,13 @@ func TestOAuthCORSAndAI(t *testing.T) {
 	if code != 200 {
 		t.Fatal(code, next)
 	}
-	if code, _ := post(refresh); code != 400 {
-		t.Fatal("再利用できた")
+	if next["refresh_token"].(string) != tok["refresh_token"].(string) {
+		t.Fatal("リフレッシュトークンがローテーションされた")
 	}
-	e.want(401, "GET", "/api/v1/mail", next["access_token"].(string), "") // 再利用で全部失効
+	if code2, next2 := post(refresh); code2 != 200 || next2["refresh_token"].(string) != tok["refresh_token"].(string) {
+		t.Fatal("非ローテーションのリフレッシュに失敗", code2, next2)
+	}
+	e.want(200, "GET", "/api/v1/mail", next["access_token"].(string), "")
 
 	// 外部AI
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

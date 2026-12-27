@@ -36,8 +36,8 @@ import (
 const (
 	minPIN     = 6
 	iterations = 600_000
-	// Version はこの hubctl の版。Release のタグ v0.1.4 と合わせる。
-	Version = "0.1.4"
+	// Version はこの hubctl の版。Release のタグ v0.1.6 と合わせる。
+	Version = "0.1.6"
 )
 
 var (
@@ -108,7 +108,7 @@ func (s *state) unlock(pin string) (*ecdsa.PrivateKey, error) {
 	}
 	der, err := g.Open(nil, s.UserKey[:n], s.UserKey[n:], nil)
 	if err != nil {
-		return nil, errors.New("PINが違います")
+		return nil, errors.New("ローカルPIN不一致: PINが違います（Hub側の認証エラーではありません）")
 	}
 	k, err := x509.ParseECPrivateKey(der)
 	if err != nil {

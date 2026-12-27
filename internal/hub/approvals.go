@@ -65,24 +65,43 @@ func (h *Hub) sweepApprovals() {
 	h.db.Exec(`UPDATE approvals SET state='expired' WHERE state='pending' AND expires_at<=?`, now)
 }
 
-func (h *Hub) listApprovals(_ *http.Request, _ *session) (int, any, *apiError) {
+func (h *Hub) listApprovals(r *http.Request, s *session) (int, any, *apiError) {
 	h.sweepApprovals()
-	rows, err := h.db.Query(`SELECT id,requester_id,permission,summary,coalesce(device_id,''),coalesce(path,''),expires_at
-		FROM approvals WHERE state='pending' ORDER BY rowid LIMIT 200`)
+	stateFilter := r.URL.Query().Get("state")
+	var rows *sql.Rows
+	var err error
+	if stateFilter == "all" {
+		rows, err = h.db.Query(`SELECT id,requester_id,permission,summary,state,coalesce(device_id,''),coalesce(path,''),expires_at,coalesce(decided_by,''),coalesce(decided_at,0),coalesce(decision_reason,'')
+			FROM approvals ORDER BY rowid DESC LIMIT 200`)
+	} else if stateFilter == "pending" || stateFilter == "allowed" || stateFilter == "denied" || stateFilter == "expired" {
+		rows, err = h.db.Query(`SELECT id,requester_id,permission,summary,state,coalesce(device_id,''),coalesce(path,''),expires_at,coalesce(decided_by,''),coalesce(decided_at,0),coalesce(decision_reason,'')
+			FROM approvals WHERE state=? ORDER BY rowid DESC LIMIT 200`, stateFilter)
+	} else {
+		rows, err = h.db.Query(`SELECT id,requester_id,permission,summary,state,coalesce(device_id,''),coalesce(path,''),expires_at,coalesce(decided_by,''),coalesce(decided_at,0),coalesce(decision_reason,'')
+			FROM approvals WHERE state='pending' ORDER BY rowid LIMIT 200`)
+	}
 	if err != nil {
 		return 0, nil, errInternal
 	}
 	defer rows.Close()
 	items := []map[string]any{}
 	for rows.Next() {
-		var id, req, perm, summary, dev, path string
-		var exp int64
-		if rows.Scan(&id, &req, &perm, &summary, &dev, &path, &exp) != nil {
+		var id, req, perm, summary, state, dev, path, decidedBy, reason string
+		var exp, decidedAt int64
+		if rows.Scan(&id, &req, &perm, &summary, &state, &dev, &path, &exp, &decidedBy, &decidedAt, &reason) != nil {
 			return 0, nil, errInternal
 		}
-		items = append(items, map[string]any{"id": id, "requester_id": req, "permissions": strings.Split(perm, ","),
-			"summary": summary, "device_id": dev, "path": path, "expires_at": rfc(exp)})
+		m := map[string]any{"id": id, "requester_id": req, "permissions": strings.Split(perm, ","),
+			"summary": summary, "state": state, "device_id": dev, "path": path, "expires_at": rfc(exp),
+			"decided_by": decidedBy, "decision_reason": reason}
+		if decidedAt > 0 {
+			m["decided_at"] = rfc(decidedAt)
+		} else {
+			m["decided_at"] = ""
+		}
+		items = append(items, m)
 	}
+	h.audit(s.ID, "admin.approvals.list", stateFilter, true, "")
 	return 200, map[string]any{"items": items}, nil
 }
 
@@ -90,6 +109,7 @@ func (h *Hub) decideApproval(r *http.Request, s *session) (int, any, *apiError) 
 	var in struct {
 		Decision string
 		ValidFor *int64 `json:"valid_for_sec"`
+		Reason   string `json:"reason"`
 	}
 	if e := decode(r, &in); e != nil {
 		return 0, nil, e
@@ -123,7 +143,11 @@ func (h *Hub) decideApproval(r *http.Request, s *session) (int, any, *apiError) 
 			valid = h.now().Unix() + *in.ValidFor
 		}
 	}
-	res, err := h.db.Exec(`UPDATE approvals SET state=?,valid_until=? WHERE id=? AND state='pending'`, state, valid, id)
+	if len(in.Reason) > 500 {
+		return 0, nil, errBad
+	}
+	res, err := h.db.Exec(`UPDATE approvals SET state=?,valid_until=?,decided_by=?,decided_at=?,decision_reason=? WHERE id=? AND state='pending'`,
+		state, valid, s.ID, h.now().Unix(), in.Reason, id)
 	if err != nil {
 		return 0, nil, errInternal
 	}

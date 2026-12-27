@@ -45,7 +45,7 @@
     "max": 3600
   },
   "call_expire_sec": {
-    "default": 3600,
+    "default": 259200,
     "min": 60,
     "max": 604800
   },
@@ -160,9 +160,9 @@
     "max": 600
   },
   "oauth_client_max": {
-    "default": 100,
+    "default": 500,
     "min": 1,
-    "max": 1000
+    "max": 10000
   },
   "ai_file_max_bytes": {
     "default": 10485760,
@@ -258,5 +258,90 @@
     "default": 20,
     "min": 1,
     "max": 200
+  },
+  "call_expire_low_sec": {
+    "default": 604800,
+    "min": 60,
+    "max": 604800
+  },
+  "call_expire_normal_sec": {
+    "default": 86400,
+    "min": 60,
+    "max": 604800
+  },
+  "call_expire_high_sec": {
+    "default": 14400,
+    "min": 60,
+    "max": 604800
+  },
+  "call_expire_urgent_sec": {
+    "default": 3600,
+    "min": 60,
+    "max": 604800
+  },
+  "call_high_quota_per_window": {
+    "default": 10,
+    "min": 0,
+    "max": 1000
+  },
+  "call_urgent_quota_per_window": {
+    "default": 3,
+    "min": 0,
+    "max": 1000
+  },
+  "call_urgency_window_sec": {
+    "default": 86400,
+    "min": 60,
+    "max": 604800
+  },
+  "call_remind_before_sec": {
+    "default": 1800,
+    "min": 60,
+    "max": 86400
+  },
+  "board_title_max_chars": {
+    "default": 200,
+    "min": 1,
+    "max": 500
+  },
+  "board_body_max_bytes": {
+    "default": 65536,
+    "min": 1024,
+    "max": 1048576
+  },
+  "shared_text_max_bytes": {
+    "default": 1048576,
+    "min": 1024,
+    "max": 10485760
+  },
+  "ai_daily_token_budget": {
+    "default": 500000,
+    "min": 0,
+    "max": 100000000
+  },
+  "ai_models_cache_sec": {
+    "default": 3600,
+    "min": 60,
+    "max": 86400
+  },
+  "oauth_unused_client_hours": {
+    "default": 12,
+    "min": 1,
+    "max": 168
+  },
+  "oauth_register_per_min": {
+    "default": 10,
+    "min": 1,
+    "max": 120
+  },
+  "admin_events_max_total": {
+    "default": 16,
+    "min": 1,
+    "max": 128
+  },
+  "ai_reserve_tokens_per_task": {
+    "default": 8192,
+    "min": 256,
+    "max": 65536
   }
 }

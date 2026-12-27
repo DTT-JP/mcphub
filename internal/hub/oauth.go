@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -56,7 +57,16 @@ func loopback(u *url.URL) bool {
 	return u.Scheme == "http" && slices.Contains([]string{"localhost", "127.0.0.1", "::1"}, u.Hostname())
 }
 
+// Google カスタムアプリ向けの 6 リダイレクト URI パターン
+var googleRedirectRE = regexp.MustCompile(`^https://oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com/[ra]/[^\s#?]+$`)
+
 func validRedirect(s string) bool {
+	if strings.Contains(s, "..") {
+		return false
+	}
+	if googleRedirectRE.MatchString(s) {
+		return true
+	}
 	u, err := url.Parse(s)
 	return err == nil && u.Host != "" && u.Fragment == "" && u.User == nil && (u.Scheme == "https" || loopback(u))
 }
@@ -76,12 +86,16 @@ func (h *Hub) register(w http.ResponseWriter, r *http.Request) {
 	if h.limited(w, r) {
 		return
 	}
+	if !h.allowDCRRate(clientIP(r)) {
+		h.oauthError(w, 429, "too_many_requests")
+		return
+	}
 	var in struct {
 		Name      string   `json:"client_name"`
 		Redirects []string `json:"redirect_uris"`
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
-	if err != nil || json.Unmarshal(raw, &in) != nil || len(in.Redirects) == 0 || len(in.Redirects) > 10 || len(in.Name) > 200 ||
+	if err != nil || json.Unmarshal(raw, &in) != nil || len(in.Redirects) == 0 || len(in.Redirects) > 20 || len(in.Name) > 200 ||
 		slices.ContainsFunc(in.Redirects, func(s string) bool { return !validRedirect(s) }) {
 		h.oauthError(w, 400, "invalid_client_metadata")
 		return
@@ -89,7 +103,7 @@ func (h *Hub) register(w http.ResponseWriter, r *http.Request) {
 	id := randString(16)
 	list, _ := json.Marshal(in.Redirects)
 	res, err := h.db.Exec(`INSERT INTO oauth_clients(id,name,redirect_uris,created_at) SELECT ?,?,?,?
-		WHERE (SELECT count(*) FROM oauth_clients)<?`, id, in.Name, string(list), h.now().Unix(), h.setting("oauth_client_max"))
+		WHERE (SELECT count(*) FROM oauth_clients)<?`, id, displayName(in.Name), string(list), h.now().Unix(), h.setting("oauth_client_max"))
 	if err != nil {
 		h.oauthError(w, 500, "server_error")
 		return
@@ -148,7 +162,17 @@ func (h *Hub) authorizeRequest(w http.ResponseWriter, r *http.Request) {
 		h.oauthError(w, 500, "server_error")
 		return
 	}
-	http.Redirect(w, r, h.WebClientURL+"/oauth?request_id="+id, http.StatusFound)
+	base, err := url.Parse(h.WebClientURL)
+	if err != nil || base.Host == "" || base.User != nil || (base.Scheme != "https" && !loopback(base)) {
+		h.oauthError(w, 500, "server_error")
+		return
+	}
+	base.Path = strings.TrimRight(base.Path, "/") + "/oauth"
+	qOut := base.Query()
+	qOut.Set("request_id", id)
+	base.RawQuery = qOut.Encode()
+	base.Fragment = ""
+	http.Redirect(w, r, base.String(), http.StatusFound)
 }
 
 // validPKCE は S256 の challenge (32バイトの base64url、43文字) を見る。
@@ -177,11 +201,14 @@ func (h *Hub) oauthRequest(id string) (q oauthReq, name string, exp int64, e *ap
 	return q, name, exp, nil
 }
 
-func (h *Hub) getOAuthRequest(r *http.Request, _ *session) (int, any, *apiError) {
-	q, name, exp, e := h.oauthRequest(r.PathValue("id"))
+func (h *Hub) getOAuthRequest(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	q, name, exp, e := h.oauthRequest(id)
 	if e != nil {
+		h.audit(s.ID, "admin.oauth.request.read", id, false, "not_found")
 		return 0, nil, e
 	}
+	h.audit(s.ID, "admin.oauth.request.read", id, true, "")
 	return 200, map[string]any{"client_name": name, "client_id": q.Client, "redirect_uri": q.Redirect, "expires_at": rfc(exp)}, nil
 }
 
@@ -327,19 +354,33 @@ func (h *Hub) token(w http.ResponseWriter, r *http.Request) {
 	case "refresh_token":
 		var id string
 		var revoked bool
+		refreshIn := f.Get("refresh_token")
 		if h.db.QueryRow(`SELECT t.id,t.principal_id,t.revoked_at IS NOT NULL FROM tokens t JOIN principals p ON p.id=t.principal_id
 			WHERE t.hash=? AND t.type='oauth_refresh' AND t.client_id=? AND t.expires_at>? AND p.disabled=0`,
-			hashToken(f.Get("refresh_token")), client, now).Scan(&id, &principal, &revoked) != nil {
+			hashToken(refreshIn), client, now).Scan(&id, &principal, &revoked) != nil {
 			h.oauthError(w, 400, "invalid_grant")
 			return
 		}
-		if revoked { // 使い終わった更新トークンの再利用は漏えいとみなし、全部止める
-			h.db.Exec(`UPDATE tokens SET revoked_at=? WHERE client_id=? AND type IN('oauth_access','oauth_refresh') AND revoked_at IS NULL`, now, client)
+		if revoked {
 			h.audit(principal, "oauth.reuse", client, false, "")
 			h.oauthError(w, 400, "invalid_grant")
 			return
 		}
-		h.db.Exec(`UPDATE tokens SET revoked_at=? WHERE id=?`, now, id)
+		// ローテーションせず、同じリフレッシュトークンの有効期限だけを延長する
+		if _, err := h.db.Exec(`UPDATE tokens SET expires_at=? WHERE id=? AND revoked_at IS NULL`,
+			now+h.setting("oauth_refresh_sec"), id); err != nil {
+			h.oauthError(w, 500, "server_error")
+			return
+		}
+		access := randString(32)
+		if _, err := h.db.Exec(`INSERT INTO tokens(id,principal_id,hash,type,client_id,expires_at,created_at) VALUES(?,?,?,?,?,?,?)`,
+			randString(12), principal, hashToken(access), "oauth_access", client, now+h.setting("oauth_access_sec"), now); err != nil {
+			h.oauthError(w, 500, "server_error")
+			return
+		}
+		write(w, 200, map[string]any{"access_token": access, "token_type": "Bearer", "refresh_token": refreshIn,
+			"expires_in": h.setting("oauth_access_sec")})
+		return
 	default:
 		h.oauthError(w, 400, "unsupported_grant_type")
 		return
@@ -375,7 +416,7 @@ func (h *Hub) cors(next http.Handler) http.Handler {
 			head.Set("Access-Control-Expose-Headers", "ETag, Content-Range, Content-Disposition")
 			if r.Method == http.MethodOptions {
 				head.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE")
-				head.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Challenge, X-Client-Signature, X-User-Signature, If-Match, Idempotency-Key, Range, X-Poll-Secret")
+				head.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Challenge, X-Client-Signature, X-User-Signature, If-Match, Idempotency-Key, Range, X-Poll-Secret, Last-Event-ID, Cache-Control")
 				head.Set("Access-Control-Max-Age", "600")
 				w.WriteHeader(204)
 				return
@@ -383,4 +424,19 @@ func (h *Hub) cors(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+
+// OAuth 承認は適合する Web クライアント(web_client_url)必須。
+// Hub 内蔵の承認フォームは安全上の理由から提供せず、最低限の案内のみ返す。
+func (h *Hub) oauthApprovePage(w http.ResponseWriter, r *http.Request) {
+	if h.limited(w, r) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+	w.WriteHeader(403)
+	_, _ = io.WriteString(w, `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OAuth 承認 - MCP Hub</title><style>body{margin:0;padding:40px 20px;background:#FAFAFA;color:#1A1B1D;font-family:system-ui,-apple-system,sans-serif;line-height:1.6}main{max-width:460px;margin:0 auto;background:#F2F2F2;padding:24px}h1{margin:0 0 12px;font-size:17px;font-weight:600}p{margin:0;font-size:14px;color:#3F4247}</style></head><body><main><h1>Web クライアントでの承認が必要です</h1><p>安全のため、内蔵 HTML 承認フォームは無効化されています。管理者が hub.toml に適合する web_client_url を設定し、署名付き Web クライアントから承認してください。</p></main></body></html>`)
 }

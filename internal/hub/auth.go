@@ -132,6 +132,9 @@ func (h *Hub) newChallenge(r *http.Request, _ *session) (int, any, *apiError) {
 			delete(h.challenges, k)
 		}
 	}
+	if len(h.challenges) >= 65536 {
+		return 0, nil, fail(429, "rate_limited", "回数の上限を超えました")
+	}
 	h.challenges[c] = challenge{in.ClientID, now + h.setting("challenge_sec")}
 	return 200, map[string]any{"challenge": c}, nil
 }
@@ -251,7 +254,7 @@ func (h *Hub) bootstrap(r *http.Request, _ *session) (int, any, *apiError) {
 	return 201, map[string]any{"client_id": id}, nil
 }
 
-func (h *Hub) listClients(_ *http.Request, _ *session) (int, any, *apiError) {
+func (h *Hub) listClients(_ *http.Request, s *session) (int, any, *apiError) {
 	rows, err := h.db.Query(`SELECT id,name,created_at FROM clients WHERE revoked_at IS NULL ORDER BY rowid`)
 	if err != nil {
 		return 0, nil, errInternal
@@ -266,6 +269,7 @@ func (h *Hub) listClients(_ *http.Request, _ *session) (int, any, *apiError) {
 		}
 		items = append(items, map[string]any{"id": id, "name": name, "created_at": rfc(at)})
 	}
+	h.audit(s.ID, "admin.clients.list", "", true, "")
 	return 200, map[string]any{"items": items}, nil
 }
 

@@ -61,14 +61,14 @@ func TestCalls(t *testing.T) {
 	e.want(409, "POST", url+"cancel", aTok, `{}`)
 
 	id = e.want(201, "POST", "/api/v1/calls", aTok, create)["id"].(string)
-	e.clock = e.clock.Add(2 * time.Hour) // 期限切れ
+	e.clock = e.clock.Add(time.Duration(e.h.setting("call_expire_normal_sec")+60) * time.Second) // 期限切れ
 	e.want(409, "POST", "/api/v1/calls/"+id+"/claim", bTok, `{}`)
 
 	e.h.BoardID = "board"
 	e.want(404, "GET", "/board/wrong", "", "")
 	out := e.want(200, "GET", "/board/board", "", "")
 	item := out["items"].([]any)[0].(map[string]any)
-	if item["creator_id"] != nil || item["kind"] != nil || item["state"] == nil {
+	if item["creator_id"] != nil || item["kind"] == nil || item["state"] == nil {
 		t.Fatalf("公開ボードの項目: %v", item)
 	}
 	w := httptest.NewRecorder()
