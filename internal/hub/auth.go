@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"log"
 	"math/big"
 	"net/http"
 	"strings"
@@ -74,6 +75,7 @@ func signatureOK(r *http.Request, role, key, challenge string, body []byte) bool
 }
 
 // proof はチャレンジを1回だけ消費して署名を確認する。
+// 失敗の理由はクライアントには返さず (401 signature_required のまま)、サーバーのログにだけ出す。
 func (h *Hub) proof(r *http.Request, clientID string, needUser bool) *apiError {
 	bad := fail(401, "signature_required", "署名を確認できません")
 	body, e := readBody(r)
@@ -85,18 +87,38 @@ func (h *Hub) proof(r *http.Request, clientID string, needUser bool) *apiError {
 	got, ok := h.challenges[c]
 	delete(h.challenges, c)
 	h.mu.Unlock()
-	if !ok || got.clientID != clientID || got.expires <= h.now().Unix() {
+	switch {
+	case !ok:
+		logProofReject(r, clientID, "challenge_missing_or_expired")
+		return bad
+	case got.clientID != clientID:
+		logProofReject(r, clientID, "challenge_client_mismatch")
+		return bad
+	case got.expires <= h.now().Unix():
+		logProofReject(r, clientID, "challenge_expired")
 		return bad
 	}
 	var clientKey, userKey string
 	if h.db.QueryRow(`SELECT client_key,user_key FROM clients WHERE id=? AND revoked_at IS NULL`, clientID).
 		Scan(&clientKey, &userKey) != nil {
+		logProofReject(r, clientID, "client_not_found")
 		return bad
 	}
-	if !signatureOK(r, "client", clientKey, c, body) || (needUser && !signatureOK(r, "user", userKey, c, body)) {
+	if !signatureOK(r, "client", clientKey, c, body) {
+		logProofReject(r, clientID, "client_sig_invalid")
+		return bad
+	}
+	if needUser && !signatureOK(r, "user", userKey, c, body) {
+		logProofReject(r, clientID, "user_sig_invalid")
 		return bad
 	}
 	return nil
+}
+
+// logProofReject は署名確認に失敗した理由だけをサーバーログに1行で出す。
+// チャレンジの値・署名・鍵は出さない。クライアントIDと対象のリクエストだけを添える。
+func logProofReject(r *http.Request, clientID, reason string) {
+	log.Printf("auth: signature rejected reason=%s client=%s %s %s", reason, clientID, r.Method, r.URL.Path)
 }
 
 // checkOwner: 全リクエストにクライアント署名が必要。

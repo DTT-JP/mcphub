@@ -36,8 +36,15 @@ import (
 const (
 	minPIN     = 6
 	iterations = 600_000
-	// Version はこの hubctl の版。Release のタグ v0.1.6 と合わせる。
-	Version = "0.1.6"
+	// Version はこの hubctl の版。Release のタグ v0.1.7 と合わせる。
+	Version = "0.1.7"
+)
+
+const (
+	// maxRateRetries は 429 (回数制限) のときに送り直す上限。
+	maxRateRetries = 30
+	// rateRetryWait は 429 のあと送り直すまでの待ち時間。
+	rateRetryWait = time.Second
 )
 
 var (
@@ -149,30 +156,31 @@ func public(k *ecdsa.PrivateKey) string {
 }
 
 // send は user が nil でなければ本人鍵の署名も付ける。challenge が空なら署名しない。
-// 429 (回数制限) はチャレンジを使う前に返るので、同じ署名で送り直せる。
+// 使い捨てでないチャレンジ (登録の RegisterChallenge や空) 専用。429 (回数制限) のときは待って送り直す。
+// 使い捨てのチャレンジで署名する呼び出し (callFull / login) は sendE を直接使うこと。
 func (s *state) send(method, uri string, body []byte, challenge string, client, user *ecdsa.PrivateKey, headers ...string) (int, []byte) {
-	code, b, _, err := s.sendE(method, uri, body, challenge, client, user, headers...)
-	if err != nil {
-		log.Fatal(err)
+	for try := 0; ; try++ {
+		code, b, _, err := s.sendE(method, uri, body, challenge, client, user, headers...)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if code != 429 || try >= maxRateRetries {
+			return code, b
+		}
+		time.Sleep(rateRetryWait)
 	}
-	return code, b
 }
 
+// sendE は1回だけ送る。署名に使うチャレンジはサーバーが proof() の中で消費するので、
+// 429 が返ったあとに同じチャレンジで送り直すと 401 signature_required になる。
+// 再送するときは呼び出し側が challengeE() で新しいチャレンジを取り、署名し直すこと。
 func (s *state) sendE(method, uri string, body []byte, challenge string, client, user *ecdsa.PrivateKey, headers ...string) (int, []byte, string, error) {
-	for try := 0; ; try++ {
-		code, b, etag, err := s.sendOnce(method, uri, body, challenge, client, user, headers...)
-		if err != nil {
-			return 0, nil, "", err
-		}
-		if code != 429 || try == 30 {
-			return code, b, etag, nil
-		}
-		time.Sleep(time.Second)
-	}
+	return s.sendOnce(method, uri, body, challenge, client, user, headers...)
 }
 
 func (s *state) sendOnce(method, uri string, body []byte, challenge string, client, user *ecdsa.PrivateKey, headers ...string) (int, []byte, string, error) {
-	req, err := http.NewRequest(method, s.URL+uri, bytes.NewReader(body))
+	// URL の末尾に / があっても //api/... にならないようにする (古い client.json 対策)。
+	req, err := http.NewRequest(method, strings.TrimRight(s.URL, "/")+uri, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, "", err
 	}
@@ -213,11 +221,21 @@ func (s *state) sendOnce(method, uri string, body []byte, challenge string, clie
 	return res.StatusCode, b, etag, nil
 }
 
+// challengeE は新しいチャレンジを取る。署名のない呼び出しなので、429 なら待って送り直す。
 func (s *state) challengeE() (string, error) {
 	body := must(json.Marshal(map[string]string{"client_id": s.ClientID}))
-	code, b, _, err := s.sendE("POST", "/api/v1/auth/challenge", body, "", nil, nil)
-	if err != nil {
-		return "", err
+	var code int
+	var b []byte
+	for try := 0; ; try++ {
+		var err error
+		code, b, _, err = s.sendE("POST", "/api/v1/auth/challenge", body, "", nil, nil)
+		if err != nil {
+			return "", err
+		}
+		if code != 429 || try >= maxRateRetries {
+			break
+		}
+		time.Sleep(rateRetryWait)
 	}
 	var out struct{ Challenge string }
 	if code != 200 || json.Unmarshal(b, &out) != nil {
@@ -240,22 +258,29 @@ func (s *state) login() error {
 	if err != nil {
 		return err
 	}
-	ch, err := s.challengeE()
-	if err != nil {
-		return err
-	}
 	body := must(json.Marshal(map[string]string{"client_id": s.ClientID}))
-	code, b, _, err := s.sendE("POST", "/api/v1/auth/login", body, ch, s.clientKey(), user)
-	if err != nil {
-		return err
+	for try := 0; ; try++ {
+		ch, err := s.challengeE()
+		if err != nil {
+			return err
+		}
+		code, b, _, err := s.sendE("POST", "/api/v1/auth/login", body, ch, s.clientKey(), user)
+		if err != nil {
+			return err
+		}
+		// 429 の再送も新しいチャレンジで行う。
+		if code == 429 && try < maxRateRetries {
+			time.Sleep(rateRetryWait)
+			continue
+		}
+		var out struct{ Token string }
+		if code != 200 || json.Unmarshal(b, &out) != nil {
+			return fmt.Errorf("ログイン失敗: %s", apiErrSummary(code, b))
+		}
+		s.Token = out.Token
+		s.save()
+		return nil
 	}
-	var out struct{ Token string }
-	if code != 200 || json.Unmarshal(b, &out) != nil {
-		return fmt.Errorf("ログイン失敗: %s", apiErrSummary(code, b))
-	}
-	s.Token = out.Token
-	s.save()
-	return nil
 }
 
 // call はログインと本人確認を必要なときだけ行う。失敗したら log.Fatal。
@@ -268,13 +293,16 @@ func (s *state) call(method, uri string, body []byte, headers []string) (int, []
 }
 
 // callFull は call のエラーを返す版。応答の ETag も返す。
+// チャレンジは毎回新しく取る。403 reauth_required のあとの本人確認 (reauth) にも
+// 新しいチャレンジを使う (403 を返したリクエストで前のチャレンジは使い切られている)。
 func (s *state) callFull(method, uri string, body []byte, headers []string) (int, []byte, string, error) {
 	if s.Token == "" {
 		if err := s.login(); err != nil {
 			return 0, nil, "", err
 		}
 	}
-	for try := 0; ; try++ {
+	relogged, reauthed := false, false
+	for rateTries := 0; ; {
 		var user *ecdsa.PrivateKey
 		if method != "GET" {
 			k, err := s.userKeyE()
@@ -292,25 +320,50 @@ func (s *state) callFull(method, uri string, body []byte, headers []string) (int
 			return 0, nil, "", err
 		}
 		switch {
-		case try == 0 && code == 401:
+		case code == 429 && rateTries < maxRateRetries:
+			// 回数制限は署名を確かめる前に返ることも、チャレンジを使い切ったあとに返ることもある。
+			// どちらでも新しいチャレンジを取って送り直す。
+			rateTries++
+			time.Sleep(rateRetryWait)
+		case code == 401 && !relogged:
+			relogged = true
 			if err := s.login(); err != nil {
 				return 0, nil, "", err
 			}
-		case try == 0 && code == 403 && bytes.Contains(b, []byte("reauth_required")):
-			u, err := s.userKeyE()
-			if err != nil {
+		case code == 403 && !reauthed && bytes.Contains(b, []byte("reauth_required")):
+			reauthed = true
+			if err := s.reauth(); err != nil {
 				return 0, nil, "", err
-			}
-			c, r, _, err := s.sendE("POST", "/api/v1/auth/reauth", nil, ch, s.clientKey(), u)
-			if err != nil {
-				return 0, nil, "", err
-			}
-			if c != 200 {
-				return 0, nil, "", fmt.Errorf("本人確認に失敗: %s", apiErrSummary(c, r))
 			}
 		default:
 			return code, b, etag, nil
 		}
+	}
+}
+
+// reauth は本人確認 (POST /api/v1/auth/reauth) を新しいチャレンジで行う。
+func (s *state) reauth() error {
+	u, err := s.userKeyE()
+	if err != nil {
+		return err
+	}
+	for try := 0; ; try++ {
+		ch, err := s.challengeE()
+		if err != nil {
+			return err
+		}
+		c, r, _, err := s.sendE("POST", "/api/v1/auth/reauth", nil, ch, s.clientKey(), u)
+		if err != nil {
+			return err
+		}
+		if c == 429 && try < maxRateRetries {
+			time.Sleep(rateRetryWait)
+			continue
+		}
+		if c != 200 {
+			return fmt.Errorf("本人確認に失敗: %s", apiErrSummary(c, r))
+		}
+		return nil
 	}
 }
 

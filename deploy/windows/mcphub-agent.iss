@@ -24,7 +24,7 @@
 ;   install.ps1 / uninstall.ps1 / pair.ps1 / update.ps1 … このスクリプトと同じフォルダ
 
 #ifndef AppVersion
-  #define AppVersion "0.1.6"
+  #define AppVersion "0.1.7"
 #endif
 #ifndef OutDir
   #define OutDir "..\..\dist\installer"
@@ -87,6 +87,13 @@ Name: "{group}\MCP Hub Agent を更新"; Filename: "powershell.exe"; Parameters:
 Name: "{group}\MCP Hub Agent をアンインストール"; Filename: "{uninstallexe}"
 
 [Run]
+; install.ps1 (postinstall なし) は Setup と同じ管理者の資格情報で実行される。
+; 一方、postinstall 付きの Run 行は Inno Setup の仕様で既定が runasoriginaluser
+; (Setup を起動した元の非昇格ユーザー) になる。hardacl タスクはインストール先を
+; 「管理者と SYSTEM だけ」に絞るので、非昇格のままだと mcphub-agent.exe を起動できず
+; Windows のエラーコード 5 (ERROR_ACCESS_DENIED) になる。
+; ペアリング画面も config.json / token.dat をインストール先に書くため管理者権限が必要。
+; そのため runascurrentuser を付けて、Setup (管理者) と同じ資格情報で起動する。
 Filename: "powershell.exe"; \
   Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install.ps1"" -Dir ""{app}"" -SkipCopy{code:GetInstallFlags}"; \
   StatusMsg: "常駐の設定 (ACL・タスクスケジューラ) を登録しています..."; \
@@ -95,7 +102,7 @@ Filename: "powershell.exe"; \
 Filename: "{app}\{#MyAppExeName}"; \
   Parameters: "-pair ""{code:GetHubUrl}"" -name ""{code:GetDeviceName}"" -dir ""{app}"""; \
   Description: "端末の登録 (ペアリング) を今すぐ始める — 承認用のコードが画面に表示されます"; \
-  Flags: postinstall nowait skipifsilent; \
+  Flags: postinstall nowait skipifsilent runascurrentuser; \
   Check: ShouldPair
 
 [UninstallRun]
