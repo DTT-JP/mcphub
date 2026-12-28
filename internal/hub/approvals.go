@@ -83,15 +83,24 @@ func (h *Hub) requestApproval(requester string, p pending) (string, error) {
 	}
 	h.audit(requester, "approval.request", id, true, p.Permission)
 	h.recordActivity("approval", requester, p.Device, "承認待ち: "+summary, "approval", id, risk == "high" || risk == "critical", "approval_pending_"+risk)
+	h.publishBadges()
 	return id, nil
 }
 
 // sweepApprovals は期限切れの承認待ちと、その仕事を閉じる。
-func (h *Hub) sweepApprovals() {
+// 状態が変化したときは SSE の badges を push する。
+func (h *Hub) sweepApprovals() bool {
 	now := h.now().Unix()
-	h.db.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE state='awaiting_approval'
+	r1, _ := h.db.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE state='awaiting_approval'
 		AND id IN(SELECT job_id FROM approvals WHERE state='pending' AND expires_at<=?)`, now, now)
-	h.db.Exec(`UPDATE approvals SET state='expired' WHERE state='pending' AND expires_at<=?`, now)
+	r2, _ := h.db.Exec(`UPDATE approvals SET state='expired' WHERE state='pending' AND expires_at<=?`, now)
+	n1, _ := r1.RowsAffected()
+	n2, _ := r2.RowsAffected()
+	if n1 > 0 || n2 > 0 {
+		h.publishBadges()
+		return true
+	}
+	return false
 }
 
 func (h *Hub) listApprovals(r *http.Request, s *session) (int, any, *apiError) {
@@ -132,41 +141,10 @@ func (h *Hub) listApprovals(r *http.Request, s *session) (int, any, *apiError) {
 		where = append(where, `(summary LIKE ? ESCAPE '\' OR coalesce(reason,'') LIKE ? ESCAPE '\' OR permission LIKE ? ESCAPE '\')`)
 		args = append(args, like, like, like)
 	}
-	args = append(args, p.Limit+1)
-	rows, err := h.db.Query(`SELECT rowid,id,requester_id,permission,summary,state,coalesce(device_id,''),coalesce(path,''),expires_at,coalesce(decided_by,''),coalesce(decided_at,0),coalesce(decision_reason,''),coalesce(reason,''),coalesce(risk,'medium')
-		FROM approvals WHERE `+strings.Join(where, " AND ")+` ORDER BY `+p.orderSQL("rowid")+` LIMIT ?`, args...)
+	items, seqs, err := h.queryApprovalItems(strings.Join(where, " AND "), p.orderSQL("rowid"), p.Limit+1, args...)
 	if err != nil {
 		return 0, nil, errInternal
 	}
-	defer rows.Close()
-	items := []map[string]any{}
-	seqs := []int64{}
-	for rows.Next() {
-		var rid int64
-		var id, req, perm, summary, state, dev, path, decidedBy, decReason, reason, risk string
-		var exp, decidedAt int64
-		if rows.Scan(&rid, &id, &req, &perm, &summary, &state, &dev, &path, &exp, &decidedBy, &decidedAt, &decReason, &reason, &risk) != nil {
-			return 0, nil, errInternal
-		}
-		m := map[string]any{
-			"cursor": encodeCursor(rid),
-			"id": id, "requester_id": req, "permissions": strings.Split(perm, ","),
-			"summary": summary, "reason": reason, "risk": risk,
-			"state": state, "device_id": dev, "path": path, "expires_at": rfc(exp),
-			"decided_by": decidedBy, "decision_reason": decReason,
-		}
-		if decidedAt > 0 {
-			m["decided_at"] = rfc(decidedAt)
-		} else {
-			m["decided_at"] = ""
-		}
-		items = append(items, m)
-		seqs = append(seqs, rid)
-	}
-	if rows.Err() != nil {
-		return 0, nil, errInternal
-	}
-	rows.Close()
 	hasMore := len(items) > p.Limit
 	if hasMore {
 		items = items[:p.Limit]
@@ -183,6 +161,158 @@ func (h *Hub) listApprovals(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	h.audit(s.ID, "admin.approvals.list", stateFilter, true, "")
 	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
+}
+
+// queryApprovalItems は承認一覧・単体取得・ダッシュボード共通の取得+enrichment (H4)。
+func (h *Hub) queryApprovalItems(where, orderBy string, limit int, args ...any) ([]map[string]any, []int64, error) {
+	qargs := append(append([]any{}, args...), limit)
+	rows, err := h.db.Query(`SELECT rowid,id,requester_id,permission,summary,state,coalesce(device_id,''),coalesce(path,''),expires_at,
+		coalesce(decided_by,''),coalesce(decided_at,0),coalesce(decision_reason,''),coalesce(reason,''),coalesce(risk,'medium'),
+		coalesce(job_id,''),coalesce(file_id,''),coalesce(valid_until,0)
+		FROM approvals WHERE `+where+` ORDER BY `+orderBy+` LIMIT ?`, qargs...)
+	if err != nil {
+		return nil, nil, err
+	}
+	items := []map[string]any{}
+	seqs := []int64{}
+	for rows.Next() {
+		var rid int64
+		var id, req, perm, summary, state, dev, path, decidedBy, decReason, reason, risk, jobID, fileID string
+		var exp, decidedAt, validUntil int64
+		if rows.Scan(&rid, &id, &req, &perm, &summary, &state, &dev, &path, &exp, &decidedBy, &decidedAt, &decReason, &reason, &risk, &jobID, &fileID, &validUntil) != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		m := map[string]any{
+			"cursor": encodeCursor(rid),
+			"id":     id, "requester_id": req, "permissions": strings.Split(perm, ","),
+			"summary": summary, "reason": reason, "risk": risk,
+			"state": state, "device_id": dev, "path": path, "expires_at": rfc(exp),
+			"decided_by": decidedBy, "decision_reason": decReason,
+			"job_id": jobID, "file_id": fileID,
+		}
+		if decidedAt > 0 {
+			m["decided_at"] = rfc(decidedAt)
+		} else {
+			m["decided_at"] = ""
+		}
+		if validUntil > 0 {
+			m["valid_until"] = rfc(validUntil)
+		}
+		items = append(items, m)
+		seqs = append(seqs, rid)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	h.enrichApprovalItems(items)
+	return items, seqs, nil
+}
+
+// enrichApprovalItems は requester_name / device_name / file_name / decided_by_name と、
+// 紐づくジョブのコマンド・入力アクションのプレビュー (command / payload_summary / action_detail) を付ける。
+func (h *Hub) enrichApprovalItems(items []map[string]any) {
+	if len(items) == 0 {
+		return
+	}
+	var pids, fileIDs, jobIDs []string
+	for _, it := range items {
+		for _, k := range []string{"requester_id", "device_id", "decided_by"} {
+			if v, _ := it[k].(string); v != "" {
+				pids = append(pids, v)
+			}
+		}
+		if v, _ := it["file_id"].(string); v != "" {
+			fileIDs = append(fileIDs, v)
+		}
+		if v, _ := it["job_id"].(string); v != "" {
+			jobIDs = append(jobIDs, v)
+		}
+	}
+	names := batchPrincipalNames(h, pids)
+	fileNames := map[string]string{}
+	if ids := uniqueNonEmpty(fileIDs); len(ids) > 0 {
+		rows, err := h.db.Query(`SELECT id,name FROM files WHERE id IN(`+placeholders(len(ids))+`)`, stringArgs(ids)...)
+		if err == nil {
+			for rows.Next() {
+				var id, name string
+				if rows.Scan(&id, &name) == nil {
+					fileNames[id] = name
+				}
+			}
+			rows.Close()
+		}
+	}
+	type jobInfo struct {
+		kind, args string
+	}
+	jobs := map[string]jobInfo{}
+	if ids := uniqueNonEmpty(jobIDs); len(ids) > 0 {
+		rows, err := h.db.Query(`SELECT id,kind,args FROM jobs WHERE id IN(`+placeholders(len(ids))+`)`, stringArgs(ids)...)
+		if err == nil {
+			for rows.Next() {
+				var id, kind, args string
+				if rows.Scan(&id, &kind, &args) == nil {
+					jobs[id] = jobInfo{kind, args}
+				}
+			}
+			rows.Close()
+		}
+	}
+	for _, it := range items {
+		if v, _ := it["requester_id"].(string); v != "" {
+			if n := names[v]; n != "" {
+				it["requester_name"] = n
+			}
+		}
+		if v, _ := it["device_id"].(string); v != "" {
+			if n := names[v]; n != "" {
+				it["device_name"] = n
+			}
+		}
+		if v, _ := it["decided_by"].(string); v != "" {
+			if n := names[v]; n != "" {
+				it["decided_by_name"] = n
+			}
+		}
+		if v, _ := it["file_id"].(string); v != "" {
+			if n := fileNames[v]; n != "" {
+				it["file_name"] = n
+			}
+		}
+		if jid, _ := it["job_id"].(string); jid != "" {
+			if ji, ok := jobs[jid]; ok {
+				cmd, summary, detail := describeJobPayload(ji.kind, ji.args)
+				if cmd != "" {
+					it["command"] = cmd
+				}
+				if summary != "" {
+					it["payload_summary"] = summary
+				}
+				if detail != nil {
+					it["action_detail"] = detail
+				}
+			}
+		}
+	}
+}
+
+// adminGetApproval は単体取得 GET /api/admin/approvals/{id} (H5)。
+func (h *Hub) adminGetApproval(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	h.sweepApprovals()
+	items, _, err := h.queryApprovalItems("id=?", "rowid ASC", 1, id)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	if len(items) == 0 {
+		h.audit(s.ID, "admin.approvals.read", id, false, "not_found")
+		return 0, nil, errNotFound
+	}
+	h.audit(s.ID, "admin.approvals.read", id, true, "")
+	return 200, items[0], nil
 }
 
 func (h *Hub) decideApproval(r *http.Request, s *session) (int, any, *apiError) {
@@ -237,6 +367,7 @@ func (h *Hub) decideApproval(r *http.Request, s *session) (int, any, *apiError) 
 	if job.String != "" {
 		h.db.Exec(`UPDATE jobs SET state=?,updated_at=? WHERE id=? AND state='awaiting_approval'`, jobState, h.now().Unix(), job.String)
 		h.emit(resJobsPfx+job.String, requester)
+		h.publishJobEvent(job.String)
 		h.signal()
 	}
 	if file.String != "" && in.Decision == "allow" {
@@ -247,5 +378,6 @@ func (h *Hub) decideApproval(r *http.Request, s *session) (int, any, *apiError) 
 	}
 	h.audit(s.ID, "approval."+in.Decision, id, true, "")
 	h.recordActivity("approval", s.ID, requester, "承認"+map[string]string{"allow": "許可", "deny": "拒否"}[in.Decision]+": "+id, "approval", id, in.Decision == "deny", map[string]string{"deny": "approval_denied"}[in.Decision])
+	h.publishBadges()
 	return 204, nil, nil
 }

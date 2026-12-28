@@ -2,9 +2,11 @@
 package hub
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -74,11 +76,13 @@ func (h *Hub) sweepJobs() {
 		h.db.Exec(`UPDATE jobs SET state='cancelled',args='{}',updated_at=? WHERE id=? AND state='queued'`, now, p.id)
 		h.onTerminalTransfer(p.id)
 		h.emit(resJobsPfx+p.id, p.requester)
+		h.publishJobEvent(p.id)
 	}
 	for _, p := range collect(`SELECT id,requester_id FROM jobs WHERE state='running' AND deadline<=?`, now) {
 		h.db.Exec(`UPDATE jobs SET state='unknown',updated_at=? WHERE id=? AND state='running'`, now, p.id)
 		h.onTerminalTransfer(p.id)
 		h.emit(resJobsPfx+p.id, p.requester)
+		h.publishJobEvent(p.id)
 	}
 	h.db.Exec(`UPDATE jobs SET args='{}' WHERE state='cancelled' AND args<>'{}'`)
 }
@@ -89,8 +93,37 @@ func (h *Hub) submit(s *session, device, kind, summary string, args map[string]a
 }
 
 func (h *Hub) submitWithReason(s *session, device, kind, summary, reason string, args map[string]any, timeout int64, access ...Access) (id, state, approval string, e *apiError) {
+	return h.submitOpts(s, device, kind, summary, reason, args, timeout, false, access...)
+}
+
+// evaluateQuiet は記録なしで権限を判定する (ライブ画面監視用)。判定内容は evaluate と同じ。
+func (h *Hub) evaluateQuiet(p Principal, list ...Access) (ok bool, needApproval bool) {
+	for _, a := range list {
+		switch h.decide(p, a) {
+		case Deny:
+			return false, false
+		case NeedApproval:
+			needApproval = true
+		}
+	}
+	return true, needApproval
+}
+
+// submitOpts は quiet=true のとき、権限判定・停止・オンライン確認は同じまま、
+// 監査ログ・アクティビティ記録を省き、承認待ちは作らず承認必須エラーにする (ライブ画面監視用)。
+func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args map[string]any, timeout int64, quiet bool, access ...Access) (id, state, approval string, e *apiError) {
 	h.sweepJobs()
-	ok, need := h.evaluate(s.Principal, "", true, access...)
+	var ok bool
+	var need []string
+	if quiet {
+		var needApproval bool
+		ok, needApproval = h.evaluateQuiet(s.Principal, access...)
+		if ok && needApproval {
+			return "", "", "", fail(403, "approval_required", "ライブ表示には承認なしで許可された権限が必要です")
+		}
+	} else {
+		ok, need = h.evaluate(s.Principal, "", true, access...)
+	}
 	if !ok {
 		for _, a := range access {
 			if h.isStopped(s.Principal, a) {
@@ -123,27 +156,34 @@ func (h *Hub) submitWithReason(s *session, device, kind, summary, reason string,
 	if err != nil {
 		return "", "", "", errInternal
 	}
-	h.audit(s.ID, "job."+kind, id, true, "") // コマンドや入力文字は残さない
-	switch kind {
-	case "command":
-		isAdmin := false
-		for _, a := range access {
-			if a.Permission == "cmd.admin" {
-				isAdmin = true
+	if !quiet {
+		h.audit(s.ID, "job."+kind, id, true, "") // コマンドや入力文字は残さない
+		switch kind {
+		case "command":
+			isAdmin := false
+			for _, a := range access {
+				if a.Permission == "cmd.admin" {
+					isAdmin = true
+				}
 			}
+			h.recordActivity("cmd", s.ID, device, excerptText(summary, 100), "job", id, isAdmin, map[bool]string{true: "admin_command", false: ""}[isAdmin])
+		case "input", "window_state":
+			h.recordActivity("input", s.ID, device, excerptText(summary, 100), "job", id, false, "")
 		}
-		h.recordActivity("cmd", s.ID, device, excerptText(summary, 100), "job", id, isAdmin, map[bool]string{true: "admin_command", false: ""}[isAdmin])
-	case "input", "window_state":
-		h.recordActivity("input", s.ID, device, excerptText(summary, 100), "job", id, false, "")
 	}
+	h.publishJobEvent(id)
 	h.signal()
 	return id, state, approval, nil
 }
 
 // run はすぐ終わる操作を待って、エージェントの結果(JSON)をそのまま返す。
 func (h *Hub) run(r *http.Request, s *session, device, kind, summary string, args map[string]any, access Access) (int, any, *apiError) {
+	return h.runOpts(r, s, device, kind, summary, args, access, false)
+}
+
+func (h *Hub) runOpts(r *http.Request, s *session, device, kind, summary string, args map[string]any, access Access, quiet bool) (int, any, *apiError) {
 	wait := h.setting("agent_request_timeout_sec")
-	id, state, approval, e := h.submit(s, device, kind, summary, args, wait, access)
+	id, state, approval, e := h.submitOpts(s, device, kind, summary, "", args, wait, quiet, access)
 	if e != nil {
 		return 0, nil, e
 	}
@@ -220,19 +260,94 @@ func (h *Hub) listWindows(r *http.Request, s *session) (int, any, *apiError) {
 }
 
 func (h *Hub) screenshot(r *http.Request, s *session) (int, any, *apiError) {
-	dev, e := h.visibleDevice(r, s)
+	// v0.2.1: ライブ画面監視 (query ?live=1 / body {"live":true})。
+	// 管理者セッションのときだけ有効で、per-frame の screen_logs 画像保存と監査ログを省き、
+	// 監査は live_screenshot_audit_sec 秒ごとに1回だけ記録する。権限・停止・署名確認は通常と同一。
+	live := false
+	if v, present, ok := parseOptionalBool(r.URL.Query().Get("live")); ok && present && v {
+		live = true
+	}
+	body, e := readBody(r)
+	if e != nil {
+		return 0, nil, e
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		var in struct {
+			Live bool `json:"live"`
+		}
+		d := json.NewDecoder(bytes.NewReader(body))
+		d.DisallowUnknownFields()
+		if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
+			return 0, nil, errBad
+		}
+		if in.Live {
+			live = true
+		}
+	}
+	honorLive := live && s.Kind == "admin" && s.Type == "session"
+	var dev string
+	if honorLive {
+		dev, e = h.visibleDeviceQuiet(r, s)
+	} else {
+		dev, e = h.visibleDevice(r, s)
+	}
 	if e != nil {
 		return 0, nil, e
 	}
 	winID := r.PathValue("window_id")
-	code, body, ae := h.run(r, s, dev, "screenshot", "ウィンドウの撮影", map[string]any{"window_id": winID},
+	if honorLive {
+		code, res, ae := h.runOpts(r, s, dev, "screenshot", "ウィンドウの撮影 (ライブ)", map[string]any{"window_id": winID},
+			Access{Permission: "screen.view", DeviceID: dev}, true)
+		if code == 200 {
+			h.auditLiveScreenshot(s, dev, winID)
+		}
+		return code, res, ae
+	}
+	code, bodyOut, ae := h.run(r, s, dev, "screenshot", "ウィンドウの撮影", map[string]any{"window_id": winID},
 		Access{Permission: "screen.view", DeviceID: dev})
 	if code == 200 {
-		if raw, ok := body.(json.RawMessage); ok {
+		if raw, ok := bodyOut.(json.RawMessage); ok {
 			h.recordScreenshotLog(s, dev, winID, raw)
 		}
 	}
-	return code, body, ae
+	return code, bodyOut, ae
+}
+
+// visibleDeviceQuiet は visibleDevice と同じ可視性判定を、監査ログを書かずに行う (ライブ用)。
+func (h *Hub) visibleDeviceQuiet(r *http.Request, s *session) (string, *apiError) {
+	id := r.PathValue("id")
+	var kind string
+	if h.db.QueryRow(`SELECT kind FROM principals WHERE id=?`, id).Scan(&kind) != nil || kind != "device" ||
+		h.decide(s.Principal, Access{Permission: "device.view", DeviceID: id}) != Allow {
+		return "", errNotFound
+	}
+	return id, nil
+}
+
+// auditLiveScreenshot はライブ監視の監査記録を live_screenshot_audit_sec 秒 (既定30秒) ごとに間引く。
+// 最初の1回は必ず記録し、毎フレームの監査ログ肥大を防ぐ。
+func (h *Hub) auditLiveScreenshot(s *session, dev, winID string) {
+	sec := h.setting("live_screenshot_audit_sec")
+	if sec <= 0 {
+		sec = 30
+	}
+	now := h.now().Unix()
+	key := s.ID + "|" + dev + "|" + winID
+	h.liveAuditMu.Lock()
+	if last, ok := h.liveAuditAt[key]; ok && now-last < sec {
+		h.liveAuditMu.Unlock()
+		return
+	}
+	if len(h.liveAuditAt) > 4096 {
+		for k, v := range h.liveAuditAt {
+			if now-v >= sec {
+				delete(h.liveAuditAt, k)
+			}
+		}
+	}
+	h.liveAuditAt[key] = now
+	h.liveAuditMu.Unlock()
+	h.audit(s.ID, "screenshot.live", dev, true, "window="+winID)
 }
 
 func (h *Hub) windowOp(kind string, actions []string) handler {
@@ -297,7 +412,7 @@ func (h *Hub) windowOp(kind string, actions []string) handler {
 		}
 		if kind == "input" {
 			capID, _ := in["capture_id"].(string)
-			h.recordScreenActionLog(s, dev, r.PathValue("window_id"), capID, action)
+			h.recordScreenActionLogDetail(s, dev, r.PathValue("window_id"), capID, action, id, in)
 		}
 		if state == "awaiting_approval" {
 			return 202, map[string]any{"job_id": id, "approval_id": approval, "state": state}, nil
@@ -508,6 +623,8 @@ func (h *Hub) cancelJob(r *http.Request, s *session) (int, any, *apiError) {
 	h.emit(resJobsPfx+id, requester)
 	h.signal()
 	h.audit(s.ID, "job.cancel", id, true, "")
+	h.publishJobEvent(id)
+	h.publishBadges()
 	return 202, map[string]any{"job_id": id}, nil
 }
 
@@ -582,6 +699,7 @@ func (h *Hub) dispatch(device string) (jobs []map[string]any, cancel []string) {
 			h.db.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE id=?`, now, q.id)
 			h.onTerminalTransfer(q.id)
 			h.emit(resJobsPfx+q.id, q.requester)
+			h.publishJobEvent(q.id)
 		case q.state == "queued":
 			// 本文(書き込むファイルや入力文字)は渡したら消す
 			kept, _ := json.Marshal(jobArgs{Access: a.Access, Timeout: a.Timeout})
@@ -697,6 +815,7 @@ func (h *Hub) jobEvent(r *http.Request, s *session) (int, any, *apiError) {
 			h.onTerminalTransfer(id)
 		}
 		h.emit(resJobsPfx+id, requester)
+		h.publishJobEvent(id)
 	}
 	h.signal()
 	return 204, nil, nil

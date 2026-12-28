@@ -43,7 +43,7 @@ CREATE INDEX IF NOT EXISTS activity_at ON activity(at,seq);
 CREATE INDEX IF NOT EXISTS activity_kind ON activity(kind,seq);
 CREATE INDEX IF NOT EXISTS activity_ai ON activity(ai_to_ai,seq);
 CREATE INDEX IF NOT EXISTS activity_flagged ON activity(flagged,reviewed,seq);
-CREATE TABLE IF NOT EXISTS screen_logs(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL, actor_id TEXT NOT NULL DEFAULT '', actor_kind TEXT NOT NULL DEFAULT '', device_id TEXT NOT NULL DEFAULT '', window_id TEXT NOT NULL DEFAULT '', capture_id TEXT NOT NULL DEFAULT '', action TEXT NOT NULL DEFAULT '', mime TEXT NOT NULL DEFAULT '', width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, image_file TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS screen_logs(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL, actor_id TEXT NOT NULL DEFAULT '', actor_kind TEXT NOT NULL DEFAULT '', device_id TEXT NOT NULL DEFAULT '', window_id TEXT NOT NULL DEFAULT '', capture_id TEXT NOT NULL DEFAULT '', action TEXT NOT NULL DEFAULT '', mime TEXT NOT NULL DEFAULT '', width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, image_file TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, job_id TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS screen_logs_at ON screen_logs(at);
 CREATE INDEX IF NOT EXISTS screen_logs_device ON screen_logs(device_id,seq);
 CREATE INDEX IF NOT EXISTS screen_logs_capture ON screen_logs(capture_id);

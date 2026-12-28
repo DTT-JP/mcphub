@@ -162,6 +162,7 @@ func (h *Hub) authorizeRequest(w http.ResponseWriter, r *http.Request) {
 		h.oauthError(w, 500, "server_error")
 		return
 	}
+	h.publishBadges()
 	base, err := url.Parse(h.WebClientURL)
 	if err != nil || base.Host == "" || base.User != nil || (base.Scheme != "https" && !loopback(base)) {
 		h.oauthError(w, 500, "server_error")
@@ -324,6 +325,7 @@ func (h *Hub) decideOAuth(r *http.Request, s *session) (int, any, *apiError) {
 	v.Set("iss", h.PublicURL)
 	u.RawQuery = v.Encode()
 	h.audit(s.ID, "oauth."+in.Decision, q.Client, true, "")
+	h.publishBadges()
 	return 200, map[string]any{"redirect_uri": u.String(), "principal_id": q.Principal}, nil
 }
 
@@ -444,7 +446,6 @@ func (h *Hub) cors(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
-
 
 // OAuth 承認は適合する Web クライアント(web_client_url)必須。
 // Hub 内蔵の承認フォームは安全上の理由から提供せず、最低限の案内のみ返す。

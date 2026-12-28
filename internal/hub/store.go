@@ -27,9 +27,9 @@ type bound struct {
 }
 
 type Hub struct {
-	db      *sql.DB
-	defs    map[string]bound
-	now     func() time.Time
+	db   *sql.DB
+	defs map[string]bound
+	now  func() time.Time
 
 	challenges map[string]challenge
 	mu         sync.Mutex
@@ -58,15 +58,19 @@ type Hub struct {
 	subMu sync.Mutex
 	subs  map[*subscriber]struct{}
 
-	// 管理者向け SSE (/api/admin/events) の購読者
+	// 管理者向け SSE (/api/admin/events) の購読者 (チャンネル → トークンIDと管理者主体ID)
 	adminSubMu sync.Mutex
-	adminSubs  map[chan adminEvent]string
+	adminSubs  map[chan adminEvent]adminSub
+
+	// ライブ画面監視 (screenshot?live=1) の監査を間引くための最終記録時刻 (キー: 主体ID|端末ID|ウィンドウ)
+	liveAuditMu sync.Mutex
+	liveAuditAt map[string]int64
 
 	// 外部AI のモデルキャッシュと実行中タスクのキャンセル関数
-	aiMu           sync.Mutex
-	aiCancels      map[string]context.CancelFunc
-	aiModelsCache  []aiModelInfo
-	aiModelsAt     time.Time
+	aiMu          sync.Mutex
+	aiCancels     map[string]context.CancelFunc
+	aiModelsCache []aiModelInfo
+	aiModelsAt    time.Time
 
 	// OAuth CIMD のメタデータ取得(キャッシュと同時取得の上限)
 	cimdMu    sync.Mutex
@@ -82,16 +86,17 @@ type Hub struct {
 // Open はDBを開き、空ならschema.sqlを適用する。
 func Open(dbPath string) (*Hub, error) {
 	h := &Hub{
-		now:        time.Now,
-		buckets:    map[string]*bucket{},
-		challenges: map[string]challenge{},
-		changed:    make(chan struct{}),
-		agents:     map[string]*agentState{},
-		geminiBase: geminiURL,
-		subs:       map[*subscriber]struct{}{},
-		adminSubs:  map[chan adminEvent]string{},
-		aiCancels:  map[string]context.CancelFunc{},
-		cimdCache:  map[string]cimdEntry{},
+		now:         time.Now,
+		buckets:     map[string]*bucket{},
+		challenges:  map[string]challenge{},
+		changed:     make(chan struct{}),
+		agents:      map[string]*agentState{},
+		geminiBase:  geminiURL,
+		subs:        map[*subscriber]struct{}{},
+		adminSubs:   map[chan adminEvent]adminSub{},
+		liveAuditAt: map[string]int64{},
+		aiCancels:   map[string]context.CancelFunc{},
+		cimdCache:   map[string]cimdEntry{},
 	}
 	if err := json.Unmarshal(assets.Settings, &h.defs); err != nil {
 		return nil, fmt.Errorf("settings.json: %w", err)
@@ -184,6 +189,8 @@ func Open(dbPath string) (*Hub, error) {
 		{"principals", "capabilities", "TEXT NOT NULL DEFAULT '[]'"},
 		{"approvals", "reason", "TEXT NOT NULL DEFAULT ''"},
 		{"approvals", "risk", "TEXT NOT NULL DEFAULT 'medium'"},
+		{"screen_logs", "job_id", "TEXT NOT NULL DEFAULT ''"},
+		{"screen_logs", "detail", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, c[0], c[1]).Scan(&n); err != nil {
 			return nil, err
@@ -293,13 +300,17 @@ func randString(n int) string {
 func hashToken(s string) []byte { x := sha256.Sum256([]byte(s)); return x[:] }
 
 // audit には本文やトークンを渡さない。
+// v0.2.1 (H2): 閲覧系 (読み取り専用) の admin.*.list / admin.*.read / admin.badges などは
+// 監査 DB には従来どおり記録するが、SSE のライブ配信には流さない。
 func (h *Hub) audit(actor, action, target string, allowed bool, detail string) {
 	now := h.now().Unix()
 	res, err := h.db.Exec(`INSERT INTO audit(at,actor_id,action,target,allowed,detail) VALUES(?,?,?,?,?,?)`,
 		now, actor, action, target, allowed, detail)
 	if err == nil {
 		seq, _ := res.LastInsertId()
-		h.publishAdminEvent(adminEvent{Seq: seq, At: rfc(now), ActorID: actor, Action: action, Target: target, Allowed: allowed, Detail: detail})
+		if !isReadOnlyAuditAction(action) {
+			h.publishAdminEvent(adminEvent{Event: "audit", Seq: seq, At: rfc(now), ActorID: actor, Action: action, Target: target, Allowed: allowed, Detail: detail})
+		}
 	}
 }
 
@@ -375,7 +386,18 @@ type bucket struct {
 }
 
 func (h *Hub) allowRate(key string) bool {
-	rate, burst := float64(h.setting("rate_limit_per_sec")), float64(h.setting("rate_limit_burst"))
+	return h.allowRateWith(key, h.setting("rate_limit_per_sec"), h.setting("rate_limit_burst"))
+}
+
+// allowRateWith は指定したキー・上限でトークンバケットを消費する。
+func (h *Hub) allowRateWith(key string, ratePerSec, burstSize int64) bool {
+	rate, burst := float64(ratePerSec), float64(burstSize)
+	if rate <= 0 {
+		rate = 1
+	}
+	if burst <= 0 {
+		burst = 1
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()

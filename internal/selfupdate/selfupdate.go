@@ -273,7 +273,7 @@ func doGet(rawURL string, opts Options, accept string) (*http.Response, error) {
 	if err != nil {
 		return nil, fmt.Errorf("selfupdate: build request: %w", err)
 	}
-	req.Header.Set("User-Agent", "mcphub-selfupdate/0.2.0")
+	req.Header.Set("User-Agent", "mcphub-selfupdate/0.2.1")
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}

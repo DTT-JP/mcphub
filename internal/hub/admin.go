@@ -1,10 +1,10 @@
 package hub
 
 import (
-	"fmt"
-	"database/sql"
 	"bytes"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -39,12 +39,90 @@ func (h *Hub) principals(where string) ([]Principal, error) {
 }
 
 func (h *Hub) listPrincipals(_ *http.Request, s *session) (int, any, *apiError) {
-	items, err := h.principals("")
+	items, err := h.principalItems("")
 	if err != nil {
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "admin.principals.list", "", true, "")
 	return 200, map[string]any{"items": items}, nil
+}
+
+// principalItems は主体一覧・単体取得で共用する enrichment 付きアイテム (H4)。
+// board_id は絶対に含めない。
+func (h *Hub) principalItems(where string, args ...any) ([]map[string]any, error) {
+	rows, err := h.db.Query(`SELECT id,name,kind,disabled,last_seen_at,coalesce(wake_policy,''),coalesce(wake_detail,''),
+		coalesce(notify_email,''),notify_enabled,coalesce(os,''),coalesce(display,''),coalesce(capabilities,'[]')
+		FROM principals `+where+` ORDER BY rowid`, args...)
+	if err != nil {
+		return nil, err
+	}
+	type row struct {
+		id, name, kind, wakePolicy, wakeDetail, notifyEmail, os, display, capsJSON string
+		disabled, notifyEnabled                                                    bool
+		lastSeen                                                                   sql.NullInt64
+	}
+	var list []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.name, &r.kind, &r.disabled, &r.lastSeen, &r.wakePolicy, &r.wakeDetail,
+			&r.notifyEmail, &r.notifyEnabled, &r.os, &r.display, &r.capsJSON); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		list = append(list, r)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	now := h.now()
+	items := make([]map[string]any, 0, len(list))
+	for _, r := range list {
+		caps := []string{}
+		_ = json.Unmarshal([]byte(r.capsJSON), &caps)
+		if caps == nil {
+			caps = []string{}
+		}
+		var online bool
+		stopped := false
+		if r.kind == "device" {
+			online, stopped = h.agent(r.id)
+		} else {
+			online = onlineWithin(r.lastSeen, now, 300)
+		}
+		m := map[string]any{
+			"id": r.id, "name": r.name, "kind": r.kind, "disabled": r.disabled,
+			"online": online, "wake_policy": r.wakePolicy, "wake_detail": r.wakeDetail,
+			"notify_email": r.notifyEmail, "notify_enabled": r.notifyEnabled,
+			"os": r.os, "display": r.display, "capabilities": caps,
+		}
+		if r.kind == "device" {
+			m["stopped"] = stopped
+		}
+		if r.lastSeen.Valid && r.lastSeen.Int64 > 0 {
+			m["last_seen_at"] = rfc(r.lastSeen.Int64)
+		} else {
+			m["last_seen_at"] = nil
+		}
+		items = append(items, m)
+	}
+	return items, nil
+}
+
+// adminGetPrincipal は単体取得 GET /api/admin/principals/{id} (H5)。
+func (h *Hub) adminGetPrincipal(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	items, err := h.principalItems("WHERE id=?", id)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	if len(items) == 0 {
+		h.audit(s.ID, "admin.principals.read", id, false, "not_found")
+		return 0, nil, errNotFound
+	}
+	h.audit(s.ID, "admin.principals.read", id, true, "")
+	return 200, items[0], nil
 }
 
 func (h *Hub) addPrincipal(r *http.Request, s *session) (int, any, *apiError) {
@@ -664,8 +742,72 @@ func (h *Hub) listAudit(r *http.Request, s *session) (int, any, *apiError) {
 			maxSeq = sq
 		}
 	}
+	h.enrichAuditItems(items)
 	h.audit(s.ID, "admin.audit.list", "", true, "")
 	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
+}
+
+// enrichAuditItems は actor_name / actor_kind / target_type / target_label / read を追加する (H4)。
+// 対象は ID だけなので種別ごとの IN クエリで一括照合し、見つからない自由文は種別不明のままにする。
+func (h *Hub) enrichAuditItems(items []map[string]any) {
+	if len(items) == 0 {
+		return
+	}
+	var actorIDs, targets []string
+	for _, it := range items {
+		if v, _ := it["actor_id"].(string); v != "" {
+			actorIDs = append(actorIDs, v)
+		}
+		if v, _ := it["target"].(string); v != "" {
+			targets = append(targets, v)
+		}
+	}
+	actors := batchPrincipalKinds(h, actorIDs)
+	tmap := h.resolveAutoRefs(targets)
+	for _, it := range items {
+		actor, _ := it["actor_id"].(string)
+		if p, ok := actors[actor]; ok {
+			it["actor_name"], it["actor_kind"] = p[0], p[1]
+		} else if actor != "" {
+			it["actor_kind"] = ""
+		}
+		if target, _ := it["target"].(string); target != "" {
+			if r, ok := tmap[target]; ok {
+				it["target_type"] = r.Type
+				if r.Label != "" {
+					it["target_label"] = r.Label
+				}
+				if r.Route != "" {
+					it["target_route"] = r.Route
+				}
+			}
+		}
+		action, _ := it["action"].(string)
+		it["read"] = isReadOnlyAuditAction(action)
+	}
+}
+
+// auditActionTypes は GET /api/admin/audit/action-types (H9)。
+// 監査ログに存在する action の一意な一覧をフィルタ候補として返す。
+func (h *Hub) auditActionTypes(_ *http.Request, s *session) (int, any, *apiError) {
+	rows, err := h.db.Query(`SELECT DISTINCT action FROM audit ORDER BY action`)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	items := []string{}
+	for rows.Next() {
+		var a string
+		if rows.Scan(&a) == nil {
+			items = append(items, a)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	h.audit(s.ID, "admin.audit.action-types", "", true, "")
+	return 200, map[string]any{"items": items}, nil
 }
 
 // whoami は認証された主体自身のID・名前・種別・個別ボードID・起き方を返す。
@@ -879,6 +1021,9 @@ func (h *Hub) adminRotateBoardID(r *http.Request, s *session) (int, any, *apiErr
 		h.notifyCallTrigger(callSeq, callID, targetID)
 	}
 	h.audit(s.ID, "admin.principal.board.rotate", targetID, true, fmt.Sprintf("mail=%t call=%t", in.NotifyMail, in.NotifyCall))
+	if callID != "" {
+		h.publishBadges()
+	}
 	return 200, map[string]any{
 		"principal_id":  targetID,
 		"board_id":      newBoardID,

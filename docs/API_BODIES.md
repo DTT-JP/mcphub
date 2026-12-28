@@ -2,7 +2,7 @@
 
 ## リクエスト
 - auth/bootstrap {code, name, client_key, user_key} → {client_id}
-- auth/challenge {client_id} → {challenge}
+- auth/challenge {client_id, count?: 1..32} → {challenge, challenges: [...]} (v0.2.1: count 省略/0 は1枚。各チャレンジは独立の単発使い捨て)
 - auth/login {client_id} → {token, expires_at}
 - auth/reauth (本文なし) → {valid_until}
 - pairing {name, kind: device} または {name, kind: client, client_key, user_key} → {id, code, poll_secret}
@@ -33,3 +33,12 @@
 
 ## 一覧の応答
 {items: [...], next_after: 123}
+
+## v0.2.1 の追加 (すべて加算的・後方互換)
+- 一覧 enrichment: /api/admin/activity (`ref_label`, `ref_sub`, `ref_target`, `ref_route`, `reviewed_by_name`)、/api/admin/audit (`actor_name`, `actor_kind`, `target_type`, `target_label`, `target_route`, `read`)、/api/admin/screen/logs (`actor_name`, `device_name`, `action_detail`, `payload_summary`)、/api/admin/calls (`refs`, `detail_ref_label`)、/api/admin/mail (`refs[].resolved_label`, `refs[].sub`, `reply_to_subject`, `thread_subject`)、/api/admin/approvals (`file_id`, `job_id`, `requester_name`, `device_name`, `file_name`, `decided_by_name`, `command`, `payload_summary`, `action_detail`, `valid_until`)、/api/v1/board/threads & 詳細 (`creator_name`, `posts[].author_name`)、/api/admin/jobs (`requester_name`, `device_name`, `command`, `payload_summary`, `action_detail`, `cwd`, `elevated`)、/api/admin/ai/tasks (`requester_name`)、/api/admin/principals (`online`, `last_seen_at`, `wake_policy`, `wake_detail`, `notify_email`, `notify_enabled`, `os`, `display`, `capabilities`。`board_id` は返さない)、/api/v1/devices (`sign`, `warning`, `online`, `stopped`, `last_seen_at`, `os`, `display`, `capabilities`)
+- 単体取得 (署名付き admin): GET /api/admin/calls/{id}, /api/admin/approvals/{id}, /api/admin/activity/{id}, /api/admin/screen/logs/{id}, /api/admin/jobs/{id}, /api/admin/files/{id} (メタ), /api/admin/principals/{id}, /api/admin/ai/tasks/{id}, /api/admin/board/threads/{id}
+- GET /api/admin/dashboard → {counts, active_stops, pending_approvals(上位5・enrich済), devices(enrich済), pending_pairings, recent_audit(最新6・閲覧系の read=true は除外・enrich済)}
+- GET /api/admin/audit/action-types → {items: [action, ...]} (監査表に存在する action の一意一覧)
+- GET /api/admin/events (SSE): event: audit (従来どおり id: <audit seq> + Last-Event-ID 再送。閲覧系 admin.*.list / admin.*.read / admin.badges / admin.overview / admin.dashboard / admin.settings.read / admin.events.open / admin.audit.action-types 等は DB には記録するが配信しない)、event: activity (要注意 activity を activity.seq ではなく専用イベントで配信。audit seq と混ぜない)、event: badges (GET /api/admin/badges と同じ6項目のスナップショット。接続直後にも1回送る)、event: job (ジョブ作成/状態更新/完了)、event: screen_log (画面ログ記録時)。audit 以外には id を付けない
+- ライブ画面監視: POST /api/v1/devices/{id}/windows/{window_id}/screenshot?live=1 (または本文 {"live": true})。管理者セッションのみ有効で、screen_logs への画像保存と毎フレームの監査ログを省き、監査は `live_screenshot_audit_sec` (既定30秒) ごとに `screenshot.live` を1回だけ記録。認証・署名・device.view/screen.view 権限・停止確認は通常の撮影と同一。承認必須の権限なら承認待ちを作らず 403 approval_required。管理者以外が live=1 を付けても通常撮影として全件記録。管理者セッションの live 要求は専用レートバケット (`live_screenshot_rate_per_sec`=10/s, `live_screenshot_burst`=20) を使い、通常バケットを圧迫しない (匿名・AI等の制限は従来どおり)
+- 設定キー追加: `live_screenshot_rate_per_sec` (既定10, 1..100), `live_screenshot_burst` (既定20, 1..200), `live_screenshot_audit_sec` (既定30, 5..300)

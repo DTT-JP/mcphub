@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: MCP Hub API
-  version: 0.2.0
+  version: 0.2.1
   description: |
     画面を持たないHubのAPI初版。
     x-permission は必要な権限。admin は管理者セッション専用。
@@ -17,7 +17,15 @@ paths:
   /api/v1/auth/bootstrap:
     post: {summary: 一回限りのコードで最初のクライアントを登録, security: [], requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: client_id}}}
   /api/v1/auth/challenge:
-    post: {summary: 一回限りのチャレンジを取得, security: [], requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: challenge}}}
+    post:
+      summary: 一回限りのチャレンジを取得 (任意の count: 1..32 で一括発行。空/省略は1枚)
+      description: |
+        本文は {"client_id": "...", "count"?: 1..32}。
+        応答は {"challenge": 先頭の1枚, "challenges": [...]}。
+        各チャレンジは独立した単発使い捨て・同じTTL・同じ総数上限。
+      security: []
+      requestBody: {$ref: '#/components/requestBodies/Json'}
+      responses: {'200': {description: challenge / challenges}, '400': {description: count が範囲外}, '401': {description: クライアント不明}, '429': {description: 総数上限}}</new_string>
   /api/v1/auth/login:
     post: {summary: 2本の鍵でログイン, security: [], requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: セッショントークン}}}
   /api/v1/auth/logout:
@@ -55,6 +63,7 @@ paths:
     post: {summary: 主体を追加, x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: OK}}}
   /api/admin/principals/{id}:
     parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 主体単体(拡張項目と名前付き。board_idは返さない), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
     put: {summary: 無効化と再開(持ち主は不可), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'204': {description: OK}}}
     delete: {summary: 完全に削除(端末の抹消。トークン・権限・登録情報も消す。管理者は不可), x-permission: admin, responses: {'204': {description: OK}, '403': {description: 管理者は削除できません}, '404': {description: 見つかりません}}}
   /api/admin/principals/{id}/tokens:
@@ -75,9 +84,10 @@ paths:
         content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Grant'}}}}
       responses: {'200': {description: OK}, '412': {description: 他で更新済み}}
   /api/admin/approvals:
-    get: {summary: 承認待ち一覧, x-permission: admin, responses: {'200': {description: OK}}}
+    get: {summary: 承認待ち・履歴一覧(file_id/job_id/requester_name/device_name/file_name/command/payload_summary/action_detail付き), x-permission: admin, responses: {'200': {description: OK}}}
   /api/admin/approvals/{id}:
     parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 承認1件(同じ enrichment 付き), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
     post: {summary: 許可・拒否(今回だけ/期限付き), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'204': {description: OK}}}
   /api/admin/stops:
     get: {summary: 緊急停止の一覧, x-permission: admin, responses: {'200': {description: OK}}}
@@ -89,7 +99,14 @@ paths:
     get: {summary: 設定値と範囲を取得, x-permission: admin, responses: {'200': {description: OK}}}
     put: {summary: 設定値を変更(本人鍵の署名が必須), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: OK}, '400': {description: 範囲外か不明なキー}}}
   /api/admin/audit:
-    get: {summary: 監査ログ, x-permission: admin, parameters: [{$ref: '#/components/parameters/After'}], responses: {'200': {description: OK}}}
+    get: {summary: 監査ログ(actor_name/actor_kind/target_type/target_label/read付き), x-permission: admin, parameters: [{$ref: '#/components/parameters/After'}], responses: {'200': {description: OK}}}
+  /api/admin/audit/action-types:
+    get: {summary: 監査 action の一意一覧(フィルタ候補), x-permission: admin, responses: {'200': {description: '{items: [action, ...]}'}}}
+  /api/admin/dashboard:
+    get:
+      summary: 概要画面用の軽量まとめ {counts, active_stops, pending_approvals(上位5), devices, pending_pairings, recent_audit(最新6・閲覧系除外)}
+      x-permission: admin
+      responses: {'200': {description: OK}}
   /api/admin/oauth/requests/{id}:
     parameters: [{$ref: '#/components/parameters/Id'}]
     get: {summary: OAuth許可リクエストの内容, x-permission: admin, responses: {'200': {description: OK}}}
@@ -145,12 +162,23 @@ paths:
   /api/v1/devices/{id}/windows/{window_id}/screenshot:
     parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/WindowId'}]
     post:
-      summary: ウィンドウだけを原寸で撮影
+      summary: ウィンドウだけを原寸で撮影 (?live=1 でライブ監視: 画像保存・毎フレーム監査を省略)
+      description: |
+        v0.2.1: 任意で ?live=1 (または本文 {"live": true})。
+        管理者セッションのときだけライブ扱いになり、screen_logs への画像保存と毎フレームの監査ログを省き、
+        監査は live_screenshot_audit_sec (既定30秒) ごとに screenshot.live として1回だけ記録する。
+        認証・署名・device.view/screen.view 権限・停止確認は通常の撮影と完全に同じ。
+        権限が承認必須の場合は承認待ちを作らず 403 approval_required を返す。
+        管理者以外 (AI等) が live=1 を付けても通常撮影として全件記録される (弱化なし)。
+        レート制限は管理者セッションの live 要求だけ専用バケット (live_screenshot_rate_per_sec/burst) を使う。
       x-permission: screen.view
+      parameters:
+        - {name: live, in: query, required: false, schema: {type: boolean}, description: '1/true でライブ監視モード'}
       responses:
         '200':
           description: OK
           content: {application/json: {schema: {$ref: '#/components/schemas/Capture'}}}
+        '403': {description: 権限なし / 承認必須 (approval_required)}
         '423': {description: ロック画面・UAC}
   /api/v1/devices/{id}/windows/{window_id}/input:
     parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/WindowId'}]
@@ -239,6 +267,40 @@ paths:
     parameters: [{$ref: '#/components/parameters/Id'}]
     put: {summary: file_push の本文(生のバイト列、端末トークン + そのジョブの running 確認), responses: {'204': {description: OK}, '409': {description: 受信済み・実行中でない}, '413': {description: 上限超過}}}
     get: {summary: file_pull の本文(生のバイト列、Range可), responses: {'200': {description: 本文}, '403': {description: 停止・権限なし}, '409': {description: 実行中でない}}}
+
+  # ---- v0.2.1 管理系の追加・拡張 (すべて加算的・署名付き admin) ----
+  /api/admin/calls/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 呼び出し1件(detail_ref を refs と detail_ref_label に解決), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
+  /api/admin/activity/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 見守り項目1件(ref_label/ref_sub/ref_target/reviewed_by_name付き), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
+  /api/admin/screen/logs/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 画面操作ログ1件(actor_name/device_name/action_detail/payload_summary付き), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
+  /api/admin/jobs/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: ジョブ1件のメタ情報(requester_name/device_name/command/payload_summary/action_detail付き), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
+  /api/admin/files/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 共有ファイル1件のメタ情報(中身は /content), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
+  /api/admin/ai/tasks/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 外部AIタスク1件(requester_name付き), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
+  /api/admin/board/threads/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: 掲示板スレッド1件(creator_name/posts[].author_name付き), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
+  /api/admin/events:
+    get:
+      summary: 管理者向け SSE (event: audit | activity | badges | screen_log | job)
+      description: |
+        v0.2.1: event 種別を分離。audit は従来どおり id: <audit seq> 付きで Last-Event-ID の再送対象。
+        activity / badges / screen_log / job は id を付けず、それぞれ enrichment 済み JSON を data に載せる。
+        閲覧系の admin.*.list / admin.*.read / admin.badges / admin.overview / admin.dashboard 等は
+        監査 DB には記録するが SSE には流さない。
+        接続直後に現在の badges スナップショットを1回送る。
+      x-permission: admin
+      responses: {'200': {description: text/event-stream}}
 
   /mcp:
     post: {summary: MCPの入口(同じ権限チェックを通る。2026-07-28 の subscriptions/listen は SSE を返す), requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: JSON-RPC または text/event-stream}}}
