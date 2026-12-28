@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: MCP Hub API
-  version: 0.2.1
+  version: 0.2.2
   description: |
     画面を持たないHubのAPI初版。
     x-permission は必要な権限。admin は管理者セッション専用。
@@ -50,6 +50,15 @@ paths:
       security: []
       parameters: [{name: X-Poll-Secret, in: header, required: true, schema: {type: string}}]
       responses: {'200': {description: 状態}}
+  # ---- 版・互換情報 (v0.2.2) ----
+  /api/v1/meta:
+    get:
+      summary: "Hub の版・API 版・クライアント互換下限 (公開・GET のみ)"
+      description: |
+        応答は {name, version, api_version, min_hubctl_version, min_webui_version, min_agent_version, time}。
+        GET 以外は 405。認証不要。
+      security: []
+      responses: {'200': {description: meta}, '405': {description: GET 以外}}
 
   # ---- 管理 ----
   /api/admin/pairing/approve:

@@ -37,8 +37,8 @@ import (
 const (
 	minPIN     = 6
 	iterations = 600_000
-	// Version はこの hubctl の版。Release のタグ v0.2.1 と合わせる。
-	Version = "0.2.1"
+	// Version はこの hubctl の版。Hub と共通の internal/hub.Version に集約する (#31)。
+	Version = hub.Version
 )
 
 const (
@@ -480,6 +480,9 @@ func execArgs(a []string) error {
 		fmt.Print(helpText())
 		return nil
 	case "version":
+		if len(r.args) > 0 && (r.args[0] == "--all" || r.args[0] == "-a" || r.args[0] == "all") {
+			return cliVersionAll(load())
+		}
 		fmt.Printf("hubctl v%s\n", Version)
 		return nil
 	case "tui-or-help":
@@ -584,7 +587,7 @@ func parseRoute(a []string) (route, error) {
 	case "help", "-h", "--help", "usage":
 		return route{cmd: "help"}, nil
 	case "version", "-version", "--version", "-v":
-		return route{cmd: "version"}, nil
+		return route{cmd: "version", args: a[1:]}, nil
 	case "tui", "ui", "menu":
 		return route{cmd: "tui"}, nil
 	case "register", "pair", "upload", "download", "push", "pull",

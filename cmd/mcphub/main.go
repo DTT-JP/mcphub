@@ -36,7 +36,7 @@ type config struct {
 	SMTPUser             string   `toml:"smtp_user"`
 }
 
-const hubVersion = "0.2.1"
+const hubVersion = hub.Version
 
 func usageText() string {
 	return `使い方: mcphub [-config hub.toml] [サブコマンド]

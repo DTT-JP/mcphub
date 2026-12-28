@@ -2,8 +2,8 @@
 package hub
 
 import (
-	"encoding/json"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strings"
@@ -104,6 +104,7 @@ func (h *Hub) briefing(_ *http.Request, s *session) (int, any, *apiError) {
 			"kind":     s.Kind,
 			"board_id": h.ensureAndGetBoardID(s.ID, s.Kind),
 		},
+		"hub_version":  Version,
 		"unread_calls": unreadCalls,
 		"unread_mail":  unreadMail,
 		"devices":      devices,

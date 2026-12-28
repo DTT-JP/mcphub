@@ -36,6 +36,7 @@ func TestOpenAPISpecParses(t *testing.T) {
 	}
 	wantPaths := []string{
 		"/api/v1/auth/challenge",
+		"/api/v1/meta",
 		"/api/admin/dashboard",
 		"/api/admin/board/threads/{id}",
 		"/api/admin/events",

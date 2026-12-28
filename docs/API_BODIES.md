@@ -22,7 +22,7 @@
 - uploads {name, size, sha256} → {upload_id, part_size}
 - uploads/complete {sha256}
 - ai/tasks {prompt, file_ids?, model?}
-- heartbeat {version, stopped, cpu, mem_used, mem_total} → {stopped, settings}
+- heartbeat {version, stopped, cpu, mem_used, mem_total} → {stopped, hub_version, min_agent_version, settings}
 - jobs events {seq, state?, stream?: stdout|stderr, data?, exit_code?}
 - poll → {jobs: [{id, kind, args}], cancel: [job_id]}
 - admin/settings PUT {キー: 値}(変えるキーだけ)
@@ -42,3 +42,10 @@
 - GET /api/admin/events (SSE): event: audit (従来どおり id: <audit seq> + Last-Event-ID 再送。閲覧系 admin.*.list / admin.*.read / admin.badges / admin.overview / admin.dashboard / admin.settings.read / admin.events.open / admin.audit.action-types 等は DB には記録するが配信しない)、event: activity (要注意 activity を activity.seq ではなく専用イベントで配信。audit seq と混ぜない)、event: badges (GET /api/admin/badges と同じ6項目のスナップショット。接続直後にも1回送る)、event: job (ジョブ作成/状態更新/完了)、event: screen_log (画面ログ記録時)。audit 以外には id を付けない
 - ライブ画面監視: POST /api/v1/devices/{id}/windows/{window_id}/screenshot?live=1 (または本文 {"live": true})。管理者セッションのみ有効で、screen_logs への画像保存と毎フレームの監査ログを省き、監査は `live_screenshot_audit_sec` (既定30秒) ごとに `screenshot.live` を1回だけ記録。認証・署名・device.view/screen.view 権限・停止確認は通常の撮影と同一。承認必須の権限なら承認待ちを作らず 403 approval_required。管理者以外が live=1 を付けても通常撮影として全件記録。管理者セッションの live 要求は専用レートバケット (`live_screenshot_rate_per_sec`=10/s, `live_screenshot_burst`=20) を使い、通常バケットを圧迫しない (匿名・AI等の制限は従来どおり)
 - 設定キー追加: `live_screenshot_rate_per_sec` (既定10, 1..100), `live_screenshot_burst` (既定20, 1..200), `live_screenshot_audit_sec` (既定30, 5..300)
+
+## v0.2.2 の追加 (すべて加算的・後方互換)
+- 公開 GET `/api/v1/meta` (認証不要・GET のみ。他メソッド 405): `{name, version, api_version, min_hubctl_version, min_webui_version, min_agent_version, time}`
+- `/api/v1/briefing` に `hub_version` を追加
+- heartbeat 応答に `hub_version` と `min_agent_version` を追加
+- 端末 enrichment: `/api/v1/devices`・`/api/admin/principals`・`/api/admin/principals/{id}`・`/api/admin/dashboard` の device に `agent_version`, `cpu`, `mem_used`, `mem_total` を追加 (heartbeat 受信後)
+- 版の出どころを `internal/hub.Version` に統一 (mcphub / hubctl / MCP initialize / meta)。`hubctl version --all` で Hub / hubctl / 各 Agent の版と互換下限を比較表示

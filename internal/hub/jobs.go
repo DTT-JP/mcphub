@@ -775,7 +775,7 @@ func (h *Hub) heartbeat(r *http.Request, s *session) (int, any, *apiError) {
 	h.agents[s.ID] = &agentState{h.now(), in.Stopped, map[string]any{"version": in.Version, "cpu": in.CPU, "mem_used": in.Used, "mem_total": in.Total}}
 	h.mu.Unlock()
 	h.sweepJobs()
-	return 200, map[string]any{"stopped": h.stopped(s.ID), "settings": map[string]int64{
+	return 200, map[string]any{"stopped": h.stopped(s.ID), "hub_version": Version, "min_agent_version": MinAgentVersion, "settings": map[string]int64{
 		"agent_offline_stop_sec": h.setting("agent_offline_stop_sec"), "agent_poll_sec": h.setting("agent_poll_sec"),
 		"job_output_max_bytes": h.setting("job_output_max_bytes"), "screenshot_max_bytes": h.setting("screenshot_max_bytes"),
 		"device_file_max_bytes": h.setting("device_file_max_bytes"), "transfer_max_bytes": h.setting("transfer_max_bytes"),

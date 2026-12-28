@@ -13,6 +13,7 @@ func helpText() string {
 		"  引数あり／パイプ・スクリプト → 下の非対話コマンドを使う",
 		"      hubctl help            この説明を表示",
 		"      hubctl version         版を表示",
+		"      hubctl version --all   Hub / hubctl / 各 Agent の版を比較 (互換下限より古いものを強調)",
 		"",
 		"■ 対話画面 (TUI) の操作",
 		"  画面は8つのタブ。Tab / Shift+Tab / ←→ / 1〜8 で切り替えます。",

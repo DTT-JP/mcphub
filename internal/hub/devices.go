@@ -98,7 +98,7 @@ func (h *Hub) deviceItems(records []deviceRecord, viewer Principal) []map[string
 				}
 			}
 		}
-		online, stopped := h.agent(d.ID)
+		online, stopped, metrics := h.agentStatus(d.ID)
 		caps := []string{}
 		_ = json.Unmarshal([]byte(d.CapsJSON), &caps)
 		if caps == nil {
@@ -108,6 +108,12 @@ func (h *Hub) deviceItems(records []deviceRecord, viewer Principal) []map[string
 			"id": d.ID, "name": d.Name, "kind": "device", "disabled": d.Disabled,
 			"sign": sg, "online": online, "stopped": stopped,
 			"os": d.OS, "display": d.Display, "capabilities": caps,
+		}
+		if metrics.hasInfo {
+			m["agent_version"] = metrics.version
+			m["cpu"] = metrics.cpu
+			m["mem_used"] = metrics.memUsed
+			m["mem_total"] = metrics.memTotal
 		}
 		if sg.Warning != "" {
 			m["warning"] = sg.Warning

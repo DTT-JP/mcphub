@@ -29,7 +29,56 @@ func joinOr(parts []string) string {
 
 // ---- 概要 ----
 
+// printVersionLine は「Hub vX / hubctl vY」を先頭に出す (#32)。Hub の版が取れないときは hubctl 版だけ。
+func printVersionLine(meta *HubMeta) {
+	if meta != nil && meta.Version != "" {
+		line := "Hub v" + strings.TrimPrefix(meta.Version, "v") + " / hubctl v" + Version
+		if meta.MinHubctlVersion != "" && hubctlSemverLess(Version, meta.MinHubctlVersion) {
+			line += "  ⚠ 互換下限 v" + strings.TrimPrefix(meta.MinHubctlVersion, "v") + " より古い"
+		}
+		fmt.Println(line)
+		return
+	}
+	fmt.Println("hubctl v" + Version)
+}
+
+// cliVersionAll は Hub / hubctl / 各 Agent の版を1画面で比べる (#32)。
+func cliVersionAll(s *state) error {
+	meta, err := s.getMeta()
+	if err != nil {
+		fmt.Printf("hubctl v%s\n", Version)
+		fmt.Printf("Hub の版を取得できません: %v\n", err)
+		return nil
+	}
+	printVersionLine(meta)
+	fmt.Printf("互換下限: hubctl v%s / WebUI v%s / Agent v%s\n",
+		orDash(strings.TrimPrefix(meta.MinHubctlVersion, "v")), orDash(strings.TrimPrefix(meta.MinWebUIVersion, "v")), orDash(strings.TrimPrefix(meta.MinAgentVersion, "v")))
+	if meta.MinHubctlVersion != "" && hubctlSemverLess(Version, meta.MinHubctlVersion) {
+		fmt.Printf("  ⚠ hubctl が互換下限より古いです (最小 v%s)\n", strings.TrimPrefix(meta.MinHubctlVersion, "v"))
+	}
+	all, err := s.listPrincipals()
+	if err != nil {
+		return err
+	}
+	devs := filterKind(all, "device")
+	fmt.Printf("Windows PC (device) — %d 台\n", len(devs))
+	for _, d := range devs {
+		if d.AgentVersion == "" {
+			fmt.Printf("  ・%s  Agent版 不明\n", principalLabel(d))
+			continue
+		}
+		line := fmt.Sprintf("  ・%s  Agent %s", principalLabel(d), agentVersionLabel(d, meta))
+		if meta.MinAgentVersion != "" && hubctlSemverLess(d.AgentVersion, meta.MinAgentVersion) {
+			line += "  ⚠ 互換下限 v" + strings.TrimPrefix(meta.MinAgentVersion, "v") + " より古い"
+		}
+		fmt.Println(line)
+	}
+	return nil
+}
+
 func cliStatus(s *state) error {
+	meta, _ := s.getMeta()
+	printVersionLine(meta)
 	principals, err := s.listPrincipals()
 	if err != nil {
 		return err
@@ -66,7 +115,11 @@ func cliStatus(s *state) error {
 	}
 	fmt.Printf("  Windows PC (device)      : %d 台（有効 %d / 無効 %d）\n", len(devs), devActive, len(devs)-devActive)
 	for _, d := range devs {
-		fmt.Printf("    ・%s  %s\n", principalLabel(d), enabledLabel(d.Disabled))
+		line := fmt.Sprintf("    ・%s  %s", principalLabel(d), enabledLabel(d.Disabled))
+		if d.AgentVersion != "" {
+			line += "  Agent " + agentVersionLabel(d, meta)
+		}
+		fmt.Println(line)
 	}
 	fmt.Printf("  AI                       : %d 件（有効 %d / 無効 %d）\n", len(ais), aiActive, len(ais)-aiActive)
 	for _, a := range ais {

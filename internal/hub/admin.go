@@ -86,8 +86,9 @@ func (h *Hub) principalItems(where string, args ...any) ([]map[string]any, error
 		}
 		var online bool
 		stopped := false
+		var metrics agentMetrics
 		if r.kind == "device" {
-			online, stopped = h.agent(r.id)
+			online, stopped, metrics = h.agentStatus(r.id)
 		} else {
 			online = onlineWithin(r.lastSeen, now, 300)
 		}
@@ -99,6 +100,12 @@ func (h *Hub) principalItems(where string, args ...any) ([]map[string]any, error
 		}
 		if r.kind == "device" {
 			m["stopped"] = stopped
+			if metrics.hasInfo {
+				m["agent_version"] = metrics.version
+				m["cpu"] = metrics.cpu
+				m["mem_used"] = metrics.memUsed
+				m["mem_total"] = metrics.memTotal
+			}
 		}
 		if r.lastSeen.Valid && r.lastSeen.Int64 > 0 {
 			m["last_seen_at"] = rfc(r.lastSeen.Int64)

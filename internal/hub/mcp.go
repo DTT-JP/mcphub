@@ -6,8 +6,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"math"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -281,7 +281,7 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 				return
 			}
 		}
-		info := map[string]any{"name": "mcphub", "version": "0.2.1"}
+		info := map[string]any{"name": "mcphub", "version": Version}
 		result := func(v map[string]any, cacheable bool) {
 			if modern {
 				v["resultType"] = "complete"
