@@ -45,7 +45,9 @@ func (h *Hub) markBoardThreadReadAPI(r *http.Request, s *session) (int, any, *ap
 		LastReadSeq int64 `json:"last_read_seq"`
 	}
 	if r.Body != nil && r.Body != http.NoBody {
-		_ = decode(r, &in)
+		if e := decode(r, &in); e != nil {
+			return 0, nil, e
+		}
 	}
 	if in.LastReadSeq < 0 {
 		return 0, nil, errBad

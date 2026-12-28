@@ -107,9 +107,11 @@ func (h *Hub) getBoardThread(r *http.Request, s *session) (int, any, *apiError) 
 	if e != nil {
 		return 0, nil, e
 	}
-	// 開いた時点で既読にする (#42)
-	_, _, _ = h.markBoardThreadRead(s.ID, threadID, 0)
-	h.publishBadges()
+	// 開いた時点で、今回は実際に返した投稿の最大 seq までを既読にする (#42)
+	if lastSeq, _ := out["next_after"].(int64); lastSeq > 0 {
+		_, _, _ = h.markBoardThreadRead(s.ID, threadID, lastSeq)
+		h.publishBadges()
+	}
 	return 200, out, nil
 }
 
@@ -125,9 +127,11 @@ func (h *Hub) adminGetBoardThread(r *http.Request, s *session) (int, any, *apiEr
 		return 0, nil, e
 	}
 	h.audit(s.ID, "admin.board.read", id, true, "")
-	// 管理画面で開いた時点で既読にする (#42)
-	_, _, _ = h.markBoardThreadRead(s.ID, id, 0)
-	h.publishBadges()
+	// 管理画面で開いた時点で、実際に返した投稿の最大 seq までを既読にする (#42)
+	if lastSeq, _ := out["next_after"].(int64); lastSeq > 0 {
+		_, _, _ = h.markBoardThreadRead(s.ID, id, lastSeq)
+		h.publishBadges()
+	}
 	return 200, out, nil
 }
 

@@ -55,6 +55,12 @@ func TestBoardReadsRoutesAndUnreadCounts(t *testing.T) {
 	if code, _ := e.call("POST", "/api/v1/board/threads/"+tid+"/read", bTok, `{"last_read_seq":-1}`); code != 400 {
 		t.Errorf("negative last_read_seq = %d, want 400", code)
 	}
+	if code, _ := e.call("POST", "/api/v1/board/threads/"+tid+"/read", bTok, `{"last_read_seq":"x"}`); code != 400 {
+		t.Errorf("malformed read body = %d, want 400", code)
+	}
+	if code, _ := e.call("POST", "/api/v1/board/threads/"+tid+"/read", bTok, `{bad`); code != 400 {
+		t.Errorf("broken JSON read body = %d, want 400", code)
+	}
 	if code, _ := e.call("POST", "/api/v1/board/threads/nope/read", bTok, `{}`); code != 404 {
 		t.Errorf("unknown thread /read = %d, want 404", code)
 	}
