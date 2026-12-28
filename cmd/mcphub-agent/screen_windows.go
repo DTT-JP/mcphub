@@ -360,22 +360,62 @@ type captureSurface struct {
 	w, h     int
 }
 
+// surfacePool はジオメトリ (w, h) が同じ captureSurface を再利用する。
+// 毎フレームの GetDC / CreateCompatibleDC / CreateDIBSection / DeleteObject を省く。
+var surfacePool struct {
+	mu sync.Mutex
+	s  *captureSurface
+}
+
+func acquireCaptureSurface(rect Rect, clearBits bool) (*captureSurface, error) {
+	surfacePool.mu.Lock()
+	if s := surfacePool.s; s != nil && s.w == rect.Width && s.h == rect.Height {
+		surfacePool.s = nil
+		surfacePool.mu.Unlock()
+		if clearBits && s.dibBits != 0 {
+			clear(unsafeSlice[byte](s.dibBits, s.w*s.h*4))
+		}
+		return s, nil
+	}
+	old := surfacePool.s
+	surfacePool.s = nil
+	surfacePool.mu.Unlock()
+	if old != nil {
+		old.close()
+	}
+	return newCaptureSurface(rect, clearBits)
+}
+
+func releaseCaptureSurface(s *captureSurface) {
+	if s == nil {
+		return
+	}
+	surfacePool.mu.Lock()
+	if surfacePool.s == nil {
+		surfacePool.s = s
+		surfacePool.mu.Unlock()
+		return
+	}
+	surfacePool.mu.Unlock()
+	s.close()
+}
+
 // srcCopyCaptureBlt は画面複写の定数 (SRCCOPY | CAPTUREBLT)。
 // CAPTUREBLT を付けるとレイヤードウィンドウ (DWM 合成) も写る。
 const srcCopyCaptureBlt = 0x00CC0020 | 0x40000000
 
 func makeTopDownBMI(w, h int) []byte {
 	bmi := make([]byte, 40+16) // BITMAPINFOHEADER + 余裕
-	binary.LittleEndian.PutUint32(bmi[0:], 40)                     // biSize
-	binary.LittleEndian.PutUint32(bmi[4:], uint32(int32(w)))       // biWidth
-	binary.LittleEndian.PutUint32(bmi[8:], uint32(-int32(h)))      // biHeight = -h (top-down)
-	binary.LittleEndian.PutUint16(bmi[12:], 1)                     // biPlanes
-	binary.LittleEndian.PutUint16(bmi[14:], 32)                    // biBitCount
-	binary.LittleEndian.PutUint32(bmi[16:], 0)                     // biCompression = BI_RGB
+	binary.LittleEndian.PutUint32(bmi[0:], 40)                // biSize
+	binary.LittleEndian.PutUint32(bmi[4:], uint32(int32(w)))  // biWidth
+	binary.LittleEndian.PutUint32(bmi[8:], uint32(-int32(h))) // biHeight = -h (top-down)
+	binary.LittleEndian.PutUint16(bmi[12:], 1)                // biPlanes
+	binary.LittleEndian.PutUint16(bmi[14:], 32)               // biBitCount
+	binary.LittleEndian.PutUint32(bmi[16:], 0)                // biCompression = BI_RGB
 	return bmi
 }
 
-func newCaptureSurface(rect Rect) (*captureSurface, error) {
+func newCaptureSurface(rect Rect, clearBits bool) (*captureSurface, error) {
 	w, h := rect.Width, rect.Height
 	screenDC, _, dcErr := pGetDC.Call(0)
 	if screenDC == 0 {
@@ -408,7 +448,7 @@ func newCaptureSurface(rect Rect) (*captureSurface, error) {
 		return nil, jobErr("io_error", "ビットマップを描画領域に選べません (SelectObject)")
 	}
 	s := &captureSurface{screenDC: screenDC, memDC: memDC, hbmp: hbmp, oldBmp: old, dibBits: bits, w: w, h: h}
-	if bits != 0 {
+	if clearBits && bits != 0 {
 		// 前の内容を消しておく (PrintWindow が描かなかった領域を黒と判定するため)
 		clear(unsafeSlice[byte](bits, w*h*4))
 	}
@@ -435,32 +475,34 @@ func (s *captureSurface) close() {
 func (s *captureSurface) pixels() (rgba []byte, allBlack bool, err error) {
 	w, h := s.w, s.h
 	n := w * h * 4
-	var buf []byte
+	var src []byte
+	out := make([]byte, n)
 	if s.dibBits != 0 {
-		buf = make([]byte, n)
-		copy(buf, unsafeSlice[byte](s.dibBits, n))
+		src = unsafeSlice[byte](s.dibBits, n)
 	} else {
 		// GetDIBits はビットマップが DC に選ばれたままだと失敗することがあるので、いったん外す
 		pSelectObject.Call(s.memDC, s.oldBmp)
 		defer pSelectObject.Call(s.memDC, s.hbmp)
 		bmi := makeTopDownBMI(w, h)
-		buf = make([]byte, n)
 		lines, _, lastErr := pGetDIBits.Call(s.memDC, s.hbmp, 0, uintptr(h),
-			uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&bmi[0])), 0 /*DIB_RGB_COLORS*/)
+			uintptr(unsafe.Pointer(&out[0])), uintptr(unsafe.Pointer(&bmi[0])), 0 /*DIB_RGB_COLORS*/)
 		if int(lines) != h {
 			return nil, false, jobErr("io_error", fmt.Sprintf("画素を取得できません (GetDIBits: %d/%d 行: %v)", int(lines), h, lastErr))
 		}
+		src = out
 	}
 	allBlack = true
 	for i := 0; i < n; i += 4 {
-		b, g, r := buf[i], buf[i+1], buf[i+2]
+		b, g, r := src[i], src[i+1], src[i+2]
 		if b != 0 || g != 0 || r != 0 {
 			allBlack = false
 		}
-		buf[i], buf[i+2] = r, b // BGRA → RGBA
-		buf[i+3] = 0xff
+		out[i] = r   // BGRA → RGBA
+		out[i+1] = g
+		out[i+2] = b
+		out[i+3] = 0xff
 	}
-	return buf, allBlack, nil
+	return out, allBlack, nil
 }
 
 // grabWindowRGBA は PrintWindow でウィンドウ自身に描かせる。失敗したとき、または
@@ -468,11 +510,11 @@ func (s *captureSurface) pixels() (rgba []byte, allBlack bool, err error) {
 // デスクトップ DC の該当位置から BitBlt (SRCCOPY | CAPTUREBLT) で複写する。
 func grabWindowBGRA(hwnd uintptr, rect Rect) ([]byte, error) {
 	w, h := rect.Width, rect.Height
-	s, err := newCaptureSurface(rect)
+	s, err := acquireCaptureSurface(rect, true)
 	if err != nil {
 		return nil, err
 	}
-	defer s.close()
+	defer releaseCaptureSurface(s)
 
 	pwOk, _, _ := pPrintWindow.Call(hwnd, s.memDC, 2 /*PW_RENDERFULLCONTENT*/)
 	if pwOk != 0 {
@@ -497,11 +539,11 @@ func grabWindowBGRA(hwnd uintptr, rect Rect) ([]byte, error) {
 // grabScreenBGRA は画面全体の指定矩形を BitBlt で複写して 32bit RGBA の画素を取る。
 func grabScreenBGRA(rect Rect) ([]byte, error) {
 	w, h := rect.Width, rect.Height
-	s, err := newCaptureSurface(rect)
+	s, err := acquireCaptureSurface(rect, false)
 	if err != nil {
 		return nil, err
 	}
-	defer s.close()
+	defer releaseCaptureSurface(s)
 	r, _, bltErr := pBitBlt.Call(s.memDC, 0, 0, uintptr(w), uintptr(h),
 		s.screenDC, uintptr(int32(rect.X)), uintptr(int32(rect.Y)), srcCopyCaptureBlt)
 	if r == 0 {
