@@ -40,7 +40,8 @@ func (h *Hub) idempotent(r *http.Request, s *session, fn handler) (int, any, *ap
 		return 0, nil, errBad
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	fp := sha256.Sum256(append([]byte(r.URL.Path+"\x00"), body...))
+	// クエリ (?binary / ?format / ?quality / ?max_width / ?live) も操作内容の一部なので指紋に含める
+	fp := sha256.Sum256(append([]byte(r.URL.Path+"?"+r.URL.RawQuery+"\x00"), body...))
 	gcm, err := idemCipher(r, key)
 	if err != nil {
 		return 0, nil, errInternal

@@ -330,3 +330,36 @@ func TestScreenshotBodyLivePreflight(t *testing.T) {
 		t.Fatal("unknown field must fall back to the shared bucket")
 	}
 }
+
+func TestLiveFrameCORSExposeHeaders(t *testing.T) {
+	e := newEnv(t)
+	e.h.WebClientURL = "https://app.test"
+	w := e.raw("OPTIONS", "/api/v1/devices/x/windows/y/screenshot?live=1", "", nil, "Origin", "https://app.test")
+	if w.Code != 204 {
+		t.Fatalf("OPTIONS = %d, want 204", w.Code)
+	}
+	expose := w.Header().Get("Access-Control-Expose-Headers")
+	for _, h := range []string{"X-Mcphub-Capture-Id", "X-Mcphub-Width", "X-Mcphub-Height", "X-Mcphub-Window-Title"} {
+		if !strings.Contains(expose, h) {
+			t.Errorf("Access-Control-Expose-Headers missing %s: %q", h, expose)
+		}
+	}
+}
+
+func TestIdempotencyFingerprintIncludesQuery(t *testing.T) {
+	e := newEnv(t)
+	a := e.principal("idem-ai", "ai")
+	tok := e.token(a)
+	body := `{"title":"k","body":"b"}`
+	first := e.want(201, "POST", "/api/v1/board/threads?tag=a", tok, body, "Idempotency-Key", "qk1")
+	if first["id"] == nil {
+		t.Fatal("first create missing id")
+	}
+	if code, out := e.call("POST", "/api/v1/board/threads?tag=b", tok, body, "Idempotency-Key", "qk1"); code != 422 {
+		t.Fatalf("same key with changed query = %d %v, want 422", code, out)
+	}
+	again := e.want(201, "POST", "/api/v1/board/threads?tag=a", tok, body, "Idempotency-Key", "qk1")
+	if again["id"] != first["id"] {
+		t.Fatalf("replay id = %v, want %v", again["id"], first["id"])
+	}
+}
