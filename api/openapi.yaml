@@ -180,13 +180,26 @@ paths:
         権限が承認必須の場合は承認待ちを作らず 403 approval_required を返す。
         管理者以外 (AI等) が live=1 を付けても通常撮影として全件記録される (弱化なし)。
         レート制限は管理者セッションの live 要求だけ専用バケット (live_screenshot_rate_per_sec/burst) を使う。
+        v0.2.2: format (png|jpeg)・quality (1..100)・max_width (320..3840)・binary (true/false) を追加 (#26, #27)。
+        ライブ (live=1) の既定は JPEG・live_screenshot_quality (既定70)・live_screenshot_max_width (既定1280)。
+        通常撮影は PNG 既定のまま (quality 未指定時は screenshot_jpeg_quality 既定80 を JPEG フォールバックに使用)。
+        binary=true または Accept: image/* のときは生バイナリ (Content-Type: image/png|image/jpeg) で返し、
+        X-Mcphub-Capture-Id / Width / Height / Rect-X / Rect-Y / Rect-Width / Rect-Height / Window-Title / App ヘッダを付ける。
       x-permission: screen.view
       parameters:
         - {name: live, in: query, required: false, schema: {type: boolean}, description: '1/true でライブ監視モード'}
+        - {name: format, in: query, required: false, schema: {type: string, enum: [png, jpeg]}, description: '画像形式 (無指定は通常撮影 PNG / ライブ JPEG)'}
+        - {name: quality, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 100}, description: 'JPEG 品質 (1..100)'}
+        - {name: max_width, in: query, required: false, schema: {type: integer, minimum: 320, maximum: 3840}, description: '画像の最大幅 (320..3840、縮小時はアスペクト比維持)'}
+        - {name: binary, in: query, required: false, schema: {type: boolean}, description: 'true で生バイナリ応答'}
       responses:
         '200':
           description: OK
-          content: {application/json: {schema: {$ref: '#/components/schemas/Capture'}}}
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Capture'}}
+            image/png: {schema: {type: string, format: binary}}
+            image/jpeg: {schema: {type: string, format: binary}}
+        '400': {description: 不正なクエリ・本文 (format / quality / max_width / live / binary)}
         '403': {description: 権限なし / 承認必須 (approval_required)}
         '423': {description: ロック画面・UAC}
   /api/v1/devices/{id}/windows/{window_id}/input:

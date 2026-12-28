@@ -49,3 +49,7 @@
 - heartbeat 応答に `hub_version` と `min_agent_version` を追加
 - 端末 enrichment: `/api/v1/devices`・`/api/admin/principals`・`/api/admin/principals/{id}`・`/api/admin/dashboard` の device に `agent_version`, `cpu`, `mem_used`, `mem_total` を追加 (heartbeat 受信後)
 - 版の出どころを `internal/hub.Version` に統一 (mcphub / hubctl / MCP initialize / meta)。`hubctl version --all` で Hub / hubctl / 各 Agent の版と互換下限を比較表示
+- スクリーンショット: `format` (png|jpeg)・`quality` (1..100)・`max_width` (320..3840)・`binary` (true/false) をクエリまたは本文に追加。live の既定は JPEG・`live_screenshot_quality` (70)・`live_screenshot_max_width` (1280)。`binary=true` または `Accept: image/*` で生バイナリ + `X-Mcphub-*` ヘッダ (Capture-Id / Width / Height / Rect-X / Rect-Y / Rect-Width / Rect-Height / Window-Title / App)
+- 設定キー追加: `live_screenshot_quality` (既定70, 1..100), `live_screenshot_max_width` (既定1280, 320..3840), `screenshot_jpeg_quality` (既定80, 1..100)。`GET /api/admin/settings` の各キーに `title` / `description` / `unit` / `category` / `deprecated` メタを付与 (全80キー)
+- 共有ファイル統計: `GET /api/v1/files/stats` と `GET /api/admin/files/stats` (`limit_bytes`, `used_bytes`, `free_bytes`, `file_count`, `version_count`, `upload_pending_count`, `upload_pending_bytes`, `by_owner`, `updated_at`)
+- 掲示板未読: `POST /api/v1/board/threads/{id}/read`、`DELETE /api/admin/board/posts/{id}`、`/api/v1/briefing` と badges に `unread_threads`
