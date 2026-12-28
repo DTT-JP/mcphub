@@ -57,8 +57,6 @@ func TestSign(t *testing.T) {
 		e.want(200, "PUT", "/api/admin/principals/"+p.ID+"/grants", e.admin,
 			`[{"permission":"device.view","effect":"allow"},{"permission":"screen.view","effect":"allow"}]`, "If-Match", `"1"`)
 	}
-	e.h.db.Exec(`INSERT INTO grants(principal_id,permission,effect) VALUES(?,'device.view','allow')`, human.ID)
-	e.h.db.Exec(`INSERT INTO grants(principal_id,permission,effect) VALUES(?,'screen.view','allow')`, human.ID)
 	humanTok := e.admin
 	url := "/api/v1/devices/" + pc.ID + "/sign"
 	aiTok, otherTok := e.token(ai), e.token(other)

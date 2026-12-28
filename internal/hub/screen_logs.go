@@ -85,15 +85,34 @@ func (h *Hub) recordScreenshotLog(s *session, deviceID, windowID string, rawJSON
 			}
 		}
 	}
-	if _, err := h.db.Exec(`INSERT INTO screen_logs(id,at,actor_id,actor_kind,device_id,window_id,capture_id,action,mime,width,height,image_file,size)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		id, h.now().Unix(), s.ID, s.Kind, deviceID, windowID, captureID, "screenshot", mime, width, height, imgFile, imgSize); err == nil {
+	winTitle, _ := payload["window_title"].(string)
+	app, _ := payload["app"].(string)
+	winTitle, app = strings.TrimSpace(winTitle), strings.TrimSpace(app)
+	if (winTitle != "" || app != "") && windowID != "" {
+		h.upsertDeviceWindow(deviceID, windowID, winTitle, app)
+	}
+	if (winTitle == "" || app == "") && windowID != "" {
+		t, a := h.lookupDeviceWindow(deviceID, windowID)
+		if winTitle == "" {
+			winTitle = t
+		}
+		if app == "" {
+			app = a
+		}
+	}
+	if _, err := h.db.Exec(`INSERT INTO screen_logs(id,at,actor_id,actor_kind,device_id,window_id,window_title,app,capture_id,action,mime,width,height,image_file,size)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, h.now().Unix(), s.ID, s.Kind, deviceID, windowID, winTitle, app, captureID, "screenshot", mime, width, height, imgFile, imgSize); err == nil {
 		h.publishScreenLog(id)
 	}
 }
 
 // recordScreenActionLogDetail は window_input の操作ログを、job_id と入力引数 (detail) 付きで記録する。
 func (h *Hub) recordScreenActionLogDetail(s *session, deviceID, windowID, captureID, action, jobID string, detail map[string]any) {
+	h.recordScreenActionLogDetailWithWindow(s, deviceID, windowID, captureID, action, jobID, detail, "", "")
+}
+
+func (h *Hub) recordScreenActionLogDetailWithWindow(s *session, deviceID, windowID, captureID, action, jobID string, detail map[string]any, winTitle, app string) {
 	id := randString(14)
 	detailJSON := ""
 	if len(detail) > 0 {
@@ -101,9 +120,19 @@ func (h *Hub) recordScreenActionLogDetail(s *session, deviceID, windowID, captur
 			detailJSON = string(b)
 		}
 	}
-	if _, err := h.db.Exec(`INSERT INTO screen_logs(id,at,actor_id,actor_kind,device_id,window_id,capture_id,action,job_id,detail)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		id, h.now().Unix(), s.ID, s.Kind, deviceID, windowID, captureID, action, jobID, detailJSON); err == nil {
+	winTitle, app = strings.TrimSpace(winTitle), strings.TrimSpace(app)
+	if (winTitle == "" || app == "") && windowID != "" {
+		t, a := h.lookupDeviceWindow(deviceID, windowID)
+		if winTitle == "" {
+			winTitle = t
+		}
+		if app == "" {
+			app = a
+		}
+	}
+	if _, err := h.db.Exec(`INSERT INTO screen_logs(id,at,actor_id,actor_kind,device_id,window_id,window_title,app,capture_id,action,job_id,detail)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, h.now().Unix(), s.ID, s.Kind, deviceID, windowID, winTitle, app, captureID, action, jobID, detailJSON); err == nil {
 		h.publishScreenLog(id)
 	}
 }
@@ -151,7 +180,7 @@ func (h *Hub) cleanupScreenLogs() {
 	_, _ = h.db.Exec(`DELETE FROM screen_logs WHERE seq NOT IN (SELECT seq FROM screen_logs ORDER BY seq DESC LIMIT ?)`, maxCount)
 }
 
-const screenLogSelectSQL = `SELECT seq,id,at,actor_id,actor_kind,device_id,window_id,capture_id,action,mime,width,height,image_file,size,coalesce(job_id,''),coalesce(detail,'')
+const screenLogSelectSQL = `SELECT seq,id,at,actor_id,actor_kind,device_id,window_id,coalesce(window_title,''),coalesce(app,''),capture_id,action,mime,width,height,image_file,size,coalesce(job_id,''),coalesce(detail,'')
 	FROM screen_logs`
 
 func screenLogRowsToItems(rows interface {
@@ -163,8 +192,8 @@ func screenLogRowsToItems(rows interface {
 	for rows.Next() {
 		var seq, at int64
 		var width, height, size int
-		var id, actorID, actorKind, devID, winID, capID, action, mime, imgFile, jobID, detail string
-		if err := rows.Scan(&seq, &id, &at, &actorID, &actorKind, &devID, &winID, &capID, &action, &mime, &width, &height, &imgFile, &size, &jobID, &detail); err != nil {
+		var id, actorID, actorKind, devID, winID, winTitle, app, capID, action, mime, imgFile, jobID, detail string
+		if err := rows.Scan(&seq, &id, &at, &actorID, &actorKind, &devID, &winID, &winTitle, &app, &capID, &action, &mime, &width, &height, &imgFile, &size, &jobID, &detail); err != nil {
 			return nil, err
 		}
 		m := map[string]any{
@@ -173,6 +202,12 @@ func screenLogRowsToItems(rows interface {
 			"window_id": winID, "capture_id": capID, "action": action,
 			"has_image": imgFile != "", "size": size,
 			"_job_id": jobID, "_detail": detail,
+		}
+		if winTitle != "" {
+			m["window_title"] = winTitle
+		}
+		if app != "" {
+			m["app"] = app
 		}
 		if imgFile != "" {
 			m["mime"] = mime
@@ -209,14 +244,14 @@ func (h *Hub) enrichScreenLogItems(items []map[string]any) {
 		}
 	}
 	names := batchPrincipalNames(h, pids)
-	type jobInfo struct{ kind, args string }
+	type jobInfo struct{ kind, args, detail string }
 	jobs := map[string]jobInfo{}
 	if ids := uniqueNonEmpty(jobIDs); len(ids) > 0 {
-		if rows, err := h.db.Query(`SELECT id,kind,args FROM jobs WHERE id IN(`+placeholders(len(ids))+`)`, stringArgs(ids)...); err == nil {
+		if rows, err := h.db.Query(`SELECT id,kind,args,coalesce(detail,'') FROM jobs WHERE id IN(`+placeholders(len(ids))+`)`, stringArgs(ids)...); err == nil {
 			for rows.Next() {
-				var id, kind, args string
-				if rows.Scan(&id, &kind, &args) == nil {
-					jobs[id] = jobInfo{kind, args}
+				var id, kind, args, detail string
+				if rows.Scan(&id, &kind, &args, &detail) == nil {
+					jobs[id] = jobInfo{kind, args, detail}
 				}
 			}
 			rows.Close()
@@ -250,7 +285,7 @@ func (h *Hub) enrichScreenLogItems(items []map[string]any) {
 				}
 			}
 		} else if ji, ok := jobs[jobID]; ok {
-			cmd, ps, detail := describeJobPayload(ji.kind, ji.args)
+			cmd, ps, detail := describeJobPayloadDetail(ji.kind, ji.args, ji.detail)
 			if cmd != "" {
 				it["command"] = cmd
 			}
@@ -260,6 +295,24 @@ func (h *Hub) enrichScreenLogItems(items []map[string]any) {
 			if detail != nil {
 				it["action_detail"] = detail
 			}
+		}
+		devID, _ := it["device_id"].(string)
+		winID, _ := it["window_id"].(string)
+		winTitle, _ := it["window_title"].(string)
+		app, _ := it["app"].(string)
+		if winID != "" && (winTitle == "" || app == "") && devID != "" {
+			t, a := h.lookupDeviceWindow(devID, winID)
+			if t != "" && winTitle == "" {
+				winTitle = t
+				it["window_title"] = t
+			}
+			if a != "" && app == "" {
+				app = a
+				it["app"] = a
+			}
+		}
+		if winID != "" {
+			it["window_label"] = formatWindowLabel(winID, winTitle, app)
 		}
 		if _, has := it["payload_summary"]; !has {
 			if action, _ := it["action"].(string); action != "" {

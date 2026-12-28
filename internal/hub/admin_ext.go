@@ -454,7 +454,7 @@ func (h *Hub) adminListJobs(r *http.Request, s *session) (int, any, *apiError) {
 		args = append(args, like, like, like)
 	}
 	args = append(args, p.Limit+1)
-	rows, err := h.db.Query(`SELECT rowid,id,device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at,args
+	rows, err := h.db.Query(`SELECT rowid,id,device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at,args,coalesce(detail,'')
 		FROM jobs WHERE `+strings.Join(where, " AND ")+` ORDER BY `+p.orderSQL("rowid")+` LIMIT ?`, args...)
 	if err != nil {
 		return 0, nil, errInternal
@@ -465,11 +465,11 @@ func (h *Hub) adminListJobs(r *http.Request, s *session) (int, any, *apiError) {
 	var pids []string
 	for rows.Next() {
 		var rid int64
-		var id, dev, req, kind, state, argsRaw string
+		var id, dev, req, kind, state, argsRaw, detailRaw string
 		var exit sql.NullInt64
 		var trunc bool
 		var created, updated int64
-		if rows.Scan(&rid, &id, &dev, &req, &kind, &state, &exit, &trunc, &created, &updated, &argsRaw) != nil {
+		if rows.Scan(&rid, &id, &dev, &req, &kind, &state, &exit, &trunc, &created, &updated, &argsRaw, &detailRaw) != nil {
 			return 0, nil, errInternal
 		}
 		m := map[string]any{
@@ -480,7 +480,7 @@ func (h *Hub) adminListJobs(r *http.Request, s *session) (int, any, *apiError) {
 		if exit.Valid {
 			m["exit_code"] = exit.Int64
 		}
-		applyJobPayload(m, kind, argsRaw)
+		applyJobPayloadDetail(m, kind, argsRaw, detailRaw)
 		items = append(items, m)
 		seqs = append(seqs, rid)
 		pids = append(pids, dev, req)
@@ -520,12 +520,12 @@ func (h *Hub) adminListJobs(r *http.Request, s *session) (int, any, *apiError) {
 func (h *Hub) adminGetJob(r *http.Request, s *session) (int, any, *apiError) {
 	id := r.PathValue("id")
 	h.sweepJobs()
-	var dev, req, kind, state, argsRaw string
+	var dev, req, kind, state, argsRaw, detailRaw string
 	var exit sql.NullInt64
 	var trunc bool
 	var created, updated int64
-	err := h.db.QueryRow(`SELECT device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at,args FROM jobs WHERE id=?`, id).
-		Scan(&dev, &req, &kind, &state, &exit, &trunc, &created, &updated, &argsRaw)
+	err := h.db.QueryRow(`SELECT device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at,args,coalesce(detail,'') FROM jobs WHERE id=?`, id).
+		Scan(&dev, &req, &kind, &state, &exit, &trunc, &created, &updated, &argsRaw, &detailRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		h.audit(s.ID, "admin.jobs.read", id, false, "not_found")
 		return 0, nil, errNotFound
@@ -540,7 +540,7 @@ func (h *Hub) adminGetJob(r *http.Request, s *session) (int, any, *apiError) {
 	if exit.Valid {
 		m["exit_code"] = exit.Int64
 	}
-	applyJobPayload(m, kind, argsRaw)
+	applyJobPayloadDetail(m, kind, argsRaw, detailRaw)
 	names := batchPrincipalNames(h, []string{dev, req})
 	if n := names[req]; n != "" {
 		m["requester_name"] = n
@@ -883,7 +883,7 @@ func (h *Hub) adminDeleteOAuthClient(r *http.Request, s *session) (int, any, *ap
 }
 
 func (h *Hub) adminListSessions(_ *http.Request, s *session) (int, any, *apiError) {
-	items, err := h.queryAdminTokens(`WHERE type='session' AND revoked_at IS NULL`)
+	items, err := h.queryAdminTokens(`WHERE type='session' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)`, h.now().Unix())
 	if err != nil {
 		return 0, nil, errInternal
 	}
@@ -1062,12 +1062,12 @@ func (h *Hub) recentAuditItems(limit int) []map[string]any {
 
 // jobItemByID は単体取得・SSE event: job で共用する、名前と引数プレビュー付きのジョブ情報 (監査なし)。
 func (h *Hub) jobItemByID(id string) (map[string]any, bool) {
-	var dev, req, kind, state, argsRaw string
+	var dev, req, kind, state, argsRaw, detailRaw string
 	var exit sql.NullInt64
 	var trunc bool
 	var created, updated int64
-	err := h.db.QueryRow(`SELECT device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at,args FROM jobs WHERE id=?`, id).
-		Scan(&dev, &req, &kind, &state, &exit, &trunc, &created, &updated, &argsRaw)
+	err := h.db.QueryRow(`SELECT device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at,args,coalesce(detail,'') FROM jobs WHERE id=?`, id).
+		Scan(&dev, &req, &kind, &state, &exit, &trunc, &created, &updated, &argsRaw, &detailRaw)
 	if err != nil {
 		return nil, false
 	}
@@ -1078,7 +1078,7 @@ func (h *Hub) jobItemByID(id string) (map[string]any, bool) {
 	if exit.Valid {
 		m["exit_code"] = exit.Int64
 	}
-	applyJobPayload(m, kind, argsRaw)
+	applyJobPayloadDetail(m, kind, argsRaw, detailRaw)
 	names := batchPrincipalNames(h, []string{dev, req})
 	if n := names[req]; n != "" {
 		m["requester_name"] = n

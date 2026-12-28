@@ -168,6 +168,7 @@ func Open(dbPath string) (*Hub, error) {
 		{"approvals", "decision_reason", "TEXT"},
 		{"jobs", "cancel", "INTEGER NOT NULL DEFAULT 0"},
 		{"jobs", "deadline", "INTEGER NOT NULL DEFAULT 0"},
+		{"jobs", "detail", "TEXT NOT NULL DEFAULT ''"},
 		{"oauth_clients", "principal_id", "TEXT"},
 		{"principals", "last_seen_at", "INTEGER"},
 		{"principals", "wake_policy", "TEXT NOT NULL DEFAULT ''"},
@@ -191,6 +192,8 @@ func Open(dbPath string) (*Hub, error) {
 		{"approvals", "risk", "TEXT NOT NULL DEFAULT 'medium'"},
 		{"screen_logs", "job_id", "TEXT NOT NULL DEFAULT ''"},
 		{"screen_logs", "detail", "TEXT NOT NULL DEFAULT ''"},
+		{"screen_logs", "window_title", "TEXT NOT NULL DEFAULT ''"},
+		{"screen_logs", "app", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, c[0], c[1]).Scan(&n); err != nil {
 			return nil, err
@@ -222,11 +225,16 @@ func Open(dbPath string) (*Hub, error) {
 		CREATE TABLE IF NOT EXISTS screen_logs(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL, actor_id TEXT NOT NULL DEFAULT '', actor_kind TEXT NOT NULL DEFAULT '', device_id TEXT NOT NULL DEFAULT '', window_id TEXT NOT NULL DEFAULT '', capture_id TEXT NOT NULL DEFAULT '', action TEXT NOT NULL DEFAULT '', mime TEXT NOT NULL DEFAULT '', width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, image_file TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0);
 		CREATE INDEX IF NOT EXISTS screen_logs_at ON screen_logs(at);
 		CREATE INDEX IF NOT EXISTS screen_logs_device ON screen_logs(device_id,seq);
-		CREATE INDEX IF NOT EXISTS screen_logs_capture ON screen_logs(capture_id);`); err != nil {
+		CREATE INDEX IF NOT EXISTS screen_logs_capture ON screen_logs(capture_id);
+		CREATE TABLE IF NOT EXISTS device_windows(device_id TEXT NOT NULL, window_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', app TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY(device_id,window_id));`); err != nil {
 		return nil, fmt.Errorf("schema index: %w", err)
 	}
 	// device 以外の主体に個別ボードIDが無ければ割り当てる
 	if err := h.ensurePrincipalBoardIDs(); err != nil {
+		return nil, err
+	}
+	// 既存DBのadmin(Owner)に未設定の初期許可を補う(既存ルール保持・重複防止・挿入時のみgrants_version加算)
+	if err := h.ensureAdminGrants(); err != nil {
 		return nil, err
 	}
 	// 前回の起動で実行中だった依頼は続けられない
@@ -238,6 +246,57 @@ func Open(dbPath string) (*Hub, error) {
 		return nil, err
 	}
 	return h, nil
+}
+
+func (h *Hub) ensureAdminGrants() error {
+	rows, err := h.db.Query(`SELECT id FROM principals WHERE kind='admin'`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		tx, err := h.db.Begin()
+		if err != nil {
+			return err
+		}
+		inserted := false
+		for _, perm := range permissions {
+			var n int
+			if err := tx.QueryRow(`SELECT count(*) FROM grants WHERE principal_id=? AND permission=?`, id, perm).Scan(&n); err != nil {
+				tx.Rollback()
+				return err
+			}
+			if n > 0 {
+				continue
+			}
+			if _, err := tx.Exec(`INSERT INTO grants(principal_id,permission,effect,device_id,path_prefix,expires_at) VALUES(?,?,'allow','','',NULL)`, id, perm); err != nil {
+				tx.Rollback()
+				return err
+			}
+			inserted = true
+		}
+		if inserted {
+			if _, err := tx.Exec(`UPDATE principals SET grants_version=grants_version+1 WHERE id=?`, id); err != nil {
+				tx.Rollback()
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (h *Hub) ensurePrincipalBoardIDs() error {
@@ -367,6 +426,7 @@ func (h *Hub) Cleanup() {
 	h.db.Exec(`DELETE FROM ai_tasks WHERE state<>'running' AND created_at<?`, old)
 	h.db.Exec(`DELETE FROM approvals WHERE state<>'pending' AND expires_at<? AND coalesce(valid_until,0)<?`, old, h.now().Unix())
 	h.db.Exec(`DELETE FROM tokens WHERE type IN('oauth_access','oauth_refresh') AND expires_at<?`, h.now().Unix())
+	h.db.Exec(`DELETE FROM tokens WHERE type IN('session','ai','device') AND expires_at IS NOT NULL AND expires_at<?`, h.now().Unix())
 	// 一度も許可されなかったOAuthクライアントは早めに消す(既定12時間)
 	dcrOld := h.now().Add(-time.Duration(h.setting("oauth_unused_client_hours")) * time.Hour).Unix()
 	h.db.Exec(`DELETE FROM oauth_clients WHERE principal_id IS NULL AND created_at<?`, dcrOld)

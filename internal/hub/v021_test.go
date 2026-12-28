@@ -33,13 +33,6 @@ func adminID(e *env) string {
 	return id
 }
 
-func grantAdmin(e *env, perms ...string) {
-	id := adminID(e)
-	for _, p := range perms {
-		e.h.db.Exec(`INSERT INTO grants(principal_id,permission,effect) VALUES(?,?,'allow')`, id, p)
-	}
-}
-
 func countRows(e *env, table, where string) int {
 	var n int
 	e.h.db.QueryRow(`SELECT count(*) FROM ` + table + ` WHERE ` + where).Scan(&n)
@@ -254,7 +247,6 @@ func sseJSON(t *testing.T, ev sseEvent) map[string]any {
 
 func TestV021SSEEventSeparationAndBadges(t *testing.T) {
 	e := newEnv(t)
-	grantAdmin(e, "device.view", "screen.view", "cmd.run")
 	d := e.newPC()
 	ai := e.principal("sse-ai", "ai")
 	aiTok := e.token(ai)
@@ -777,7 +769,6 @@ func TestV021DevicesAndPrincipalsEnrichment(t *testing.T) {
 	}
 
 	// 管理者から見ると警告付き
-	grantAdmin(e, "device.view")
 	e.reauth()
 	devsAdmin := e.want(200, "GET", "/api/v1/devices", e.admin, "")["items"].([]any)
 	warn, _ := devsAdmin[0].(map[string]any)["warning"].(string)
@@ -896,7 +887,6 @@ func TestV021MailBatchEnrichment(t *testing.T) {
 
 func TestV021SingleGetsDashboardAndActionTypes(t *testing.T) {
 	e := newEnv(t)
-	grantAdmin(e, "device.view", "screen.view", "cmd.run", "cmd.admin")
 	d := e.newPC()
 	ai := e.principal("dash-ai", "ai")
 	aiTok := e.token(ai)
@@ -1033,7 +1023,6 @@ func completeScreenshotJobs(e *env, pcID string) func() {
 func TestV021LiveScreenshot(t *testing.T) {
 	e := newEnv(t)
 	d := e.newPC()
-	grantAdmin(e, "device.view", "screen.view")
 	ai := e.principal("live-ai", "ai")
 	aiTok := e.token(ai)
 	e.grant(ai.ID, `[{"permission":"device.view","effect":"allow"},{"permission":"screen.view","effect":"allow"}]`)

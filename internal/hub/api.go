@@ -39,7 +39,7 @@ func fail(status int, code, msg string) *apiError {
 	case status == 429:
 		hint = "少し待ってから再試行してください"
 	case code == "forbidden":
-		hint = "権限がありません。オーナーに権限付与または確認を依頼してください"
+		hint = "権限がありません。権限設定・明示的な拒否・緊急停止の状態を確認してください"
 	case code == "approval_required":
 		hint = "オーナーの承認完了後に再試行してください"
 	}

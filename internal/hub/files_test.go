@@ -149,7 +149,13 @@ func TestOwnerUpload(t *testing.T) {
 	e := newEnv(t)
 	var owner string
 	e.h.db.QueryRow(`SELECT id FROM principals WHERE kind='admin'`).Scan(&owner)
-	e.grant(owner, `[{"permission":"file.write","effect":"allow"}]`)
+	// Owner には bootstrap 時に初期グラントが入るため、現在の grants_version に合わせる (#20)
+	var gv int64
+	if err := e.h.db.QueryRow(`SELECT grants_version FROM principals WHERE id=?`, owner).Scan(&gv); err != nil {
+		t.Fatal(err)
+	}
+	e.want(200, "PUT", "/api/admin/principals/"+owner+"/grants", e.admin,
+		`[{"permission":"file.write","effect":"allow"}]`, "If-Match", `"`+itoa(int(gv))+`"`)
 	data := bytes.Repeat([]byte("z"), 2<<20)
 	id, _ := e.start(e.admin, data)
 	url := "/api/v1/uploads/" + id

@@ -5,6 +5,7 @@ package hub
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -359,16 +360,16 @@ func (h *Hub) resolveRefTypeInto(t string, ids []string, out map[refKey]resolved
 		}
 		rows.Close()
 	case "job":
-		rows, err := h.db.Query(`SELECT id,device_id,kind,state,args FROM jobs WHERE id IN(`+ph+`)`, args...)
+		rows, err := h.db.Query(`SELECT id,device_id,kind,state,args,coalesce(detail,'') FROM jobs WHERE id IN(`+ph+`)`, args...)
 		if err != nil {
 			return
 		}
 		for rows.Next() {
-			var id, dev, kind, state, argsRaw string
-			if rows.Scan(&id, &dev, &kind, &state, &argsRaw) != nil {
+			var id, dev, kind, state, argsRaw, detailRaw string
+			if rows.Scan(&id, &dev, &kind, &state, &argsRaw, &detailRaw) != nil {
 				continue
 			}
-			_, summary, _ := describeJobPayload(kind, argsRaw)
+			_, summary, _ := describeJobPayloadDetail(kind, argsRaw, detailRaw)
 			k := refKey{t, id}
 			r := out[k]
 			r.Exists, r.Label, r.Sub = true, excerptText(summary, 80), "状態: "+state
@@ -631,6 +632,184 @@ func (h *Hub) resolveAutoRefs(ids []string) map[string]resolvedRef {
 
 type jobArgsFile struct {
 	Args map[string]any `json:"args"`
+}
+
+// jobDetail は jobs.detail に保存する非秘密の表示用メタデータ (#24/#33 共用)。
+type jobDetail struct {
+	Command        string `json:"command,omitempty"`
+	PayloadSummary string `json:"payload_summary,omitempty"`
+	ActionDetail   any    `json:"action_detail,omitempty"`
+	Cwd            string `json:"cwd,omitempty"`
+	Elevated       bool   `json:"elevated,omitempty"`
+	WindowID       string `json:"window_id,omitempty"`
+	WindowTitle    string `json:"window_title,omitempty"`
+	App            string `json:"app,omitempty"`
+}
+
+func formatWindowLabel(windowID, title, app string) string {
+	switch windowID {
+	case "screen":
+		return "主モニタ全体"
+	case "screen:all":
+		return "全モニタ"
+	}
+	if rest, ok := strings.CutPrefix(windowID, "monitor:"); ok && rest != "" {
+		return "モニタ " + rest
+	}
+	title = strings.TrimSpace(title)
+	app = strings.TrimSpace(app)
+	if title != "" {
+		if app != "" {
+			return title + "（" + app + "） #" + windowID
+		}
+		return title + " #" + windowID
+	}
+	if windowID == "" {
+		return ""
+	}
+	return "ウィンドウID " + windowID
+}
+
+// applyWindowLabelToSummary は承認 summary にウィンドウ表記を補う (#33)。
+// すでに #ID があればそのまま。タイトル未取得時の「ウィンドウID <id>」表記は、
+// 読み出し時にタイトルが分かったら「タイトル（アプリ名） #ID」へ置き換える。
+func applyWindowLabelToSummary(summary, windowID, title, app string) string {
+	if summary == "" || windowID == "" {
+		return summary
+	}
+	title, app = strings.TrimSpace(title), strings.TrimSpace(app)
+	if strings.Contains(summary, "#"+windowID) {
+		return summary
+	}
+	placeholder := "(" + formatWindowLabel(windowID, "", "") + ")"
+	if placeholder != "()" && strings.Contains(summary, placeholder) {
+		if title == "" && app == "" {
+			return summary
+		}
+		return strings.Replace(summary, placeholder, "("+formatWindowLabel(windowID, title, app)+")", 1)
+	}
+	if strings.Contains(summary, "ウィンドウID") || strings.Contains(summary, "モニタ") {
+		return summary
+	}
+	return summary + " (" + formatWindowLabel(windowID, title, app) + ")"
+}
+
+func parseJobDetail(raw string) (jobDetail, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return jobDetail{}, false
+	}
+	var d jobDetail
+	if json.Unmarshal([]byte(raw), &d) != nil {
+		return jobDetail{}, false
+	}
+	return d, d.Command != "" || d.PayloadSummary != "" || d.ActionDetail != nil ||
+		d.Cwd != "" || d.Elevated || d.WindowID != "" || d.WindowTitle != "" || d.App != ""
+}
+
+func buildJobDetailJSON(kind, rawArgs, windowTitle, app string) string {
+	cmd, ps, detail := describeJobPayload(kind, rawArgs)
+	args := parseJobArgs(rawArgs)
+	d := jobDetail{
+		Command:        cmd,
+		PayloadSummary: redactPayloadSummary(ps),
+		ActionDetail:   redactDetailValue(detail),
+		Cwd:            jsonStr(args, "cwd"),
+		WindowID:       jsonStr(args, "window_id"),
+		WindowTitle:    strings.TrimSpace(windowTitle),
+		App:            strings.TrimSpace(app),
+	}
+	if el, ok := args["elevated"].(bool); ok && el {
+		d.Elevated = true
+	}
+	b, err := json.Marshal(d)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+var quotedTextPattern = regexp.MustCompile(`text="(?:\\.|[^"\\])*"`)
+
+// redactPayloadSummary は表示用要約に含まれる入力文字 (text="...") を伏せる。
+// 入力文字やクリップボード本文を jobs.detail・監査・activity に残さない (SECURITY_AUDIT.md)。
+func redactPayloadSummary(summary string) string {
+	if summary == "" || !strings.Contains(summary, "text=") {
+		return summary
+	}
+	return quotedTextPattern.ReplaceAllString(summary, `text="[省略]"`)
+}
+
+// redactDetailValue は表示用メタのうち、本文・入力文字に当たる値を伏せる。
+// command 文字列はジョブ詳細 (jobs.detail) のために残すが、text は文字数だけにする。
+func redactDetailValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if k == "text" {
+				if s, ok := val.(string); ok {
+					out[k] = fmt.Sprintf("(%d文字・省略)", utf8.RuneCountInString(s))
+				} else {
+					out[k] = "[省略]"
+				}
+				continue
+			}
+			out[k] = redactDetailValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = redactDetailValue(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func describeJobPayloadDetail(kind, rawArgs, rawDetail string) (command, payloadSummary string, actionDetail any) {
+	if d, ok := parseJobDetail(rawDetail); ok {
+		ps := d.PayloadSummary
+		if ps == "" {
+			ps = jobKindLabel(kind)
+		}
+		return d.Command, ps, d.ActionDetail
+	}
+	return describeJobPayload(kind, rawArgs)
+}
+
+func applyJobPayloadDetail(m map[string]any, kind, rawArgs, rawDetail string) {
+	if d, ok := parseJobDetail(rawDetail); ok {
+		if d.Command != "" {
+			m["command"] = d.Command
+		}
+		if d.PayloadSummary != "" {
+			m["payload_summary"] = d.PayloadSummary
+		} else {
+			m["payload_summary"] = jobKindLabel(kind)
+		}
+		if d.ActionDetail != nil {
+			m["action_detail"] = d.ActionDetail
+		}
+		if d.Cwd != "" {
+			m["cwd"] = d.Cwd
+		}
+		if d.Elevated || kind == "command" {
+			m["elevated"] = d.Elevated
+		}
+		if d.WindowID != "" {
+			m["window_id"] = d.WindowID
+		}
+		if d.WindowTitle != "" {
+			m["window_title"] = d.WindowTitle
+		}
+		if d.App != "" {
+			m["app"] = d.App
+		}
+		return
+	}
+	applyJobPayload(m, kind, rawArgs)
 }
 
 func parseJobArgs(raw string) map[string]any {

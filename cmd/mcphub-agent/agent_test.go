@@ -184,6 +184,17 @@ func (f *fakeBackend) WindowRect(id string) (Rect, bool) {
 	return r, ok
 }
 
+func (f *fakeBackend) WindowMeta(id string) (string, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, w := range f.wins {
+		if w.WindowID == id {
+			return w.Title, w.Process
+		}
+	}
+	return "", ""
+}
+
 func (f *fakeBackend) Capture(id string, maxBytes int64) ([]byte, string, Rect, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -475,6 +486,67 @@ func TestAgentScreenshotAndInputRules(t *testing.T) {
 		t.Fatal("SetHubStop が効かない")
 	}
 	a.SetHubStop(false)
+}
+
+func TestAgentWindowMetaInResults(t *testing.T) {
+	h := newFakeHub(t)
+	screen := Rect{X: 10, Y: 20, Width: 100, Height: 50}
+	be := &fakeBackend{
+		rects:      map[string]Rect{"101": screen, "screen": screen},
+		captureImg: []byte("PNGDATA"),
+		wins:       []Window{{WindowID: "101", Title: "メモ帳", Process: "notepad.exe", Rect: screen}},
+	}
+	a := newTestAgent(t, h, be)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { a.Run(ctx); close(done) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Run が止まらない")
+		}
+	}()
+
+	// 直接の screenshot 応答メタ（ウィンドウ指定／画面全体）
+	cap, err := a.screenshot("101")
+	if err != nil || cap.WindowTitle != "メモ帳" || cap.App != "notepad.exe" {
+		t.Fatalf("screenshot meta = (%q, %q, %v)", cap.WindowTitle, cap.App, err)
+	}
+	capScreen, err := a.screenshot("screen")
+	if err != nil || capScreen.WindowTitle != "" || capScreen.App != "" {
+		t.Fatalf("special screenshot meta = (%q, %q, %v)", capScreen.WindowTitle, capScreen.App, err)
+	}
+
+	// screenshot ジョブ結果
+	h.push(job{ID: "ss", Kind: "screenshot", Args: map[string]any{"window_id": "101"}})
+	ev := h.waitEvent(t, "ss", 3*time.Second, func(ev map[string]any) bool { return ev["state"] == "succeeded" })
+	var sc Capture
+	json.Unmarshal(evData(ev), &sc)
+	if sc.WindowTitle != "メモ帳" || sc.App != "notepad.exe" {
+		t.Fatalf("screenshot job meta = (%q, %q)", sc.WindowTitle, sc.App)
+	}
+
+	// window_state ジョブ結果
+	h.push(job{ID: "ws", Kind: "window_state", Args: map[string]any{"window_id": "101", "action": "focus"}})
+	ev = h.waitEvent(t, "ws", 3*time.Second, func(ev map[string]any) bool { return ev["state"] == "succeeded" })
+	var meta map[string]any
+	json.Unmarshal(evData(ev), &meta)
+	if meta["window_id"] != "101" || meta["window_title"] != "メモ帳" || meta["app"] != "notepad.exe" {
+		t.Fatalf("window_state meta = %v", meta)
+	}
+
+	// input ジョブ結果
+	h.push(job{ID: "in", Kind: "input", Args: map[string]any{
+		"window_id": "101", "capture_id": cap.CaptureID, "action": "click", "at": map[string]any{"x": 5, "y": 5},
+	}})
+	ev = h.waitEvent(t, "in", 3*time.Second, func(ev map[string]any) bool { return ev["state"] == "succeeded" })
+	meta = nil
+	json.Unmarshal(evData(ev), &meta)
+	if meta["window_id"] != "101" || meta["window_title"] != "メモ帳" || meta["app"] != "notepad.exe" {
+		t.Fatalf("input meta = %v", meta)
+	}
 }
 
 func TestParseScreenTarget(t *testing.T) {
