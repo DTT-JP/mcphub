@@ -215,6 +215,20 @@ func TestLiveScreenshotOptionsValidation(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("screenshot job was not dispatched")
 	}
+
+	// format=jpeg で quality 未指定なら settings の screenshot_jpeg_quality (既定 80) を渡す
+	gotArgs2 := make(chan map[string]any, 1)
+	stopHelper2 := finishPlainScreenshotJobs(e, d.id, gotArgs2)
+	e.want(200, "POST", url+"?format=jpeg", e.admin, "")
+	stopHelper2()
+	select {
+	case args := <-gotArgs2:
+		if args["format"] != "jpeg" || args["quality"] != float64(80) {
+			t.Fatalf("default jpeg quality args = %#v, want quality=80", args)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("default-jpeg screenshot job was not dispatched")
+	}
 }
 
 // finishPlainScreenshotJobs は通常撮影ジョブを旧エージェント同様に JSON で完了させ、dispatch 時の引数を記録する。

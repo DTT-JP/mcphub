@@ -410,6 +410,10 @@ func (h *Hub) screenshot(r *http.Request, s *session) (int, any, *apiError) {
 		}
 		return code, res, ae
 	}
+	// 通常撮影で JPEG を明示して quality 未指定なら、設定の既定品質を渡す
+	if opts.Format == "jpeg" && opts.Quality == 0 {
+		opts.Quality = int(h.setting("screenshot_jpeg_quality"))
+	}
 	args := screenshotJobArgs(winID, opts, false)
 	code, bodyOut, ae := h.run(r, s, dev, "screenshot", "ウィンドウの撮影", args,
 		Access{Permission: "screen.view", DeviceID: dev})

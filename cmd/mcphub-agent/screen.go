@@ -105,9 +105,7 @@ func normalizeCaptureOpts(format string, quality, maxWidth int) (CaptureOpts, er
 	if maxWidth != 0 && (maxWidth < 320 || maxWidth > 3840) {
 		return CaptureOpts{}, jobErr("bad_args", "max_width は 320..3840 にしてください")
 	}
-	if f == "jpeg" && quality == 0 {
-		quality = 80
-	}
+	// quality 未指定 (0) のときの既定は Hub が settings から決めて引数で渡す
 	return CaptureOpts{Format: f, Quality: quality, MaxWidth: maxWidth}, nil
 }
 

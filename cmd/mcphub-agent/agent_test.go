@@ -921,8 +921,12 @@ func TestNormalizeCaptureOptsAndLiveUpload(t *testing.T) {
 		wantCode(t, err, "bad_args")
 	}
 	opts, err := normalizeCaptureOpts("JPG", 0, 1280)
-	if err != nil || opts.Format != "jpeg" || opts.Quality != 80 || opts.MaxWidth != 1280 {
+	if err != nil || opts.Format != "jpeg" || opts.Quality != 0 || opts.MaxWidth != 1280 {
 		t.Fatalf("normalize = %+v, %v", opts, err)
+	}
+	// 品質は Hub が settings の既定 (screenshot_jpeg_quality) を渡す
+	if opts, err := normalizeCaptureOpts("jpeg", 80, 0); err != nil || opts.Quality != 80 {
+		t.Fatalf("normalize quality = %+v, %v", opts, err)
 	}
 
 	h := newFakeHub(t)
