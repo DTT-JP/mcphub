@@ -71,7 +71,8 @@ var builtinGuides = []guideEntry{
 		Body: `# 共有ファイル
 - **一覧 (` + "`files_list`" + `)**: 最新のみが既定（旧版が必要な時のみ ` + "`include_history: true`" + `）。
 - **読取 (` + "`file_read`" + `)**: ` + "`offset`" + ` / ` + "`length`" + ` で必要範囲だけ取得。
-- **書込 (` + "`file_write`" + `)**: ` + "`mode: create|overwrite|append`" + `。上書き時は ` + "`if_match`" + ` を指定。`,
+- **書込 (` + "`file_write`" + `)**: ` + "`mode: create|overwrite|append`" + `。上書き時は ` + "`if_match`" + ` を指定。
+- **容量確認 (` + "`files_stats`" + `)**: 使用量・空き容量・件数を確認してから大きなファイルを置く。`,
 	},
 	{
 		ID:      "ai_tasks",
