@@ -1,0 +1,86 @@
+package hub
+
+import (
+	"net/http"
+)
+
+type fileOwnerStats struct {
+	OwnerID   string `json:"owner_id"`
+	OwnerName string `json:"owner_name"`
+	FileCount int64  `json:"file_count"`
+	UsedBytes int64  `json:"used_bytes"`
+}
+
+func (h *Hub) buildFileStats() (map[string]any, *apiError) {
+	limit := h.setting("shared_storage_max_bytes")
+	var used, versionCount, fileCount, pendingCount, pendingBytes int64
+	if err := h.db.QueryRow(`SELECT coalesce(sum(size),0), count(*) FROM files WHERE complete=1`).
+		Scan(&used, &versionCount); err != nil {
+		return nil, errInternal
+	}
+	if err := h.db.QueryRow(`SELECT count(*) FROM files WHERE complete=1 AND is_latest=1`).
+		Scan(&fileCount); err != nil {
+		return nil, errInternal
+	}
+	if err := h.db.QueryRow(`SELECT count(*), coalesce(sum(size),0) FROM files WHERE complete=0`).
+		Scan(&pendingCount, &pendingBytes); err != nil {
+		return nil, errInternal
+	}
+
+	rows, err := h.db.Query(`SELECT owner_id, count(*), coalesce(sum(size),0)
+		FROM files WHERE complete=1 GROUP BY owner_id ORDER BY sum(size) DESC, owner_id ASC`)
+	if err != nil {
+		return nil, errInternal
+	}
+	byOwner := []fileOwnerStats{}
+	var ownerIDs []string
+	for rows.Next() {
+		var o fileOwnerStats
+		if err := rows.Scan(&o.OwnerID, &o.FileCount, &o.UsedBytes); err != nil {
+			rows.Close()
+			return nil, errInternal
+		}
+		byOwner = append(byOwner, o)
+		ownerIDs = append(ownerIDs, o.OwnerID)
+	}
+	rowsErr := rows.Err()
+	rows.Close()
+	if rowsErr != nil {
+		return nil, errInternal
+	}
+	names := batchPrincipalNames(h, ownerIDs)
+	for i := range byOwner {
+		byOwner[i].OwnerName = names[byOwner[i].OwnerID]
+	}
+
+	free := limit - used
+	if free < 0 {
+		free = 0
+	}
+	return map[string]any{
+		"limit_bytes":          limit,
+		"used_bytes":           used,
+		"free_bytes":           free,
+		"file_count":           fileCount,
+		"version_count":        versionCount,
+		"upload_pending_count": pendingCount,
+		"upload_pending_bytes": pendingBytes,
+		"by_owner":             byOwner,
+		"updated_at":           rfc(h.now().Unix()),
+	}, nil
+}
+
+// fileStats は GET /api/v1/files/stats（AI・人間向け）。
+func (h *Hub) fileStats(_ *http.Request, s *session) (int, any, *apiError) {
+	if !h.may(s, "file.read") {
+		if h.isStopped(s.Principal, Access{Permission: "file.read"}) {
+			return 0, nil, permissionStoppedError("file.read")
+		}
+		return 0, nil, errForbid
+	}
+	out, e := h.buildFileStats()
+	if e != nil {
+		return 0, nil, e
+	}
+	return 200, out, nil
+}
