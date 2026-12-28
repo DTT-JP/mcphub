@@ -72,20 +72,20 @@ func TestProofLogsRejectReason(t *testing.T) {
 
 	// 4. 期限切れのチャレンジ → challenge_expired
 	expired := e.challenge()
-	e.clock = e.clock.Add(time.Duration(e.h.setting("challenge_sec")+5) * time.Second)
+	e.clock.add(time.Duration(e.h.setting("challenge_sec")+5) * time.Second)
 	code, out = e.send("GET", path, e.admin, "", sign(expired, "GET", path, "", clientOnly)...)
 	wantReason("challenge_expired", code, out)
 
 	// 5. 別のクライアントのチャレンジ → challenge_client_mismatch
 	e.h.mu.Lock()
-	e.h.challenges["other-client-challenge"] = challenge{clientID: "someone-else", expires: e.clock.Add(time.Minute).Unix()}
+	e.h.challenges["other-client-challenge"] = challenge{clientID: "someone-else", expires: e.clock.now().Add(time.Minute).Unix()}
 	e.h.mu.Unlock()
 	code, out = e.send("GET", path, e.admin, "", sign("other-client-challenge", "GET", path, "", clientOnly)...)
 	wantReason("challenge_client_mismatch", code, out)
 
 	// 6. チャレンジを出したあとにクライアントが失効していた → client_not_found
 	orphan := e.challenge()
-	if _, err := e.h.db.Exec(`UPDATE clients SET revoked_at=? WHERE id=?`, e.clock.Unix(), e.clientID); err != nil {
+	if _, err := e.h.db.Exec(`UPDATE clients SET revoked_at=? WHERE id=?`, e.clock.now().Unix(), e.clientID); err != nil {
 		t.Fatal(err)
 	}
 	code, out = e.send("GET", path, e.admin, "", sign(orphan, "GET", path, "", clientOnly)...)

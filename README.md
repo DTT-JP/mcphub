@@ -18,7 +18,8 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/remove.s
 ```
 
 - 未導入なら `install.sh`、導入済みなら `update.sh` / `remove.sh` です。導入済みで `install.sh` を実行しても何も書き換えず、「更新は `sudo bash update.sh`、削除は `sudo bash remove.sh`」と案内して終わります (上書き再インストールは `install.sh --force`)。
-- `update.sh` は両バイナリ (mcphub / hubctl) の取得 → SHA-256 検証 → バックアップ → 置換 → ユニット再生成 → `systemctl restart mcphub` → 起動確認 (失敗時は自動で元に戻す) → VERSION 更新。`update --check` で確認だけ、`--version v0.1.3` (または `--version 0.1.3`) で版指定、`--force` で同じ版の入れ直し。未導入なら「導入は `sudo bash install.sh` です。」で exit 1。
+- `update.sh` は両バイナリ (mcphub / hubctl) の取得 → **Ed25519 署名検証 (`SHA256SUMS.txt.sig`・固定の公開鍵) → SHA-256 検証** → サービス停止 → バックアップ (バイナリ + DB + 設定) → 置換 → ユニット再生成 → `systemctl restart mcphub` → 起動確認 (失敗時はバイナリと DB・設定を元に戻す) → VERSION 更新。`update --check` で確認だけ、`--version v0.1.3` (または `--version 0.1.3`) で版指定、`--force` で同じ版の入れ直し。未導入なら「導入は `sudo bash install.sh` です。」で exit 1。
+- 署名は Linux の `install.sh` / `update.sh` (`hub.sh`) と Windows の `update.ps1` の両方で、固定の Ed25519 公開鍵 (`internal/selfupdate/selfupdate.go` の `DefaultPubKey`) を使って検証します。**署名なし・署名の改ざん・一覧やバイナリの改ざん・検証手段なし** (OpenSSL 3.0 未満など) のときは、何も入れ替えず exit 1 で終わります。タグのリリースでは署名鍵 (GitHub Secrets `MCPHUB_RELEASE_SIGNING_KEY`) が無ければ CI が失敗します。
 - `remove.sh` はサービス停止・無効化、ユニットとバイナリを削除。既定では設定 (`/etc/mcphub`) とデータ置き場を残し (消すか確認します)、`--purge` で両方と `mcphub` ユーザーも削除。未導入なら何も変更せず exit 0。
 - 壊れたときの緊急修復は `hub.sh` のレスキューメニューです (導入済みなら自動でメニュー: `1` 状態診断 / `2` サービス再起動 / `3` バイナリ再配置 / `4` 権限・所有者の修復 / `5` 設定の作り直し / `6` systemd ユニット再生成 / `7` インストール / `8` 最新へ更新 / `9` アンインストール / `0`・`q` 終了)。直接コマンドも指定できます: `… | sudo bash -s -- status` / `configure` / `update` / `remove` / `install`:
 
@@ -35,7 +36,44 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh |
 2. 最後の画面で「端末の登録 (ペアリング) を今すぐ始める」にチェックが入ったまま「完了」→ 8文字のコードを表示
 3. Hub に登録済みの端末から承認: `hubctl approve XXXXXXXX`（従来の `hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'` でも同じ。`hubctl` を引数なしで起動するTUIの「2 PC」→ `a` でも承認できます）
 
-更新はスタートメニューの「MCP Hub Agent」→「MCP Hub Agent を更新」(`update.ps1`: 版の比較・SHA-256 照合・バックアップ・起動しなければ自動で元に戻す。`config.json`/`token.dat` は保持)。
+更新はスタートメニューの「MCP Hub Agent」→「MCP Hub Agent を更新」(`update.ps1`: 版の比較・Ed25519 署名検証 (`SHA256SUMS.txt.sig`)・SHA-256 照合・バックアップ・起動しなければ自動で元に戻す。`config.json`/`token.dat` は保持)。
+
+## 更新のバックアップと復元
+
+`update.sh` (`hub.sh update`) は、更新の前にサービスを止めて停止を確認してから、次の内容を `/var/backups/mcphub/<日時>/` (root のみ読める `700`) に保存します。
+
+- バイナリ: `mcphub` / `hubctl` (置き換え前のもの)
+- データベース: 設定の `data_dir` (`/etc/mcphub/hub.toml` の `data_dir`、既定は `/var/lib/mcphub`) にある `mcphub.db` と、あれば `mcphub.db-wal` / `mcphub.db-shm`
+- 設定: `/etc/mcphub/hub.toml` と `/etc/mcphub/env`
+- 戻すときに使う所有者・権限の控え: `backup.meta`
+
+動き:
+
+- **バックアップに失敗したとき**は、何も入れ替えずに元のサービスを再開して `exit 1` で終わります。
+- **新しいバイナリで起動しなかったとき**は、サービスを止めて、バックアップからバイナリと DB・設定を元の所有者と権限で戻し、前の版で起動し直します (成功しても失敗しても `exit 1` とメッセージでバックアップ先を表示)。
+- ふつうに更新できたときもバックアップは残ります (古いバックアップの自動削除はしません)。
+
+手動で元に戻すとき (バックアップが `/var/backups/mcphub/20261228-100000`、データ置き場が `/var/lib/mcphub` の場合):
+
+```bash
+sudo systemctl stop mcphub
+# バイナリを戻す
+sudo cp -p /var/backups/mcphub/20261228-100000/mcphub /usr/local/bin/mcphub
+sudo cp -p /var/backups/mcphub/20261228-100000/hubctl  /usr/local/bin/hubctl
+# DB を戻す (バックアップにある -wal / -shm も一緒に。無い -wal/-shm は消す)
+ls /var/backups/mcphub/20261228-100000/mcphub.db*
+sudo cp -p /var/backups/mcphub/20261228-100000/mcphub.db /var/lib/mcphub/mcphub.db
+sudo cp -p /var/backups/mcphub/20261228-100000/mcphub.db-wal /var/lib/mcphub/ 2>/dev/null || sudo rm -f /var/lib/mcphub/mcphub.db-wal
+sudo cp -p /var/backups/mcphub/20261228-100000/mcphub.db-shm /var/lib/mcphub/ 2>/dev/null || sudo rm -f /var/lib/mcphub/mcphub.db-shm
+sudo chown mcphub:mcphub /var/lib/mcphub/mcphub.db*
+# 設定と env を戻す
+sudo cp -p /var/backups/mcphub/20261228-100000/hub.toml /etc/mcphub/hub.toml
+sudo cp -p /var/backups/mcphub/20261228-100000/env     /etc/mcphub/env
+sudo systemctl start mcphub
+sudo systemctl status mcphub --no-pager
+```
+
+戻したあとは `backup.meta` の権限・所有者 (`uid|gid|mode`) と `stat` の値を見比べれば、権限まで戻ったか確かめられます。
 アンインストールは Windows の「設定 > アプリ」から (トークンと設定を消すか聞かれます)。
 
 ## まず読むもの
@@ -58,7 +96,7 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh |
 - `dist/` … ビルド済みバイナリと SHA256SUMS.txt
 - `.github/workflows/ci.yml` … テスト → 4バイナリのビルド → `mcphub-agent-setup.exe` を windows-latest でビルド → v* タグで Release 公開
 
-## ビルド(Go 1.25)
+## ビルド(Go 1.26.12)
 ```bash
 go mod tidy
 go test ./...

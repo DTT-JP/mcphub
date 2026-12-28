@@ -91,7 +91,7 @@ func TestCIMDFlow(t *testing.T) {
 	e.h.PublicURL, e.h.WebClientURL = "https://hub.test", "https://app.test"
 	h := e.h.Handler()
 	serve := func(method, path, ctype, body string, headers ...string) *httptest.ResponseRecorder {
-		e.clock = e.clock.Add(time.Second)
+		e.clock.add(time.Second)
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		r.Header.Set("Content-Type", ctype)
 		for i := 0; i+1 < len(headers); i += 2 {
@@ -172,7 +172,7 @@ func TestCIMDFlow(t *testing.T) {
 	}
 	// 期限が過ぎたら取り直す
 	atomic.StoreInt32(&fetches, 0)
-	e.clock = e.clock.Add(2 * time.Hour)
+	e.clock.add(2 * time.Hour)
 	w = serve("GET", "/authorize?"+q.Encode(), "", "")
 	if w.Code != 302 || atomic.LoadInt32(&fetches) != 1 {
 		t.Fatalf("再取得していない: %d %d", w.Code, fetches)

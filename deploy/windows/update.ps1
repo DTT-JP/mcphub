@@ -8,7 +8,8 @@
 #
 # やること:
 #   1. 今の版 (version.txt と mcphub-agent.exe -version) と GitHub の latest Release のタグを比べる
-#   2. mcphub-agent.exe (と入っていれば hubctl.exe) と SHA256SUMS.txt を取得し、SHA-256 を照合する
+#   2. mcphub-agent.exe (と入っていれば hubctl.exe) と SHA256SUMS.txt・SHA256SUMS.txt.sig を取得し、
+#      固定した Ed25519 公開鍵で SHA256SUMS.txt の署名を検証してから SHA-256 を照合する
 #   3. MCPHubAgent タスクとプロセスを止め、今の exe を %ProgramData%\mcphub-agent-backup\<日時>\ にバックアップ
 #   4. 同じフォルダに作った一時ファイル経由で入れ替え (ACL はそのまま)、タスクを開始
 #   5. 起動しなければ自動で元に戻す
@@ -68,6 +69,130 @@ function Get-ExpectedHash {
         }
     }
     return ''
+}
+
+# ---- Ed25519 署名検証 (SHA256SUMS.txt.sig は 128 文字の hex、公開鍵は固定) ----
+# Windows PowerShell 5.1 でも動くよう、.NET の BigInteger だけで実装する (外部ツール不要)。
+# 公開鍵は internal/selfupdate/selfupdate.go の DefaultPubKey と同じ値をここに固定で持つ。
+$script:ReleasePubKeyHex = '5b19f10b08534ffc9c626b76e1f9984077efb5ae5e5538cca20dfd44f8594354'
+$script:Ed25519Ctx = $null
+
+function ConvertFrom-HexString {
+    param([string]$Hex)
+    if ($null -eq $Hex) { return $null }
+    $Hex = $Hex.Trim()
+    if ($Hex -notmatch '^[0-9a-fA-F]+$' -or ($Hex.Length % 2) -ne 0) { return $null }
+    $bytes = New-Object byte[] ($Hex.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        $bytes[$i] = [Convert]::ToByte($Hex.Substring($i * 2, 2), 16)
+    }
+    return ,$bytes
+}
+
+function Get-Ed25519Context {
+    if ($null -ne $script:Ed25519Ctx) { return $script:Ed25519Ctx }
+    $q = [System.Numerics.BigInteger]::Pow(2, 255) - 19
+    $l = [System.Numerics.BigInteger]::Pow(2, 252) + [System.Numerics.BigInteger]::Parse('27742317777372353535851937790883648493')
+    $d = [System.Numerics.BigInteger]::Parse('37095705934669439343138083508754565189542113879843219016388785533085940283555')
+    $ii = [System.Numerics.BigInteger]::Parse('19681161376707505956807079304988542015446066515923890162744021073123829784752')
+    $bx = [System.Numerics.BigInteger]::Parse('15112221349535400772501151409588531511454012693041857206046113283949847762202')
+    $by = [System.Numerics.BigInteger]::Parse('46316835694926478169428394003475163141307993866256225615783033603165251855960')
+    $script:Ed25519Ctx = @{ Q = $q; L = $l; D = $d; I = $ii; BX = $bx; BY = $by; E = [System.Numerics.BigInteger]::Divide($q + 3, 8); QMinus2 = $q - 2 }
+    return $script:Ed25519Ctx
+}
+
+# Edwards 曲線 -x^2 + y^2 = 1 + d x^2 y^2 の点の加算 (アフィン座標、点は @(x, y))
+function Invoke-EdPointAdd {
+    param($P1, $P2, $Ctx)
+    $mod = $Ctx.Q; $dd = $Ctx.D
+    $x1 = $P1[0]; $y1 = $P1[1]; $x2 = $P2[0]; $y2 = $P2[1]
+    $x1x2 = ($x1 * $x2) % $mod
+    $y1y2 = ($y1 * $y2) % $mod
+    $t = ((($dd * $x1x2) % $mod) * $y1y2) % $mod
+    $numx = (($x1 * $y2) + ($y1 * $x2)) % $mod
+    $numy = ($y1y2 + $x1x2) % $mod
+    $denx = (1 + $t) % $mod
+    $deny = ((1 - $t) % $mod + $mod) % $mod
+    $x3 = ($numx * [System.Numerics.BigInteger]::ModPow($denx, $Ctx.QMinus2, $mod)) % $mod
+    $y3 = ($numy * [System.Numerics.BigInteger]::ModPow($deny, $Ctx.QMinus2, $mod)) % $mod
+    return @($x3, $y3)
+}
+
+function Invoke-EdScalarMult {
+    param([System.Numerics.BigInteger]$Scalar, $P, $Ctx)
+    $Q = @([System.Numerics.BigInteger]::Zero, [System.Numerics.BigInteger]::One)
+    $N = $P
+    $k = $Scalar
+    while ($k -gt 0) {
+        if (($k % 2) -ne 0) {
+            $Q = Invoke-EdPointAdd $Q $N $Ctx
+        }
+        $N = Invoke-EdPointAdd $N $N $Ctx
+        $k = $k / 2
+    }
+    return $Q
+}
+
+# 32 バイトの圧縮表現を点 @(x, y) に戻す。曲線上に無ければ $null
+function ConvertTo-EdPoint {
+    param([byte[]]$Bytes, $Ctx)
+    if ($null -eq $Bytes -or $Bytes.Length -ne 32) { return $null }
+    $q = $Ctx.Q
+    $b = New-Object byte[] 32
+    [Array]::Copy($Bytes, 0, $b, 0, 32)
+    $sign = ($b[31] -band 0x80) -ne 0
+    $b[31] = [byte]($b[31] -band 0x7F)
+    $y = New-Object System.Numerics.BigInteger -ArgumentList (,$b)
+    if ($y -lt 0 -or $y -ge $q) { return $null }
+    $y2 = ($y * $y) % $q
+    $num = ((($y2 - 1) % $q) + $q) % $q
+    $den = (($Ctx.D * $y2 + 1) % $q + $q) % $q
+    $xx = ($num * [System.Numerics.BigInteger]::ModPow($den, $Ctx.QMinus2, $q)) % $q
+    $x = [System.Numerics.BigInteger]::ModPow($xx, $Ctx.E, $q)
+    if ((((($x * $x - $xx) % $q) + $q) % $q) -ne 0) {
+        $x = ($x * $Ctx.I) % $q
+    }
+    if ((((($x * $x - $xx) % $q) + $q) % $q) -ne 0) { return $null }
+    if ((($x % 2) -ne 0) -ne $sign) { $x = $q - $x }
+    if ($x -ge $q) { return $null }
+    return @($x, $y)
+}
+
+# Ed25519 署名 (64 バイト) をメッセージと 64 文字 hex の公開鍵で検証する
+function Test-Ed25519Signature {
+    param([byte[]]$Message, [byte[]]$Signature, [string]$PublicKeyHex)
+    if ($null -eq $Message -or $null -eq $Signature -or $Signature.Length -ne 64) { return $false }
+    $pub = ConvertFrom-HexString $PublicKeyHex
+    if ($null -eq $pub -or $pub.Length -ne 32) { return $false }
+    $ctx = Get-Ed25519Context
+    $l = $ctx.L
+    $rb = New-Object byte[] 32
+    $sb = New-Object byte[] 32
+    [Array]::Copy($Signature, 0, $rb, 0, 32)
+    [Array]::Copy($Signature, 32, $sb, 0, 32)
+    $R = ConvertTo-EdPoint $rb $ctx
+    if ($null -eq $R) { return $false }
+    $A = ConvertTo-EdPoint $pub $ctx
+    if ($null -eq $A) { return $false }
+    $sb33 = New-Object byte[] 33
+    [Array]::Copy($sb, 0, $sb33, 0, 32)
+    $S = New-Object System.Numerics.BigInteger -ArgumentList (,$sb33)
+    if ($S -lt 0 -or $S -ge $l) { return $false }
+    $sha = [System.Security.Cryptography.SHA512]::Create()
+    $ms = New-Object System.IO.MemoryStream
+    $ms.Write($rb, 0, 32)
+    $ms.Write($pub, 0, 32)
+    $ms.Write($Message, 0, $Message.Length)
+    $digest = $sha.ComputeHash($ms.ToArray())
+    $ms.Dispose()
+    $sha.Dispose()
+    $kb = New-Object byte[] 65
+    [Array]::Copy($digest, 0, $kb, 0, 64)
+    $k = (New-Object System.Numerics.BigInteger -ArgumentList (,$kb)) % $l
+    $lhs = Invoke-EdScalarMult $S @($ctx.BX, $ctx.BY) $ctx
+    $kA = Invoke-EdScalarMult $k $A $ctx
+    $rhs = Invoke-EdPointAdd $R $kA $ctx
+    return ($lhs[0] -eq $rhs[0] -and $lhs[1] -eq $rhs[1])
 }
 
 # mcphub-agent.exe は GUI 版 (-H=windowsgui) なので、普通に & $Exe -version と書くと
@@ -185,6 +310,27 @@ try {
     $base = 'https://github.com/' + $Repo + '/releases/download/' + $target
     $ProgressPreference = 'SilentlyContinue'
     Invoke-WebRequest -Uri ($base + '/SHA256SUMS.txt') -OutFile (Join-Path $tmpDir 'SHA256SUMS.txt') -UseBasicParsing
+    try {
+        Invoke-WebRequest -Uri ($base + '/SHA256SUMS.txt.sig') -OutFile (Join-Path $tmpDir 'SHA256SUMS.txt.sig') -UseBasicParsing
+    } catch {
+        throw ('署名ファイル SHA256SUMS.txt.sig を取得できませんでした (署名なしのため中止します): ' + $_.Exception.Message)
+    }
+    $sumsPath = Join-Path $tmpDir 'SHA256SUMS.txt'
+    $sigPath = Join-Path $tmpDir 'SHA256SUMS.txt.sig'
+    $sigText = ''
+    if (Test-Path $sigPath) {
+        $sigText = [string](Get-Content -Path $sigPath -Raw)
+        $sigText = $sigText.Trim()
+    }
+    if ($sigText -notmatch '^[0-9a-fA-F]{128}$') {
+        throw '署名ファイル SHA256SUMS.txt.sig の形式が不正です (改ざん・破損の可能性)。ダウンロードしたファイルは信用できないため中止しました。'
+    }
+    $sigBytes = ConvertFrom-HexString $sigText
+    $sumsBytes = [System.IO.File]::ReadAllBytes($sumsPath)
+    if (-not (Test-Ed25519Signature -Message $sumsBytes -Signature $sigBytes -PublicKeyHex $script:ReleasePubKeyHex)) {
+        throw 'SHA256SUMS.txt の Ed25519 署名の検証に失敗しました (改ざん・破損の可能性)。ダウンロードしたファイルは信用できないため中止しました。'
+    }
+    Write-Host '[OK] SHA256SUMS.txt の Ed25519 署名を確認しました'
     Invoke-WebRequest -Uri ($base + '/mcphub-agent.exe') -OutFile (Join-Path $tmpDir 'mcphub-agent.exe') -UseBasicParsing
     $hasHubctl = Test-Path $Hubctl
     if ($hasHubctl) {
@@ -194,8 +340,8 @@ try {
     $files = @('mcphub-agent.exe')
     if ($hasHubctl) { $files += 'hubctl.exe' }
     foreach ($f in $files) {
-        $exp = Get-ExpectedHash -SumsPath (Join-Path $tmpDir 'SHA256SUMS.txt') -Name $f
-        if ($exp -eq '') { throw ('SHA256SUMS.txt に ' + $f + ' のハッシュがありません') }
+        $exp = Get-ExpectedHash -SumsPath $sumsPath -Name $f
+        if ($exp -eq '') { throw ('SHA256SUMS.txt に ' + $f + ' のハッシュがありません (ハッシュ一覧に無いファイルは検証できないため中止します)') }
         $act = (Get-FileHash -Path (Join-Path $tmpDir $f) -Algorithm SHA256).Hash.ToLower()
         if ($act -ne $exp) {
             throw ('SHA-256 が一致しません: ' + $f + ' (期待値 ' + $exp + ' / 実際 ' + $act + ')。ダウンロードしたファイルは信用できないため中止しました。')

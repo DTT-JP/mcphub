@@ -23,8 +23,9 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/remove.s
 
 - 未導入なら `install.sh`、導入済みなら `update.sh` / `remove.sh`。導入済みで `install.sh` を実行しても**何も書き換えず**「MCP Hub はもう入っています。更新は `sudo bash update.sh`、削除は `sudo bash remove.sh` です。」と案内して終わります (`--force` のときだけ上書き)。
 - 未導入で `update.sh` は「まだ入っていません。導入は `sudo bash install.sh` です。」で exit 1、`remove.sh` は同じ案内で exit 0 (何も変更しません)。
-- 未導入のときは、公開URL (`https://...`) などを聞かれるので答えるだけ。バイナリの取得と **SHA-256 検証**、`/etc/mcphub/hub.toml` と `/etc/mcphub/env` の作成、`mcphub` ユーザーと systemd の登録、起動まで自動です。
-- 更新は両バイナリの取得 → SHA-256 検証 → バックアップ → 置換 → ユニット再生成 → 再起動 → 起動確認 (失敗時は自動で元に戻す) → VERSION 更新。`--check` で確認だけ、`--version v0.1.3` (または `0.1.3`) で版指定、`--force` で同じ版の入れ直し。
+- 未導入のときは、公開URL (`https://...`) などを聞かれるので答えるだけ。バイナリの取得と **Ed25519 署名検証 (`SHA256SUMS.txt.sig`・固定の公開鍵) → SHA-256 検証**、`/etc/mcphub/hub.toml` と `/etc/mcphub/env` の作成、`mcphub` ユーザーと systemd の登録、起動まで自動です。
+- 更新は両バイナリの取得 → **Ed25519 署名検証 → SHA-256 検証** → サービス停止 → バックアップ (バイナリ + DB + 設定、`/var/backups/mcphub/<日時>` 700) → 置換 → ユニット再生成 → 再起動 → 起動確認 (失敗時はバイナリと DB・設定を元の所有者・権限で戻す) → VERSION 更新。`--check` で確認だけ、`--version v0.1.3` (または `0.1.3`) で版指定、`--force` で同じ版の入れ直し。手動の復元手順は README の「更新のバックアップと復元」にあります。
+- 署名なし・署名や一覧・バイナリの改ざん・検証手段なし (OpenSSL 3.0 未満など) のときは、何も入れ替えず exit 1 で終わります。
 - 削除はサービス停止・無効化、ユニットとバイナリを削除。既定では設定とデータを残し (消すか確認)、`--purge` ですべて削除します。
 - インストール完了メッセージに、**英数字 8 文字コード**での端末登録手順を表示します: 端末の WebUI で「登録」を押すか `hubctl pair <URL> <名前>` を実行してコードを表示 → サーバーで `sudo -u mcphub mcphub -config /etc/mcphub/hub.toml pair XXXX-XXXX`。
 - 壊れたときの緊急修復は `hub.sh` のレスキューメニューです (`1` 状態診断 / `2` サービス再起動 / `3` バイナリ再配置 / `4` 権限・所有者の修復 / `5` 設定の作り直し / `6` systemd ユニット再生成 / `7` インストール / `8` 最新へ更新 / `9` アンインストール / `0`・`q` で終了):

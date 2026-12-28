@@ -13,7 +13,7 @@ import (
 )
 
 func (e *env) raw(method, path, token string, body []byte, headers ...string) *httptest.ResponseRecorder {
-	e.clock = e.clock.Add(time.Second)
+	e.clock.add(time.Second)
 	r := httptest.NewRequest(method, path, bytes.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+token)
 	if token == e.admin {
@@ -129,7 +129,7 @@ func TestFiles(t *testing.T) {
 	e.want(403, "GET", "/api/v1/uploads/"+other, bTok, "")
 	// 放置分は期限で消える
 	e.raw("PUT", "/api/v1/uploads/"+other+"/parts/1", aTok, []byte("abc"))
-	e.clock = e.clock.Add(49 * time.Hour)
+	e.clock.add(49 * time.Hour)
 	e.h.Cleanup()
 	if _, err := os.Stat(e.h.filePath(other)); !os.IsNotExist(err) {
 		t.Fatal("残っている")

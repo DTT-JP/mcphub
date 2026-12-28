@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -51,13 +52,44 @@ func (e *env) challenge() string {
 	return c
 }
 
+// fakeClock はテスト用の偽時計。HTTP ハンドラの goroutine から h.now() 経由で
+// 読まれるため、読み書きは必ず mu で保護する (#59)。
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock(t time.Time) *fakeClock { return &fakeClock{t: t} }
+
+// now は現在時刻を返す (h.now にそのまま渡せる)。
+func (c *fakeClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+// add は時計を d 進め、進めた後の時刻を返す。
+func (c *fakeClock) add(d time.Duration) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+	return c.t
+}
+
+// set は時計を指定した時刻にする。
+func (c *fakeClock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
+
 type env struct {
 	keys     keys
 	clientID string
 	t        *testing.T
 	h        *Hub
 	admin    string
-	clock    time.Time
+	clock    *fakeClock
 }
 
 // call は毎回時計を進めて、レート制限に当たらないようにする。
@@ -73,7 +105,7 @@ func (e *env) call(method, path, token, body string, headers ...string) (int, ma
 }
 
 func (e *env) send(method, path, token, body string, headers ...string) (int, map[string]any) {
-	e.clock = e.clock.Add(time.Second)
+	e.clock.add(time.Second)
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	if token != "" {
 		r.Header.Set("Authorization", "Bearer "+token)
@@ -103,8 +135,8 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { h.Close() })
-	e := &env{t: t, h: h, clock: time.Now(), keys: newKeys()}
-	h.now = func() time.Time { return e.clock }
+	e := &env{t: t, h: h, clock: newFakeClock(time.Now()), keys: newKeys()}
+	h.now = e.clock.now
 	// 1台目のクライアントはペアリングで登録する (旧 bootstrap は廃止)。
 	// 承認はサーバーのローカル CLI (`mcphub pair`) と同じ共通ロジックで行う。
 	body := `{"name":"pc","kind":"client","client_key":"` + pub(e.keys.client) + `","user_key":"` + pub(e.keys.user) + `"}`
@@ -162,7 +194,7 @@ func TestGrants(t *testing.T) {
 		{"permission":"file.write","effect":"allow","device_id":"` + pc.ID + `"},
 		{"permission":"cmd.admin","effect":"allow"},
 		{"permission":"cmd.run","effect":"allow","expires_at":"2000-01-01T00:00:00Z"}]`
-	e.clock = e.clock.Add(time.Hour)
+	e.clock.add(time.Hour)
 	e.want(403, "GET", url, e.admin, "") // ロック中は閲覧できない
 	e.reauth()
 	e.want(428, "PUT", url, e.admin, grants)

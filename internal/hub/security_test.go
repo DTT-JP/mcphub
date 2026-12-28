@@ -28,18 +28,18 @@ func TestSecurityHeadersAndCORS(t *testing.T) {
 		t.Error("Cache-Control: no-store がない")
 	}
 	// 許可していないオリジンには CORS ヘッダーを付けない
-	e.clock = e.clock.Add(time.Minute)
+	e.clock.add(time.Minute)
 	w = e.raw("OPTIONS", "/api/v1/mail", "", nil, "Origin", "https://evil.test")
 	if w.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Fatal("CORS", w.Code, w.Header())
 	}
-	e.clock = e.clock.Add(time.Minute)
+	e.clock.add(time.Minute)
 	w = e.raw("OPTIONS", "/api/v1/mail", "", nil, "Origin", "https://app.test")
 	if w.Code != 204 || w.Header().Get("Access-Control-Allow-Origin") != "https://app.test" {
 		t.Fatal("CORS 許可", w.Code, w.Header())
 	}
 	// 本文の上限(1MiB)を超える JSON は受け付けない
-	e.clock = e.clock.Add(time.Minute)
+	e.clock.add(time.Minute)
 	big := `{"to":["owner"],"subject":"s","body":"` + strings.Repeat("x", 1<<20) + `"}`
 	code, _ := e.send("POST", "/api/v1/mail", tok, big)
 	if code != 400 && code != 413 {
@@ -83,9 +83,9 @@ func TestSnoozeAndMailLimits(t *testing.T) {
 	e.putGrants(a.ID, 1, `[{"permission":"call.create","effect":"allow"}]`)
 	id := e.want(201, "POST", "/api/v1/calls", aTok, `{"target_id":"`+b.ID+`","kind":"task"}`)["id"].(string)
 	claim := e.want(200, "POST", "/api/v1/calls/"+id+"/claim", bTok, `{}`)["claim_id"].(string)
-	far := e.clock.Add(time.Duration(e.h.setting("call_expire_normal_sec")+60) * time.Second).UTC().Format(time.RFC3339) // 既定TTLより先
+	far := e.clock.now().Add(time.Duration(e.h.setting("call_expire_normal_sec")+60) * time.Second).UTC().Format(time.RFC3339) // 既定TTLより先
 	e.want(400, "POST", "/api/v1/calls/"+id+"/snooze", bTok, `{"claim_id":"`+claim+`","not_before":"`+far+`"}`)
-	soon := e.clock.Add(10 * time.Minute).UTC().Format(time.RFC3339)
+	soon := e.clock.now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
 	e.want(200, "POST", "/api/v1/calls/"+id+"/snooze", bTok, `{"claim_id":"`+claim+`","not_before":"`+soon+`"}`)
 	// detail_ref が長すぎる
 	long := strings.Repeat("d", 2000)

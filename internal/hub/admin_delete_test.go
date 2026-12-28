@@ -33,7 +33,7 @@ func TestDeletePrincipal(t *testing.T) {
 	// (停止中は device.view が拒否されるので、一覧の確認のあとに作る)
 	e.want(201, "POST", "/api/admin/stops", e.admin, `{"scope":"device","target":"`+pc.ID+`"}`)
 	if _, err := e.h.db.Exec(`INSERT INTO approvals(id,requester_id,job_id,permission,summary,state,expires_at,device_id)
-		VALUES('ap-pc',?,'','input.control','x','pending',?,?)`, ai.ID, e.clock.Add(3600e9).Unix(), pc.ID); err != nil {
+		VALUES('ap-pc',?,'','input.control','x','pending',?,?)`, ai.ID, e.clock.now().Add(3600e9).Unix(), pc.ID); err != nil {
 		t.Fatal(err)
 	}
 

@@ -986,7 +986,7 @@ func TestV021SingleGetsDashboardAndActionTypes(t *testing.T) {
 	}
 
 	// AI タスク単体 (requester_name) とファイルメタ単体
-	e.h.db.Exec(`INSERT INTO ai_tasks(id,requester_id,state,request,result,created_at) VALUES('task-v021',?, 'succeeded','gemini-x','ok',?)`, ai.ID, e.clock.Unix())
+	e.h.db.Exec(`INSERT INTO ai_tasks(id,requester_id,state,request,result,created_at) VALUES('task-v021',?, 'succeeded','gemini-x','ok',?)`, ai.ID, e.clock.now().Unix())
 	ts := e.want(200, "GET", "/api/admin/ai/tasks/task-v021", e.admin, "")
 	if ts["requester_name"] != "dash-ai" || ts["model"] != "gemini-x" || ts["state"] != "succeeded" {
 		t.Fatalf("admin ai task single = %v", ts)
