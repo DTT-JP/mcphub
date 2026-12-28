@@ -66,6 +66,10 @@ type Hub struct {
 	liveAuditMu sync.Mutex
 	liveAuditAt map[string]int64
 
+	// ライブ画面のフレーム受け渡し待機者 (キー: ジョブID)
+	liveMu      sync.Mutex
+	liveWaiters map[string]*liveWaiter
+
 	// 外部AI のモデルキャッシュと実行中タスクのキャンセル関数
 	aiMu          sync.Mutex
 	aiCancels     map[string]context.CancelFunc
@@ -95,6 +99,7 @@ func Open(dbPath string) (*Hub, error) {
 		subs:        map[*subscriber]struct{}{},
 		adminSubs:   map[chan adminEvent]adminSub{},
 		liveAuditAt: map[string]int64{},
+		liveWaiters: map[string]*liveWaiter{},
 		aiCancels:   map[string]context.CancelFunc{},
 		cimdCache:   map[string]cimdEntry{},
 	}
