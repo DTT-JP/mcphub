@@ -16,6 +16,23 @@ import (
 	"time"
 )
 
+// isLiveFrameRequest はライブ画面の撮影要求かを返す。
+// 毎フレーム最新の画像を返すものなので冪等キャッシュの対象外とし、
+// 同じ Idempotency-Key でも Accept (JSON / 生バイナリ) の違いを取り違えないようにする。
+func isLiveFrameRequest(r *http.Request) bool {
+	if !strings.HasSuffix(r.URL.Path, "/screenshot") {
+		return false
+	}
+	q := r.URL.Query()
+	if v, present, ok := parseOptionalBool(q.Get("live")); ok && present && v {
+		return true
+	}
+	if v, present, ok := parseOptionalBool(q.Get("binary")); ok && present && v {
+		return true
+	}
+	return acceptsImage(r.Header.Get("Accept"))
+}
+
 // 応答にはトークンが含まれることがあるので、暗号化して保存する。
 // 鍵は要求者のトークンから作る。DBにはトークンのSHA-256しかないので、DBだけでは復号できない。
 func idemCipher(r *http.Request, key string) (cipher.AEAD, error) {
@@ -32,7 +49,8 @@ func idemCipher(r *http.Request, key string) (cipher.AEAD, error) {
 func (h *Hub) idempotent(r *http.Request, s *session, fn handler) (int, any, *apiError) {
 	key := r.Header.Get("Idempotency-Key")
 	if r.Method != http.MethodPost || s == nil || key == "" || s.Kind == "device" ||
-		strings.HasPrefix(r.URL.Path, "/api/v1/auth/") || strings.HasPrefix(r.URL.Path, "/agent/") {
+		strings.HasPrefix(r.URL.Path, "/api/v1/auth/") || strings.HasPrefix(r.URL.Path, "/agent/") ||
+		isLiveFrameRequest(r) {
 		return fn(r, s)
 	}
 	body, err := io.ReadAll(r.Body)

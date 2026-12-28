@@ -414,3 +414,28 @@ func TestLiveScreenshotTimeoutCancelsJob(t *testing.T) {
 		t.Fatalf("timeout must not write screenshot.live audit, got %d", n)
 	}
 }
+
+func TestLiveScreenshotBypassesIdempotencyForAcceptMode(t *testing.T) {
+	e := newEnv(t)
+	d := e.newPC()
+	url := "/api/v1/devices/" + d.id + "/windows/101/screenshot"
+
+	img1 := []byte("\x89PNGone")
+	stop1, got1 := fakeLiveAgent(e, d, img1, nil, nil)
+	w := e.raw("POST", url+"?live=1", e.admin, nil, "Idempotency-Key", "livekey")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "image_base64") {
+		t.Fatalf("first live json = %d %s", w.Code, w.Body.String())
+	}
+	<-got1
+	stop1()
+
+	// 同じ Idempotency-Key でも Accept: image/* なら JSON を再生せず、新しいフレームを生バイナリで返す
+	img2 := []byte("\x89PNGtwo")
+	stop2, got2 := fakeLiveAgent(e, d, img2, nil, nil)
+	w = e.raw("POST", url+"?live=1", e.admin, nil, "Idempotency-Key", "livekey", "Accept", "image/*")
+	if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), img2) {
+		t.Fatalf("same key with Accept image/* = %d %s", w.Code, w.Body.String())
+	}
+	<-got2
+	stop2()
+}

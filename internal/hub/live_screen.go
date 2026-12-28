@@ -66,16 +66,6 @@ func (h *Hub) unregisterLiveWaiter(jobID string) {
 	h.liveMu.Unlock()
 }
 
-// liveWaiterChan は登録済みの待機チャネルを返す (無ければ nil)。
-func (h *Hub) liveWaiterChan(jobID string) <-chan liveResult {
-	h.liveMu.Lock()
-	defer h.liveMu.Unlock()
-	if w, ok := h.liveWaiters[jobID]; ok {
-		return w.ch
-	}
-	return nil
-}
-
 // jobArgsLive はジョブ引数 JSON の Args["live"] が true かどうかを返す。
 func jobArgsLive(raw string) bool {
 	var a jobArgs
@@ -424,15 +414,13 @@ func liveFrameResponse(r *http.Request, f *liveFrame, opts screenshotReqOpts) (i
 func (h *Hub) runLiveScreenshot(r *http.Request, s *session, device, winID string, opts screenshotReqOpts) (int, any, *apiError) {
 	wait := h.setting("agent_request_timeout_sec")
 	args := screenshotJobArgs(winID, opts, true)
-	id, _, _, e := h.submitOpts(s, device, "screenshot", "ウィンドウの撮影 (ライブ)", "", args, wait, true,
+	// 待機チャネルは submitOpts がディスパッチ前に登録し、その実体を ch で受け取る。
+	// (後から map を引き直すと、先に届いたフレームを取りこぼす競合がある)
+	var ch <-chan liveResult
+	id, _, _, e := h.submitOpts(s, device, "screenshot", "ウィンドウの撮影 (ライブ)", "", args, wait, true, &ch,
 		Access{Permission: "screen.view", DeviceID: device})
 	if e != nil {
 		return 0, nil, e
-	}
-	ch := h.liveWaiterChan(id)
-	if ch == nil {
-		h.registerLiveWaiter(id)
-		ch = h.liveWaiterChan(id)
 	}
 	defer h.unregisterLiveWaiter(id)
 	timer := time.NewTimer(time.Duration(wait) * time.Second)

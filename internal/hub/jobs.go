@@ -91,7 +91,7 @@ func (h *Hub) submit(s *session, device, kind, summary string, args map[string]a
 }
 
 func (h *Hub) submitWithReason(s *session, device, kind, summary, reason string, args map[string]any, timeout int64, access ...Access) (id, state, approval string, e *apiError) {
-	return h.submitOpts(s, device, kind, summary, reason, args, timeout, false, access...)
+	return h.submitOpts(s, device, kind, summary, reason, args, timeout, false, nil, access...)
 }
 
 // evaluateQuiet は記録なしで権限を判定する (ライブ画面監視用)。判定内容は evaluate と同じ。
@@ -109,7 +109,8 @@ func (h *Hub) evaluateQuiet(p Principal, list ...Access) (ok bool, needApproval 
 
 // submitOpts は quiet=true のとき、権限判定・停止・オンライン確認は同じまま、
 // 監査ログ・アクティビティ記録を省き、承認待ちは作らず承認必須エラーにする (ライブ画面監視用)。
-func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args map[string]any, timeout int64, quiet bool, access ...Access) (id, state, approval string, e *apiError) {
+// liveCh は quiet (ライブ撮影) のとき、ディスパッチ前に登録した待機チャネルの受け取り先。
+func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args map[string]any, timeout int64, quiet bool, liveCh *<-chan liveResult, access ...Access) (id, state, approval string, e *apiError) {
 	h.sweepJobs()
 	var ok bool
 	var need []string
@@ -185,8 +186,11 @@ func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args 
 	}
 	if quiet {
 		// quiet はライブ画面用。エージェントがディスパッチ後にフレームを push できるよう、
-		// signal の前に待機チャネルを用意する。
-		h.registerLiveWaiter(id)
+		// signal の前に待機チャネルを用意し、その実体を呼び出し元へ渡す (取り違え防止)。
+		ch := h.registerLiveWaiter(id)
+		if liveCh != nil {
+			*liveCh = ch
+		}
 		h.signal()
 		return id, state, approval, nil
 	}
@@ -198,7 +202,7 @@ func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args 
 // run はすぐ終わる操作を待って、エージェントの結果(JSON)をそのまま返す。
 func (h *Hub) run(r *http.Request, s *session, device, kind, summary string, args map[string]any, access Access) (int, any, *apiError) {
 	wait := h.setting("agent_request_timeout_sec")
-	id, state, approval, e := h.submitOpts(s, device, kind, summary, "", args, wait, false, access)
+	id, state, approval, e := h.submitOpts(s, device, kind, summary, "", args, wait, false, nil, access)
 	if e != nil {
 		return 0, nil, e
 	}
