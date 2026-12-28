@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -305,5 +307,20 @@ func TestAgentPushLiveFrameChecks(t *testing.T) {
 	}
 	if jobArgsLive(`{"access":[],"args":{"window_id":"101"},"timeout_sec":30}`) {
 		t.Errorf("jobArgsLive false")
+	}
+}
+
+func TestScreenshotBodyLivePreflight(t *testing.T) {
+	body := `{"live":true,"format":"jpeg","quality":70,"max_width":1280}`
+	req := httptest.NewRequest("POST", "/x", strings.NewReader(body))
+	if !screenshotBodyLive(req) {
+		t.Fatal("body-form live with format/quality/max_width must be recognized by the live rate limiter")
+	}
+	b, _ := io.ReadAll(req.Body)
+	if string(b) != body {
+		t.Fatalf("body not restored: %s", b)
+	}
+	if screenshotBodyLive(httptest.NewRequest("POST", "/x", strings.NewReader(`{"live":true,"bogus":1}`))) {
+		t.Fatal("unknown field must fall back to the shared bucket")
 	}
 }
