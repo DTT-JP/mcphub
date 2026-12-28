@@ -30,6 +30,7 @@ CREATE TABLE mail_attachments(mail_id TEXT NOT NULL REFERENCES mail(id) ON DELET
 CREATE TABLE IF NOT EXISTS board_threads(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, creator_id TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS board_posts(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL REFERENCES board_threads(id) ON DELETE CASCADE, author_id TEXT NOT NULL, body TEXT NOT NULL, reply_to TEXT, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS board_posts_thread ON board_posts(thread_id,seq);
+CREATE TABLE IF NOT EXISTS board_reads(principal_id TEXT NOT NULL, thread_id TEXT NOT NULL REFERENCES board_threads(id) ON DELETE CASCADE, last_read_seq INTEGER NOT NULL DEFAULT 0, read_at INTEGER NOT NULL, PRIMARY KEY(principal_id,thread_id));
 CREATE TABLE ai_tasks(id TEXT PRIMARY KEY, requester_id TEXT NOT NULL, state TEXT NOT NULL, request TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS ai_token_usage(principal_id TEXT NOT NULL, model TEXT NOT NULL, total_tokens INTEGER NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS ai_token_usage_idx ON ai_token_usage(principal_id,at);

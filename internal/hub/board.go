@@ -102,9 +102,15 @@ func (h *Hub) getBoardThread(r *http.Request, s *session) (int, any, *apiError) 
 	if !h.Active(s.Principal) {
 		return 0, nil, errForbid
 	}
-	out, e := h.boardThreadDetail(r.PathValue("id"), from)
+	threadID := r.PathValue("id")
+	out, e := h.boardThreadDetail(threadID, from)
 	if e != nil {
 		return 0, nil, e
+	}
+	// 開いた時点で、今回は実際に返した投稿の最大 seq までを既読にする (#42)
+	if lastSeq, _ := out["next_after"].(int64); lastSeq > 0 {
+		_, _, _ = h.markBoardThreadRead(s.ID, threadID, lastSeq)
+		h.publishBadges()
 	}
 	return 200, out, nil
 }
@@ -121,6 +127,11 @@ func (h *Hub) adminGetBoardThread(r *http.Request, s *session) (int, any, *apiEr
 		return 0, nil, e
 	}
 	h.audit(s.ID, "admin.board.read", id, true, "")
+	// 管理画面で開いた時点で、実際に返した投稿の最大 seq までを既読にする (#42)
+	if lastSeq, _ := out["next_after"].(int64); lastSeq > 0 {
+		_, _, _ = h.markBoardThreadRead(s.ID, id, lastSeq)
+		h.publishBadges()
+	}
 	return 200, out, nil
 }
 
@@ -271,6 +282,7 @@ func (h *Hub) createBoardThread(r *http.Request, s *session) (int, any, *apiErro
 	h.audit(s.ID, "board.thread.create", threadID, true, "")
 	h.recordActivity("board", s.ID, "", "掲示板スレッド作成: "+excerptText(in.Title, 80), "board_thread", threadID, false, "")
 	h.emit(resBoard)
+	h.publishDomainEvent("board", threadID, "created")
 	for _, cc := range createdCalls {
 		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
 		h.emit(resCalls, cc.TargetID)
@@ -357,6 +369,7 @@ func (h *Hub) createBoardPost(r *http.Request, s *session) (int, any, *apiError)
 	h.audit(s.ID, "board.post.create", postID, true, threadID)
 	h.recordActivity("board", s.ID, "", "掲示板返信: "+excerptText(in.Body, 80), "board_post", postID, false, "")
 	h.emit(resBoard)
+	h.publishDomainEvent("board", threadID, "posted")
 	for _, cc := range createdCalls {
 		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
 		h.emit(resCalls, cc.TargetID)
@@ -397,6 +410,7 @@ func (h *Hub) adminUpdateBoardThread(r *http.Request, s *session) (int, any, *ap
 	}
 	h.audit(s.ID, "admin.board.update", id, true, "")
 	h.emit(resBoard)
+	h.publishDomainEvent("board", id, "updated")
 	return 200, map[string]any{"id": id, "pinned": pinned, "locked": locked}, nil
 }
 
@@ -412,5 +426,6 @@ func (h *Hub) adminDeleteBoardThread(r *http.Request, s *session) (int, any, *ap
 	}
 	h.audit(s.ID, "admin.board.delete", id, true, "")
 	h.emit(resBoard)
+	h.publishDomainEvent("board", id, "deleted")
 	return 204, nil, nil
 }

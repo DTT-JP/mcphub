@@ -88,6 +88,7 @@ func (h *Hub) publishBadges() {
 		var unread int64
 		_ = h.db.QueryRow(`SELECT count(*) FROM calls WHERE target_id=? AND state='pending'`, sub.adminID).Scan(&unread)
 		counts["unread_calls"] = unread
+		counts["unread_threads"] = h.countUnreadBoardThreads(sub.adminID)
 		select {
 		case sub.ch <- adminEvent{Event: "badges", Payload: counts}:
 		default:

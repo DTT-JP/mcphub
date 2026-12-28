@@ -151,6 +151,8 @@ func Open(dbPath string) (*Hub, error) {
 		CREATE TABLE IF NOT EXISTS board_posts(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
 			thread_id TEXT NOT NULL REFERENCES board_threads(id) ON DELETE CASCADE, author_id TEXT NOT NULL, body TEXT NOT NULL, reply_to TEXT, created_at INTEGER NOT NULL);
 		CREATE INDEX IF NOT EXISTS board_posts_thread ON board_posts(thread_id,seq);
+		CREATE TABLE IF NOT EXISTS board_reads(principal_id TEXT NOT NULL, thread_id TEXT NOT NULL REFERENCES board_threads(id) ON DELETE CASCADE,
+			last_read_seq INTEGER NOT NULL DEFAULT 0, read_at INTEGER NOT NULL, PRIMARY KEY(principal_id,thread_id));
 		CREATE TABLE IF NOT EXISTS call_urgency_usage(principal_id TEXT NOT NULL, urgency TEXT NOT NULL, at INTEGER NOT NULL);
 		CREATE INDEX IF NOT EXISTS call_urgency_usage_idx ON call_urgency_usage(principal_id,urgency,at);
 		CREATE TABLE IF NOT EXISTS ai_token_usage(principal_id TEXT NOT NULL, model TEXT NOT NULL, total_tokens INTEGER NOT NULL, at INTEGER NOT NULL);
