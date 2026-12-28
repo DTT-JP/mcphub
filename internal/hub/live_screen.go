@@ -8,12 +8,16 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
 	defaultLiveFormat   = "jpeg"
 	defaultLiveQuality  = 70
 	defaultLiveMaxWidth = 1280
+
+	// agentLivePattern はエージェントがライブ撮影の生バイナリを push する先。
+	agentLivePattern = "/agent/v1/jobs/{id}/live"
 )
 
 type screenshotReqOpts struct {
@@ -28,6 +32,8 @@ type liveFrame struct {
 	data        []byte
 	mimeType    string
 	captureID   string
+	rectX       int
+	rectY       int
 	width       int
 	height      int
 	windowTitle string
@@ -55,6 +61,26 @@ func (h *Hub) unregisterLiveWaiter(jobID string) {
 	h.liveMu.Lock()
 	delete(h.liveWaiters, jobID)
 	h.liveMu.Unlock()
+}
+
+// liveWaiterChan は登録済みの待機チャネルを返す (無ければ nil)。
+func (h *Hub) liveWaiterChan(jobID string) <-chan liveResult {
+	h.liveMu.Lock()
+	defer h.liveMu.Unlock()
+	if w, ok := h.liveWaiters[jobID]; ok {
+		return w.ch
+	}
+	return nil
+}
+
+// jobArgsLive はジョブ引数 JSON の Args["live"] が true かどうかを返す。
+func jobArgsLive(raw string) bool {
+	var a jobArgs
+	if json.Unmarshal([]byte(raw), &a) != nil {
+		return false
+	}
+	v, _ := a.Args["live"].(bool)
+	return v
 }
 
 func (h *Hub) isLiveJob(jobID string) bool {
@@ -226,6 +252,8 @@ func liveFrameFromJSON(raw []byte) (*liveFrame, bool) {
 		Width       int    `json:"width"`
 		Height      int    `json:"height"`
 		Rect        struct {
+			X      int `json:"x"`
+			Y      int `json:"y"`
 			Width  int `json:"width"`
 			Height int `json:"height"`
 		} `json:"rect"`
@@ -250,6 +278,8 @@ func liveFrameFromJSON(raw []byte) (*liveFrame, bool) {
 		data:        img,
 		mimeType:    normalizeImageMime(c.MimeType),
 		captureID:   c.CaptureID,
+		rectX:       c.Rect.X,
+		rectY:       c.Rect.Y,
 		width:       w,
 		height:      ht,
 		windowTitle: c.WindowTitle,
@@ -282,7 +312,21 @@ func serveLiveFrame(w http.ResponseWriter, f *liveFrame) {
 	_, _ = w.Write(f.data)
 }
 
-func (h *Hub) agentPushLiveFrame(r *http.Request, id string) (int, any, *apiError) {
+// agentPushLiveFrame はエージェントが撮ったライブフレーム (生バイナリ) を受け取り、
+// 待機中の runLiveScreenshot に渡す。job_output には一切保存しない。
+func (h *Hub) agentPushLiveFrame(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	var kind, state, argsRaw string
+	if h.db.QueryRow(`SELECT kind,state,coalesce(args,'') FROM jobs WHERE id=? AND device_id=?`, id, s.ID).
+		Scan(&kind, &state, &argsRaw) != nil {
+		return 0, nil, errNotFound
+	}
+	if kind != "screenshot" || !jobArgsLive(argsRaw) {
+		return 0, nil, fail(409, "conflict", "ライブ撮影のジョブではありません")
+	}
+	if state != "running" {
+		return 0, nil, fail(409, "conflict", "実行中ではありません")
+	}
 	limit := h.setting("screenshot_max_bytes")
 	if limit <= 0 {
 		limit = 20 << 20
@@ -294,17 +338,103 @@ func (h *Hub) agentPushLiveFrame(r *http.Request, id string) (int, any, *apiErro
 	if int64(len(data)) > limit {
 		return 0, nil, fail(413, "too_large", "撮影画像が大きすぎます")
 	}
+	if len(data) == 0 {
+		return 0, nil, errBad
+	}
 	w, _ := strconv.Atoi(r.Header.Get("X-Mcphub-Width"))
 	ht, _ := strconv.Atoi(r.Header.Get("X-Mcphub-Height"))
+	x, _ := strconv.Atoi(r.Header.Get("X-Mcphub-Rect-X"))
+	y, _ := strconv.Atoi(r.Header.Get("X-Mcphub-Rect-Y"))
 	f := &liveFrame{
 		data:        data,
 		mimeType:    normalizeImageMime(r.Header.Get("Content-Type")),
 		captureID:   r.Header.Get("X-Mcphub-Capture-Id"),
+		rectX:       x,
+		rectY:       y,
 		width:       w,
 		height:      ht,
 		windowTitle: r.Header.Get("X-Mcphub-Window-Title"),
 		app:         r.Header.Get("X-Mcphub-App"),
 	}
-	h.deliverLiveFrame(id, f)
+	if !h.deliverLiveFrame(id, f) {
+		return 0, nil, fail(409, "conflict", "待機中のライブ撮影がありません")
+	}
 	return 204, nil, nil
+}
+
+// liveFrameResponse はライブ撮影の応答を返す。binary:true または Accept: image/* なら
+// 生バイナリ (*liveFrame は wrap が serveLiveFrame で書く)、そうでなければ従来互換の JSON。
+func liveFrameResponse(r *http.Request, f *liveFrame, opts screenshotReqOpts) (int, any, *apiError) {
+	if opts.Binary || acceptsImage(r.Header.Get("Accept")) {
+		return 200, f, nil
+	}
+	return 200, map[string]any{
+		"capture_id":   f.captureID,
+		"mime_type":    f.mimeType,
+		"image_base64": base64.StdEncoding.EncodeToString(f.data),
+		"rect": map[string]any{
+			"x": f.rectX, "y": f.rectY, "width": f.width, "height": f.height,
+		},
+		"width":        f.width,
+		"height":       f.height,
+		"window_title": f.windowTitle,
+		"app":          f.app,
+	}, nil
+}
+
+// runLiveScreenshot はライブ撮影 (管理者セッションのみ) を実行する。
+// quiet ジョブを投入し、エージェントが生バイナリを /agent/v1/jobs/{id}/live へ push するのを待つ。
+// 旧エージェント (push せず JSON を返す) の場合は、ジョブ出力の JSON をライブフレームとして扱う。
+// job_output への保存と publishJobEvent は行わない。
+func (h *Hub) runLiveScreenshot(r *http.Request, s *session, device, winID string, opts screenshotReqOpts) (int, any, *apiError) {
+	wait := h.setting("agent_request_timeout_sec")
+	args := screenshotJobArgs(winID, opts, true)
+	id, _, _, e := h.submitOpts(s, device, "screenshot", "ウィンドウの撮影 (ライブ)", "", args, wait, true,
+		Access{Permission: "screen.view", DeviceID: device})
+	if e != nil {
+		return 0, nil, e
+	}
+	ch := h.liveWaiterChan(id)
+	if ch == nil {
+		h.registerLiveWaiter(id)
+		ch = h.liveWaiterChan(id)
+	}
+	defer h.unregisterLiveWaiter(id)
+	timer := time.NewTimer(time.Duration(wait) * time.Second)
+	defer timer.Stop()
+	for {
+		changed := h.wait()
+		select {
+		case res := <-ch:
+			if res.err != nil {
+				return 0, nil, res.err
+			}
+			if res.frame == nil {
+				return 0, nil, fail(502, "agent_error", "PCの応答が不正です")
+			}
+			return liveFrameResponse(r, res.frame, opts)
+		case <-changed:
+			var st string
+			if h.db.QueryRow(`SELECT state FROM jobs WHERE id=?`, id).Scan(&st) != nil {
+				return 0, nil, errInternal
+			}
+			switch st {
+			case "succeeded":
+				// 旧エージェント: push の代わりに job_output の JSON を返す
+				out := h.output(id, "stdout")
+				h.db.Exec(`DELETE FROM job_output WHERE job_id=?`, id)
+				if f, ok := liveFrameFromJSON(out); ok {
+					return liveFrameResponse(r, f, opts)
+				}
+				// 新エージェントはフレームを push 済みで "{}" だけ返す。取りこぼしは次の要求で再取得する
+				return 0, nil, fail(502, "agent_error", "PCの応答が不正です")
+			case "failed", "cancelled", "unknown":
+				return 0, nil, agentError(h.output(id, "stderr"), st)
+			}
+		case <-timer.C:
+			return 202, map[string]any{"job_id": id, "state": "running"}, nil
+		case <-r.Context().Done():
+			return 202, map[string]any{"job_id": id, "state": "running"}, nil
+		}
+	}
 }

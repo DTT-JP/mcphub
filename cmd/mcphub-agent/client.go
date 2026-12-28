@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -132,6 +134,45 @@ func (c *client) poll(ctx context.Context) (*pollResp, error) {
 func (c *client) event(ctx context.Context, jobID string, payload []byte) error {
 	res, err := c.do(ctx, http.MethodPost, "/agent/v1/jobs/"+jobID+"/events", bytes.NewReader(payload), int64(len(payload)),
 		map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 204 {
+		return respError(res)
+	}
+	return nil
+}
+
+// uploadLive はライブ撮影のフレーム (生バイナリ) を Hub の /agent/v1/jobs/{id}/live へ送る。
+// 画像は base64 JSON にせず、メタ情報はヘッダで渡す (#27)。
+func (c *client) uploadLive(ctx context.Context, jobID string, cpt *Capture) error {
+	sanitize := func(s string) string {
+		s = strings.ReplaceAll(s, "\r", " ")
+		s = strings.ReplaceAll(s, "\n", " ")
+		return strings.TrimSpace(s)
+	}
+	headers := map[string]string{
+		"Content-Type":        cpt.MimeType,
+		"X-Mcphub-Capture-Id": sanitize(cpt.CaptureID),
+		"X-Mcphub-Width":      strconv.Itoa(cpt.Rect.Width),
+		"X-Mcphub-Height":     strconv.Itoa(cpt.Rect.Height),
+		"X-Mcphub-Rect-X":     strconv.Itoa(cpt.Rect.X),
+		"X-Mcphub-Rect-Y":     strconv.Itoa(cpt.Rect.Y),
+	}
+	if cpt.WindowTitle != "" {
+		headers["X-Mcphub-Window-Title"] = sanitize(cpt.WindowTitle)
+	}
+	if cpt.App != "" {
+		headers["X-Mcphub-App"] = sanitize(cpt.App)
+	}
+	body := cpt.Raw
+	if len(body) == 0 && cpt.ImageBase64 != "" {
+		if b, err := base64.StdEncoding.DecodeString(cpt.ImageBase64); err == nil {
+			body = b
+		}
+	}
+	res, err := c.do(ctx, http.MethodPost, "/agent/v1/jobs/"+jobID+"/live", bytes.NewReader(body), int64(len(body)), headers)
 	if err != nil {
 		return err
 	}

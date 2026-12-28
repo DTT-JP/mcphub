@@ -149,6 +149,9 @@ func (h *Hub) wrap(level string, fn handler) http.HandlerFunc {
 			case r.Pattern == eventPattern && s.Kind == "device":
 				large = h.defs["screenshot_max_bytes"].Max * 2
 				readTimeout = h.seconds("upload_part_timeout_sec")
+			case r.Pattern == "POST "+agentLivePattern && s.Kind == "device":
+				large = h.defs["screenshot_max_bytes"].Max
+				readTimeout = h.seconds("upload_part_timeout_sec")
 			case r.Pattern == "PUT "+agentContentPattern && s.Kind == "device":
 				large = h.defs["transfer_max_bytes"].Max
 				readTimeout = h.seconds("transfer_timeout_sec")
@@ -189,6 +192,10 @@ func (h *Hub) wrap(level string, fn handler) http.HandlerFunc {
 				}
 				if d, ok := v.(download); ok {
 					serveFile(w, r, d)
+					return
+				}
+				if f, ok := v.(*liveFrame); ok {
+					serveLiveFrame(w, f)
 					return
 				}
 				write(w, status, v)
@@ -253,6 +260,7 @@ func (h *Hub) Handler() http.Handler {
 		"POST /api/v1/devices/{id}/file-pull":                   {"api", h.filePull},
 		"PUT " + agentContentPattern:                            {"agent", h.agentPushContent},
 		"GET " + agentContentPattern:                            {"agent", h.agentPullContent},
+		"POST " + agentLivePattern:                              {"agent", h.agentPushLiveFrame},
 		"GET /api/v1/jobs/{id}":                                 {"api", h.getJob},
 		"DELETE /api/v1/jobs/{id}":                              {"api", h.cancelJob},
 		"GET /api/v1/devices/{id}/files":                        {"api", h.deviceFile("file.read", "file_read")},

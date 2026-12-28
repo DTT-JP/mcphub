@@ -23,15 +23,16 @@ import (
 type fakeHub struct {
 	srv *httptest.Server
 
-	mu         sync.Mutex
-	heartbeats []heartbeatBody
-	hbResp     heartbeatResp
-	events     chan map[string]any
-	jobs       chan *pollResp
-	uploads    map[string][]byte
-	downloads  map[string][]byte
-	downloadsN int
-	token      string
+	mu          sync.Mutex
+	heartbeats  []heartbeatBody
+	hbResp      heartbeatResp
+	events      chan map[string]any
+	jobs        chan *pollResp
+	uploads     map[string][]byte
+	liveUploads map[string]liveUploadRec
+	downloads   map[string][]byte
+	downloadsN  int
+	token       string
 
 	pairID, pairCode, pairSecret string
 	pairPolls                    int
@@ -43,9 +44,22 @@ type eventRec struct {
 	ev  map[string]any
 }
 
+type liveUploadRec struct {
+	body        []byte
+	contentType string
+	captureID   string
+	width       string
+	height      string
+	rectX       string
+	rectY       string
+	title       string
+	app         string
+}
+
 func newFakeHub(t *testing.T) *fakeHub {
 	h := &fakeHub{events: make(chan map[string]any, 128), jobs: make(chan *pollResp, 16),
-		uploads: map[string][]byte{}, downloads: map[string][]byte{}, token: "tok-secret-123",
+		uploads: map[string][]byte{}, liveUploads: map[string]liveUploadRec{},
+		downloads: map[string][]byte{}, token: "tok-secret-123",
 		pairID: "pair1", pairCode: "ABCD2345", pairSecret: "poll-secret"}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /agent/v1/heartbeat", func(w http.ResponseWriter, r *http.Request) {
@@ -82,6 +96,18 @@ func newFakeHub(t *testing.T) *fakeHub {
 		b, _ := io.ReadAll(r.Body)
 		h.mu.Lock()
 		h.uploads[r.PathValue("id")] = b
+		h.mu.Unlock()
+		w.WriteHeader(204)
+	})
+	mux.HandleFunc("POST /agent/v1/jobs/{id}/live", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		h.mu.Lock()
+		h.liveUploads[r.PathValue("id")] = liveUploadRec{
+			body: b, contentType: r.Header.Get("Content-Type"), captureID: r.Header.Get("X-Mcphub-Capture-Id"),
+			width: r.Header.Get("X-Mcphub-Width"), height: r.Header.Get("X-Mcphub-Height"),
+			rectX: r.Header.Get("X-Mcphub-Rect-X"), rectY: r.Header.Get("X-Mcphub-Rect-Y"),
+			title: r.Header.Get("X-Mcphub-Window-Title"), app: r.Header.Get("X-Mcphub-App"),
+		}
 		h.mu.Unlock()
 		w.WriteHeader(204)
 	})
@@ -158,17 +184,18 @@ func evData(ev map[string]any) []byte {
 // ---- 偽のバックエンド ----
 
 type fakeBackend struct {
-	mu         sync.Mutex
-	wins       []Window
-	rects      map[string]Rect
-	captureImg []byte
-	captureErr error
-	captureLog []string
-	obscured   bool
-	secure     bool
-	inputs     []InputOp
-	states     []WindowStateOp
-	cmd        func(ctx context.Context, req CommandReq, emit func(string, []byte)) (int, error)
+	mu          sync.Mutex
+	wins        []Window
+	rects       map[string]Rect
+	captureImg  []byte
+	captureErr  error
+	captureLog  []string
+	captureOpts []CaptureOpts
+	obscured    bool
+	secure      bool
+	inputs      []InputOp
+	states      []WindowStateOp
+	cmd         func(ctx context.Context, req CommandReq, emit func(string, []byte)) (int, error)
 }
 
 func (f *fakeBackend) Windows() ([]Window, error) {
@@ -195,10 +222,11 @@ func (f *fakeBackend) WindowMeta(id string) (string, string) {
 	return "", ""
 }
 
-func (f *fakeBackend) Capture(id string, maxBytes int64) ([]byte, string, Rect, error) {
+func (f *fakeBackend) Capture(id string, maxBytes int64, opts CaptureOpts) ([]byte, string, Rect, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.captureLog = append(f.captureLog, id)
+	f.captureOpts = append(f.captureOpts, opts)
 	if f.captureErr != nil {
 		return nil, "", Rect{}, f.captureErr
 	}
@@ -868,5 +896,64 @@ func TestPairDeviceAndTokenStore(t *testing.T) {
 	}
 	if u, err := validHubURL("http://127.0.0.1:8080"); err != nil || u != "http://127.0.0.1:8080" {
 		t.Fatal(u, err)
+	}
+}
+
+func TestNormalizeCaptureOptsAndLiveUpload(t *testing.T) {
+	if _, err := normalizeCaptureOpts("gif", 0, 0); err == nil {
+		t.Fatal("未知の format はエラー")
+	} else {
+		wantCode(t, err, "bad_args")
+	}
+	if _, err := normalizeCaptureOpts("jpeg", 101, 0); err == nil {
+		t.Fatal("quality 101 はエラー")
+	} else {
+		wantCode(t, err, "bad_args")
+	}
+	if _, err := normalizeCaptureOpts("png", 0, 100); err == nil {
+		t.Fatal("max_width 100 はエラー")
+	} else {
+		wantCode(t, err, "bad_args")
+	}
+	opts, err := normalizeCaptureOpts("JPG", 0, 1280)
+	if err != nil || opts.Format != "jpeg" || opts.Quality != 80 || opts.MaxWidth != 1280 {
+		t.Fatalf("normalize = %+v, %v", opts, err)
+	}
+
+	h := newFakeHub(t)
+	screen := Rect{X: 10, Y: 20, Width: 100, Height: 50}
+	be := &fakeBackend{rects: map[string]Rect{"101": screen}, captureImg: []byte("JPEGDATA"),
+		wins: []Window{{WindowID: "101", Title: "タイトル", Process: "app.exe"}}}
+	a := newTestAgent(t, h, be)
+
+	a.runJob(context.Background(), job{ID: "live1", Kind: "screenshot", Args: map[string]any{
+		"window_id": "101", "live": true, "format": "jpeg", "quality": float64(70), "max_width": float64(1280),
+	}})
+	ev := h.waitEvent(t, "live1", 3*time.Second, func(ev map[string]any) bool { return ev["state"] == "succeeded" })
+	if string(evData(ev)) != "{}" {
+		t.Fatalf("live finish stdout = %q, want {}", evData(ev))
+	}
+	up, ok := h.liveUploads["live1"]
+	if !ok {
+		t.Fatal("live upload が来ていない")
+	}
+	if string(up.body) != "JPEGDATA" || up.contentType != "image/png" || up.captureID == "" ||
+		up.width != "100" || up.height != "50" || up.rectX != "10" || up.rectY != "20" ||
+		up.title != "タイトル" || up.app != "app.exe" {
+		t.Fatalf("live upload = %+v", up)
+	}
+	if len(be.captureOpts) != 1 || be.captureOpts[0] != (CaptureOpts{Format: "jpeg", Quality: 70, MaxWidth: 1280}) {
+		t.Fatalf("capture opts = %+v", be.captureOpts)
+	}
+
+	// 非 live は従来どおり stdout に JSON で返し、live upload はしない
+	a.runJob(context.Background(), job{ID: "shot1", Kind: "screenshot", Args: map[string]any{"window_id": "101"}})
+	ev = h.waitEvent(t, "shot1", 3*time.Second, func(ev map[string]any) bool { return ev["state"] == "succeeded" })
+	var c Capture
+	if err := json.Unmarshal(evData(ev), &c); err != nil || c.MimeType != "image/png" || c.ImageBase64 != base64.StdEncoding.EncodeToString([]byte("JPEGDATA")) {
+		t.Fatalf("non-live screenshot stdout = %s (%v)", evData(ev), err)
+	}
+	if _, ok := h.liveUploads["shot1"]; ok {
+		t.Fatal("非 live で live upload が送られた")
 	}
 }

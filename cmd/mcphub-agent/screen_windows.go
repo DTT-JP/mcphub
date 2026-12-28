@@ -245,12 +245,12 @@ func (winBackend) WindowMeta(windowID string) (title, app string) {
 
 // ---- 撮影 ----
 
-func (winBackend) Capture(windowID string, maxBytes int64) ([]byte, string, Rect, error) {
+func (winBackend) Capture(windowID string, maxBytes int64, opts CaptureOpts) ([]byte, string, Rect, error) {
 	if kind, index, special, je := parseScreenTarget(windowID); special {
 		if je != nil {
 			return nil, "", Rect{}, je
 		}
-		return captureScreen(kind, index, maxBytes)
+		return captureScreen(kind, index, maxBytes, opts)
 	}
 	hwnd, ok := hwndFromID(windowID)
 	if !ok {
@@ -277,7 +277,7 @@ func (winBackend) Capture(windowID string, maxBytes int64) ([]byte, string, Rect
 	if err != nil {
 		return nil, "", Rect{}, err
 	}
-	img, mime, err := encodeCaptureRGBA(rgba, rect, maxBytes)
+	img, mime, err := encodeCaptureRGBA(rgba, rect, maxBytes, opts)
 	if err != nil {
 		return nil, "", Rect{}, err
 	}
@@ -285,7 +285,7 @@ func (winBackend) Capture(windowID string, maxBytes int64) ([]byte, string, Rect
 }
 
 // captureScreen は画面全体を撮る。kind は "screen"(主モニタ) / "all"(全モニタ) / "monitor"(番号指定)。
-func captureScreen(kind string, index int, maxBytes int64) ([]byte, string, Rect, error) {
+func captureScreen(kind string, index int, maxBytes int64, opts CaptureOpts) ([]byte, string, Rect, error) {
 	rect, err := screenRectFor(kind, index)
 	if err != nil {
 		return nil, "", Rect{}, err
@@ -300,7 +300,7 @@ func captureScreen(kind string, index int, maxBytes int64) ([]byte, string, Rect
 	if err != nil {
 		return nil, "", Rect{}, err
 	}
-	img, mime, err := encodeCaptureRGBA(rgba, rect, maxBytes)
+	img, mime, err := encodeCaptureRGBA(rgba, rect, maxBytes, opts)
 	if err != nil {
 		return nil, "", Rect{}, err
 	}
@@ -350,15 +350,26 @@ func getSystemMetrics(index int) int {
 	return int(int32(r))
 }
 
-// encodeCaptureRGBA は RGBA の画素を PNG (上限を超えたら JPEG) にする。
-func encodeCaptureRGBA(rgba []byte, rect Rect, maxBytes int64) ([]byte, string, error) {
+// encodeCaptureRGBA は RGBA の画素を PNG または JPEG にする。
+// opts.Format=="jpeg" なら JPEG 優先、空なら PNG 優先 (上限を超えたら JPEG)。
+// opts.MaxWidth>0 で幅が超える場合は縦横比を保って縮小する (#26)。
+func encodeCaptureRGBA(rgba []byte, rect Rect, maxBytes int64, opts CaptureOpts) ([]byte, string, error) {
 	img := &image.NRGBA{Pix: rgba, Stride: rect.Width * 4, Rect: image.Rect(0, 0, rect.Width, rect.Height)}
-	var buf bytes.Buffer
-	if encErr := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, img); encErr == nil && int64(buf.Len()) <= maxBytes {
-		return buf.Bytes(), "image/png", nil
+	if opts.MaxWidth > 0 && rect.Width > opts.MaxWidth {
+		img = downscaleNRGBA(img, opts.MaxWidth)
 	}
-	buf.Reset()
-	if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); encErr != nil {
+	var buf bytes.Buffer
+	if opts.Format != "jpeg" {
+		if encErr := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, img); encErr == nil && int64(buf.Len()) <= maxBytes {
+			return buf.Bytes(), "image/png", nil
+		}
+		buf.Reset()
+	}
+	quality := opts.Quality
+	if quality <= 0 || quality > 100 {
+		quality = 85
+	}
+	if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); encErr != nil {
 		return nil, "", jobErr("io_error", "画像を変換できません")
 	}
 	return buf.Bytes(), "image/jpeg", nil
@@ -422,7 +433,7 @@ func releaseCaptureSurface(s *captureSurface) {
 const srcCopyCaptureBlt = 0x00CC0020 | 0x40000000
 
 func makeTopDownBMI(w, h int) []byte {
-	bmi := make([]byte, 40+16) // BITMAPINFOHEADER + 余裕
+	bmi := make([]byte, 40+16)                                // BITMAPINFOHEADER + 余裕
 	binary.LittleEndian.PutUint32(bmi[0:], 40)                // biSize
 	binary.LittleEndian.PutUint32(bmi[4:], uint32(int32(w)))  // biWidth
 	binary.LittleEndian.PutUint32(bmi[8:], uint32(-int32(h))) // biHeight = -h (top-down)
@@ -445,7 +456,7 @@ func newCaptureSurface(rect Rect, clearBits bool) (*captureSurface, error) {
 	}
 	bmi := makeTopDownBMI(w, h)
 	var bits uintptr
-	hbmp, _, _ := pCreateDIBSection.Call(screenDC, uintptr(unsafe.Pointer(&bmi[0])), 0 /*DIB_RGB_COLORS*/,
+	hbmp, _, _ := pCreateDIBSection.Call(screenDC, uintptr(unsafe.Pointer(&bmi[0])), 0, /*DIB_RGB_COLORS*/
 		uintptr(unsafe.Pointer(&bits)), 0, 0)
 	if hbmp == 0 || bits == 0 {
 		// フォールバック: 互換ビットマップ + GetDIBits
@@ -514,7 +525,7 @@ func (s *captureSurface) pixels() (rgba []byte, allBlack bool, err error) {
 		if b != 0 || g != 0 || r != 0 {
 			allBlack = false
 		}
-		out[i] = r   // BGRA → RGBA
+		out[i] = r // BGRA → RGBA
 		out[i+1] = g
 		out[i+2] = b
 		out[i+3] = 0xff

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"image"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,60 @@ type Capture struct {
 	MimeType    string `json:"mime_type"`
 	WindowTitle string `json:"window_title,omitempty"`
 	App         string `json:"app,omitempty"`
+	// Raw は生の画像バイト列 (JSON には出さない)。ライブ撮影の raw 送信で使う。
+	Raw []byte `json:"-"`
+}
+
+// CaptureOpts は撮影の形式・画質・最大幅の指定 (#26)。
+type CaptureOpts struct {
+	Format   string // "png" | "jpeg" (空なら PNG 優先、上限超過時のみ JPEG)
+	Quality  int    // JPEG 品質 1..100 (0 なら既定)
+	MaxWidth int    // 320..3840 (0 なら縮小しない)
+}
+
+// downscaleNRGBA は幅 maxWidth に収まるよう縦横比を保って縮小する (最近傍サンプリング)。
+func downscaleNRGBA(src *image.NRGBA, maxWidth int) *image.NRGBA {
+	sw, sh := src.Rect.Dx(), src.Rect.Dy()
+	if maxWidth <= 0 || sw <= maxWidth || sh <= 0 {
+		return src
+	}
+	dw := maxWidth
+	dh := sh * dw / sw
+	if dh < 1 {
+		dh = 1
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		sy := y * sh / dh
+		srow := src.Pix[sy*src.Stride:]
+		drow := dst.Pix[y*dst.Stride:]
+		for x := 0; x < dw; x++ {
+			sx := x * sw / dw
+			copy(drow[x*4:x*4+4], srow[sx*4:sx*4+4])
+		}
+	}
+	return dst
+}
+
+// normalizeCaptureOpts は要求の format / quality / max_width を検証して正規化する。
+func normalizeCaptureOpts(format string, quality, maxWidth int) (CaptureOpts, error) {
+	f := strings.ToLower(strings.TrimSpace(format))
+	if f == "jpg" {
+		f = "jpeg"
+	}
+	if f != "" && f != "png" && f != "jpeg" {
+		return CaptureOpts{}, jobErr("bad_args", "format は png または jpeg にしてください")
+	}
+	if quality < 0 || quality > 100 {
+		return CaptureOpts{}, jobErr("bad_args", "quality は 1..100 にしてください")
+	}
+	if maxWidth != 0 && (maxWidth < 320 || maxWidth > 3840) {
+		return CaptureOpts{}, jobErr("bad_args", "max_width は 320..3840 にしてください")
+	}
+	if f == "jpeg" && quality == 0 {
+		quality = 80
+	}
+	return CaptureOpts{Format: f, Quality: quality, MaxWidth: maxWidth}, nil
 }
 
 type Point struct {
@@ -82,8 +137,8 @@ type Backend interface {
 	// WindowRect は今の見た目の矩形。ウィンドウが無ければ false。
 	WindowRect(windowID string) (Rect, bool)
 	WindowMeta(windowID string) (title, app string)
-	// Capture は縮小せずに撮る。最小化中は戻してから。PNG (大きければJPEG) を返す。
-	Capture(windowID string, maxBytes int64) (img []byte, mime string, rect Rect, err error)
+	// Capture は撮る。最小化中は戻してから。既定は PNG (大きければJPEG)、opts で形式・画質・最大幅を指定する。
+	Capture(windowID string, maxBytes int64, opts CaptureOpts) (img []byte, mime string, rect Rect, err error)
 	Input(op InputOp, rect Rect) error
 	WindowState(op WindowStateOp) error
 	// Obscured は画面上の点がそのウィンドウ(または子)で覆われているか。
@@ -274,6 +329,10 @@ func hitMeansObscured(targetRoot, hitRoot uintptr, found bool) bool {
 }
 
 func (a *Agent) screenshot(windowID string) (*Capture, error) {
+	return a.screenshotWithOpts(windowID, CaptureOpts{})
+}
+
+func (a *Agent) screenshotWithOpts(windowID string, opts CaptureOpts) (*Capture, error) {
 	if e := a.screenGate(); e != nil {
 		return nil, e
 	}
@@ -288,7 +347,7 @@ func (a *Agent) screenshot(windowID string) (*Capture, error) {
 		return nil, je
 	}
 	max := a.maxScreenshotBytes()
-	img, mime, rect, err := a.backend.Capture(windowID, max)
+	img, mime, rect, err := a.backend.Capture(windowID, max, opts)
 	if err != nil {
 		return nil, asJobError(err)
 	}
@@ -300,7 +359,7 @@ func (a *Agent) screenshot(windowID string) (*Capture, error) {
 	if _, _, special, _ := parseScreenTarget(windowID); !special {
 		title, app = a.backend.WindowMeta(windowID)
 	}
-	return &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime, WindowTitle: title, App: app}, nil
+	return &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime, WindowTitle: title, App: app, Raw: img}, nil
 }
 
 func (a *Agent) inputOp(op InputOp) error {
