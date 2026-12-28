@@ -20,10 +20,15 @@ import (
 )
 
 type bound struct {
-	Value   int64 `json:"value"`
-	Default int64 `json:"default"`
-	Min     int64 `json:"min"`
-	Max     int64 `json:"max"`
+	Value       int64  `json:"value"`
+	Default     int64  `json:"default"`
+	Min         int64  `json:"min"`
+	Max         int64  `json:"max"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Unit        string `json:"unit"`
+	Category    string `json:"category"`
+	Deprecated  bool   `json:"deprecated,omitempty"`
 }
 
 type Hub struct {
@@ -100,6 +105,15 @@ func Open(dbPath string) (*Hub, error) {
 	}
 	if err := json.Unmarshal(assets.Settings, &h.defs); err != nil {
 		return nil, fmt.Errorf("settings.json: %w", err)
+	}
+	// 設定値のメタ情報 (日本語名・説明・単位・カテゴリ・非推奨) を付与する
+	for k, m := range settingsMeta {
+		d, ok := h.defs[k]
+		if !ok {
+			continue
+		}
+		d.Title, d.Description, d.Unit, d.Category, d.Deprecated = m.Title, m.Description, m.Unit, m.Category, m.Deprecated
+		h.defs[k] = d
 	}
 	db, err := sql.Open(driverName, dbPath)
 	if err != nil {
