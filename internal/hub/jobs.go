@@ -176,6 +176,10 @@ func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args 
 				actSummary = metaSummary
 			}
 			h.recordActivity("cmd", s.ID, device, excerptText(actSummary, 100), "job", id, isAdmin, map[bool]string{true: "admin_command", false: ""}[isAdmin])
+			cmdStr, _ := args["command"].(string)
+			cwdStr, _ := args["cwd"].(string)
+			elevated, _ := args["elevated"].(bool)
+			h.recordCommandLog(s, device, id, cmdStr, cwdStr, elevated)
 		case "input", "window_state":
 			actSummary := summary
 			if metaSummary != "" {

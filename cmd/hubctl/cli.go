@@ -214,7 +214,18 @@ func cliDevice(s *state, args []string) error {
 
 // ---- クライアント (hubctl端末) ----
 
-func cliClients(s *state) error {
+func cliClients(s *state, args ...string) error {
+	wantJSON, rest := extractJSONFlag(args)
+	if len(rest) > 0 {
+		return fmt.Errorf("使い方: hubctl clients [--json]\n  削除: hubctl client rm <ID|名前>")
+	}
+	if wantJSON {
+		b, _, err := s.api("GET", "/api/admin/clients", nil)
+		if err != nil {
+			return err
+		}
+		return printRawJSON(b)
+	}
 	items, err := s.listClients()
 	if err != nil {
 		return err

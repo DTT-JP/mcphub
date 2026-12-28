@@ -145,6 +145,28 @@ paths:
     delete: {summary: "メール削除 (SSE mail deleted を配信)", x-permission: admin, responses: {'204': {description: OK}, '404': {description: 見つかりません}}}
   /api/admin/audit:
     get: {summary: 監査ログ(actor_name/actor_kind/target_type/target_label/read付き), x-permission: admin, parameters: [{$ref: '#/components/parameters/After'}], responses: {'200': {description: OK}}}
+  /api/admin/logs:
+    get:
+      summary: "統合監査ログ (audit と PC 操作・コマンド実行ログを時系列マージ。source: audit|op)"
+      description: |
+        v0.2.2 #25: audit と screen_logs (スクショ・画面入力・action='command' のコマンド実行) を時系列 (新しい順) にマージ。
+        行の共通形: id / at / source / kind / summary / actor_id / actor_name / actor_kind / device_id / device_name /
+        window_id / window_title / ref / allowed / read / detail / image (ほか cursor, seq, action, target, job_id, window_label, app, has_image)。
+        kind は all|op|command|mail|call|board|file|approval|stop|security|admin。
+        既定は閲覧ノイズ (閲覧系の監査 action, read=true) を除く。include_read=1 で含める。
+        before= は複合カーソル (時刻 + source + seq)。画像本体は含めず GET /api/admin/screen/logs/{id}/image を参照する。
+        jobs.detail (command/cwd/elevated/window) と screen_logs.window_title/app で enrichment する。
+        既存の /api/admin/audit と /api/admin/screen/logs は互換のため残す。
+      x-permission: admin
+      parameters:
+        - {name: kind, in: query, schema: {type: string, enum: [all, op, command, mail, call, board, file, approval, stop, security, admin]}}
+        - {name: result, in: query, schema: {type: string}}
+        - {name: actor, in: query, schema: {type: string}}
+        - {name: q, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, default: 50}}
+        - {name: before, in: query, schema: {type: string}}
+        - {name: include_read, in: query, schema: {type: boolean}}
+      responses: {'200': {description: "{items, order, has_more, next_before, limit, kind, include_read}"}, '400': {description: 不正なパラメータ}, '403': {description: 権限なし}}
   /api/admin/audit/action-types:
     get: {summary: 監査 action の一意一覧(フィルタ候補), x-permission: admin, responses: {'200': {description: '{items: [action, ...]}'}}}
   /api/admin/dashboard:
