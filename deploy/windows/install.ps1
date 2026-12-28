@@ -152,6 +152,7 @@ if (-not $NoAcl) {
     Write-Warning '注意: -NoAcl が指定されたため token.dat 等の ACL 制限を行っていません (DPAPI LOCAL_MACHINE は同一 PC の他ユーザーも復号可能です)。'
 }
 
+$TaskUserLoggedOn = $true
 if (-not $NoTask) {
     # 別管理者の資格情報で UAC 昇格した場合でも、対話ログオン中の実ユーザーにタスクを紐づける。
     # ただし ACL 制限時 (hardacl) は、管理者/SYSTEM 限定にした config.json / token.dat を
@@ -163,6 +164,9 @@ if (-not $NoTask) {
         Write-Warning ("ログオン中のユーザー '$User' は管理者ではないため、管理者と SYSTEM だけに制限された config.json / token.dat を読み取れません。")
         Write-Warning ("タスクの登録先を、インストールに使った管理者アカウント '$AdminUser' に変更します (このアカウントでログオンすると自動起動します)。")
         $User = $AdminUser
+        # Interactive ログオンのタスクはそのユーザーのログオンセッションが無いと起動できないので、
+        # 今のセッションとは別アカウントになったことを覚えておく (Codex P2: PR #47)。
+        $TaskUserLoggedOn = $false
     }
     $Action = New-ScheduledTaskAction -Execute $Exe -Argument "-dir `"$Dir`""
     $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
@@ -182,8 +186,12 @@ if (-not $NoTask) {
 $Paired = Test-Path (Join-Path $Dir 'token.dat')
 if (-not $NoStart -and -not $NoTask) {
     if ($Paired) {
-        Start-ScheduledTask -TaskName $TaskName
-        Write-Host 'エージェントを起動しました(通知領域のアイコンを右クリックで停止/終了)。'
+        if ($TaskUserLoggedOn) {
+            Start-ScheduledTask -TaskName $TaskName
+            Write-Host 'エージェントを起動しました(通知領域のアイコンを右クリックで停止/終了)。'
+        } else {
+            Write-Host "タスクの登録先 '$User' は今ログオンしていないため、ここでは起動しません。このアカウントでログオンすると自動起動します。"
+        }
     } else {
         Write-Host '端末の登録がまだなので、ここでは起動しません。登録が終わると起動します。'
     }
