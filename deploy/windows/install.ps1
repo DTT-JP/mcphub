@@ -1,22 +1,23 @@
-﻿# MCP Hub Agent インストーラー (Windows / 管理者 PowerShell で実行)
+# MCP Hub Agent インストーラー (Windows / 管理者 PowerShell で実行)
 #
 #   .\install.ps1                          … このフォルダの mcphub-agent.exe を Program Files に置いて常駐登録
 #   .\install.ps1 -Dir 'D:\Apps\MCPHub'    … インストール先を変える
 #   .\install.ps1 -SkipCopy                … exe のコピーを飛ばす(Inno Setup のインストーラーから呼ぶ用)
-#   .\install.ps1 -NoAcl                   … ACL を管理者と SYSTEM だけにする処理を飛ばす
+#   .\install.ps1 -NoAcl                   … ACL 制限処理を飛ばす (token.dat の保護はファイル ACL 頼みのため非推奨)
 #   .\install.ps1 -NoTask                  … タスクスケジューラへの登録を飛ばす
 #   .\install.ps1 -NoStart                 … 起動しない
 #
 # やること:
 #   1. 管理者権限の確認
-#   2. インストール先 (既定: C:\Program Files\MCPHubAgent) に配置し、ACL を管理者と SYSTEM だけにする(トークンを守る)
-#   3. タスクスケジューラに「ログオン時に最上位の特権で起動」を登録する
+#   2. インストール先 (既定: C:\Program Files\MCPHubAgent) に配置し、機密ファイルのみ管理者と SYSTEM 限定 ACL にする
+#      (フォルダ・exe・スクリプトは一般ユーザーが起動できるよう Users:(RX) を許可)
+#   3. タスクスケジューラに「ログオン時に最上位の特権で起動」を登録する (実ログオンユーザーを優先)
 #   4. 端末が登録済みなら起動する(未登録なら登録後に起動する)
 #
-# 配置のあと、管理者 PowerShell で次を1回だけ実行して端末を登録する:
+# 配置のあと、端末を登録するにはスタートメニューの「MCP Hub Agent」を起動するか、管理者 PowerShell で次を1回だけ実行:
 #   & "<インストール先>\mcphub-agent.exe" -pair https://hub.example.com
 # 表示されたコードを、持ち主が hubctl で承認する:
-#   hubctl POST /api/admin/pairing/approve '{"code":"XXXXXXXX"}'
+#   hubctl approve <コード>
 
 param(
     [string]$Dir = '',
@@ -40,6 +41,28 @@ $Dir = [System.IO.Path]::GetFullPath($Dir)
 $TaskName = 'MCPHubAgent'
 $Exe = Join-Path $Dir 'mcphub-agent.exe'
 
+function Resolve-InteractiveUser {
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+        if ($cs -and -not [string]::IsNullOrWhiteSpace($cs.UserName)) {
+            return $cs.UserName
+        }
+    } catch {}
+    try {
+        $exp = Get-CimInstance -ClassName Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop | Select-Object -First 1
+        if ($exp) {
+            $owner = Invoke-CimMethod -InputObject $exp -MethodName GetOwner -ErrorAction Stop
+            if ($owner -and -not [string]::IsNullOrWhiteSpace($owner.User)) {
+                if (-not [string]::IsNullOrWhiteSpace($owner.Domain)) {
+                    return "$($owner.Domain)\$($owner.User)"
+                }
+                return $owner.User
+            }
+        }
+    } catch {}
+    return [Security.Principal.WindowsIdentity]::GetCurrent().Name
+}
+
 # 既存のタスクとプロセスを止める
 if (-not $NoTask) {
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
@@ -61,29 +84,45 @@ if (-not (Test-Path $Exe)) {
 }
 
 if (-not $NoAcl) {
-    # ACL を管理者と SYSTEM だけにする(継承を切る)
+    # ACL を「機密」と「実行に必要」に分離する:
+    # - フォルダと実行ファイル/スクリプト: Admins/SYSTEM に F、Users に RX (通常ユーザーが起動・UAC 昇格可能)
+    # - 機密ファイル (token.dat / config.json / agent.log): Admins/SYSTEM の F のみ
     $Admins = '*S-1-5-32-544'   # BUILTIN\Administrators
     $System = '*S-1-5-18'       # NT AUTHORITY\SYSTEM
-    icacls $Dir /inheritance:r /grant:r "${Admins}:(OI)(CI)F" "${System}:(OI)(CI)F" | Out-Null
+    $Users  = '*S-1-5-32-545'   # BUILTIN\Users
+    $SecretNames = @('token.dat', 'config.json', 'agent.log')
+
+    icacls $Dir /inheritance:r /grant:r "${Admins}:(OI)(CI)F" "${System}:(OI)(CI)F" "${Users}:(OI)(CI)RX" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls でフォルダの権限設定に失敗しました: $Dir" }
-    icacls $Exe /inheritance:r /grant:r "${Admins}:(RX)" "${System}:(RX)" | Out-Null
+
+    icacls $Exe /inheritance:r /grant:r "${Admins}:F" "${System}:F" "${Users}:(RX)" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls で実行ファイルの権限設定に失敗しました: $Exe" }
+
     Get-ChildItem $Dir -File | ForEach-Object {
-        icacls $_.FullName /inheritance:r /grant:r "${Admins}:F" "${System}:F" | Out-Null
+        if ($SecretNames -contains $_.Name.ToLowerInvariant()) {
+            icacls $_.FullName /inheritance:r /grant:r "${Admins}:F" "${System}:F" | Out-Null
+        } elseif ($_.Name -ieq 'mcphub-agent.exe') {
+            return
+        } else {
+            icacls $_.FullName /inheritance:r /grant:r "${Admins}:F" "${System}:F" "${Users}:(RX)" | Out-Null
+        }
         if ($LASTEXITCODE -ne 0) { throw "icacls でファイルの権限設定に失敗しました: $($_.FullName)" }
     }
-    Write-Host 'アクセス権を管理者と SYSTEM だけにしました:' $Dir
+    Write-Host 'アクセス権を設定しました (機密ファイルは管理者と SYSTEM のみ、実行ファイルは Users 読取可):' $Dir
+} else {
+    Write-Warning '注意: -NoAcl が指定されたため token.dat 等の ACL 制限を行っていません (DPAPI LOCAL_MACHINE は同一 PC の他ユーザーも復号可能です)。'
 }
 
 if (-not $NoTask) {
-    # サインイン中の本人が「最上位の特権」で起動するようタスクを登録する
-    $User = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    # 別管理者の資格情報で UAC 昇格した場合でも、対話ログオン中の実ユーザーにタスクを紐づける
+    $User = Resolve-InteractiveUser
     $Action = New-ScheduledTaskAction -Execute $Exe -Argument "-dir `"$Dir`""
     $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
     $TaskPrincipal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Highest
     $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -RestartCount 99 -RestartInterval (New-TimeSpan -Minutes 1) `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $TaskPrincipal -Settings $Settings -Force | Out-Null
+    Write-Host 'タスクスケジューラ登録ユーザー:' $User
 }
 
 Write-Host ''

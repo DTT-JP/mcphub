@@ -12,12 +12,15 @@ import (
 )
 
 const (
-	trayCallbackMsg = 0x8001 // WM_APP+1
-	trayCmdOpen     = 1
-	trayCmdToggle   = 2
-	trayCmdQuit        = 3
-	trayCmdCheckUpdate = 4
-	trayCmdApplyUpdate = 5
+	trayCallbackMsg     = 0x8001 // WM_APP+1
+	trayCmdOpen         = 1
+	trayCmdToggle       = 2
+	trayCmdQuit         = 3
+	trayCmdCheckUpdate  = 4
+	trayCmdApplyUpdate  = 5
+	trayCmdSettings     = 6
+	trayCmdAutostart    = 7
+	trayCmdRestartAdmin = 8
 
 	nimAdd    = 0
 	nimDelete = 2
@@ -268,6 +271,8 @@ func toggleLocalStop() {
 func showTrayMenu(hwnd uintptr) {
 	trayMu.Lock()
 	a := trayAgent
+	meta := trayMeta
+	q := trayQuit
 	trayMu.Unlock()
 	label := "一時停止 (画面操作を止める)"
 	if a != nil {
@@ -280,6 +285,10 @@ func showTrayMenu(hwnd uintptr) {
 	}
 	menu, _, _ := pCreatePopupMenu.Call()
 	pAppendMenuW.Call(menu, mfString, trayCmdOpen, uintptr(unsafe.Pointer(utf16Ptr("状態を開く"))))
+	pAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	pAppendMenuW.Call(menu, mfString, trayCmdSettings, uintptr(unsafe.Pointer(utf16Ptr("設定を変更 (Hub URL・再登録)"))))
+	pAppendMenuW.Call(menu, mfString, trayCmdAutostart, uintptr(unsafe.Pointer(utf16Ptr(autostartButtonLabel()))))
+	pAppendMenuW.Call(menu, mfString, trayCmdRestartAdmin, uintptr(unsafe.Pointer(utf16Ptr("管理者として再起動"))))
 	pAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	pAppendMenuW.Call(menu, mfString, trayCmdCheckUpdate, uintptr(unsafe.Pointer(utf16Ptr("更新を確認"))))
 	if updVer := availableUpdateVersion(); updVer != "" {
@@ -296,6 +305,12 @@ func showTrayMenu(hwnd uintptr) {
 	switch cmd {
 	case trayCmdOpen:
 		openStatusWindow()
+	case trayCmdSettings:
+		openSettingsDialog(hwnd, meta.Dir, meta.HubURL, meta.PCName)
+	case trayCmdAutostart:
+		toggleAutostartTask(meta.Dir)
+	case trayCmdRestartAdmin:
+		restartAsAdmin(hwnd, meta.Dir, q)
 	case trayCmdCheckUpdate:
 		checkUpdateAsync(true)
 	case trayCmdApplyUpdate:
@@ -304,9 +319,6 @@ func showTrayMenu(hwnd uintptr) {
 	case trayCmdToggle:
 		toggleLocalStop()
 	case trayCmdQuit:
-		trayMu.Lock()
-		q := trayQuit
-		trayMu.Unlock()
 		if q != nil {
 			q()
 		}

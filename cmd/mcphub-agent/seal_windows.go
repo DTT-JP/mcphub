@@ -9,8 +9,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// dpapiSeal は DPAPI で暗号化する。CRYPTPROTECT_LOCAL_MACHINE なので同じPCの
-// 管理者権限でのみ復号できる。ファイル自体もインストーラーが管理者だけに ACL を絞る。
+// dpapiSeal は DPAPI (CRYPTPROTECT_LOCAL_MACHINE) で暗号化する。
+// 注意: CRYPTPROTECT_LOCAL_MACHINE で保護したデータは同一 PC 上の任意ユーザーが復号できるため、
+// 実質的なアクセス制限はインストーラーが token.dat に設定するファイル ACL (Administrators/SYSTEM のみ) である。
 func dpapiSeal(data []byte) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, errors.New("空のデータは暗号化しません")

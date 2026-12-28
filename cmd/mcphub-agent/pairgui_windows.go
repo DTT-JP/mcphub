@@ -39,14 +39,14 @@ const (
 )
 
 type pairWindow struct {
-	hwnd    uintptr
-	dir     string
-	hubURL  string
-	pcName  string
-	code    string
-	cfgPath string
-	store   tokenStore
-	cancel  context.CancelFunc
+	hwnd     uintptr
+	dir      string
+	hubURL   string
+	pcName   string
+	code     string
+	cfgPath  string
+	store    tokenStore
+	cancel   context.CancelFunc
 	exitCode int
 	approved bool
 
@@ -356,6 +356,11 @@ func launchDaemonAfterPair(dir string) error {
 	q := exec.Command("schtasks", "/Query", "/TN", "MCPHubAgent")
 	q.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000 /*CREATE_NO_WINDOW*/}
 	if q.Run() == nil {
+		// 既存インスタンスが動いている場合は一旦停止して新しい設定/トークンで起動する (#5)
+		endCmd := exec.Command("schtasks", "/End", "/TN", "MCPHubAgent")
+		endCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		_ = endCmd.Run()
+		time.Sleep(400 * time.Millisecond)
 		r := exec.Command("schtasks", "/Run", "/TN", "MCPHubAgent")
 		r.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 		if err := r.Run(); err == nil {
