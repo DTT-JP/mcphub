@@ -1,10 +1,21 @@
 package main
 
 import (
+	"bytes"
+	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+
+	"net/http"
+	"net/http/httptest"
+
+	_ "modernc.org/sqlite"
+
+	"mcphub/internal/hub"
 )
 
 func TestCheckDataDirWritableExistingDir(t *testing.T) {
@@ -35,6 +46,118 @@ func TestCheckDataDirWritableAncestorIsFile(t *testing.T) {
 	}
 	if err := checkDataDirWritable(filepath.Join(file, "sub")); err == nil {
 		t.Fatal("expected an error when an ancestor is a regular file")
+	}
+}
+
+// #35/#43: mcphub pair <8文字> の往復テスト。
+// 端末の POST /api/v1/pairing (device) → ローカル CLI で承認 → 1台目の Owner 自動作成 +
+// Owner 権限の強制付与 → ポーリングで端末トークン取得、までを一通り確認する。
+func TestMcphubPairRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "mcphub.db")
+	h, err := hub.Open(dbPath)
+	if err != nil {
+		t.Fatalf("hub.Open: %v", err)
+	}
+	defer h.Close()
+	srv := httptest.NewServer(h.Handler())
+	defer srv.Close()
+
+	cfg := filepath.Join(dir, "hub.toml")
+	if err := os.WriteFile(cfg, []byte("listen = \"127.0.0.1:0\"\ndata_dir = \""+dir+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	startPairing := func(name string) (id, code, secret string) {
+		resp, err := http.Post(srv.URL+"/api/v1/pairing", "application/json", strings.NewReader(`{"name":"`+name+`","kind":"device"}`))
+		if err != nil {
+			t.Fatalf("POST /api/v1/pairing: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 201 {
+			t.Fatalf("POST /api/v1/pairing = %d", resp.StatusCode)
+		}
+		var p struct {
+			ID     string `json:"id"`
+			Code   string `json:"code"`
+			Secret string `json:"poll_secret"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&p); err != nil || p.ID == "" || p.Code == "" || p.Secret == "" {
+			t.Fatalf("pairing 応答が読めない: %v %+v", err, p)
+		}
+		return p.ID, p.Code, p.Secret
+	}
+	poll := func(id, secret string) map[string]any {
+		req, _ := http.NewRequest("GET", srv.URL+"/api/v1/pairing/"+id, nil)
+		req.Header.Set("X-Poll-Secret", secret)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+
+	// 1) 引数でコードを渡す (小文字・ハイフン付きでも正規化)。
+	id, code, secret := startPairing("win-pc")
+	var out bytes.Buffer
+	if err := runPair(cfg, []string{strings.ToLower(code)}, strings.NewReader(""), false, &out); err != nil {
+		t.Fatalf("runPair: %v", err)
+	}
+	if !strings.Contains(out.String(), "登録しました: win-pc（device）") {
+		t.Errorf("成功表示 = %q", out.String())
+	}
+	st := poll(id, secret)
+	if st["status"] != "approved" || st["token"] == nil {
+		t.Fatalf("poll = %v", st)
+	}
+
+	// Owner (kind='admin', name=owner) が自動作成され、Owner 権限 (全11) が強制付与されている。
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var owners, grants, devices int
+	if err := db.QueryRow(`SELECT count(*) FROM principals WHERE kind='admin' AND name='owner'`).Scan(&owners); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM grants g JOIN principals p ON p.id=g.principal_id WHERE p.kind='admin' AND g.effect='allow'`).Scan(&grants); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM principals WHERE kind='device' AND name='win-pc'`).Scan(&devices); err != nil {
+		t.Fatal(err)
+	}
+	if owners != 1 || grants != 11 || devices != 1 {
+		t.Errorf("owners=%d grants=%d devices=%d, want 1/11/1", owners, grants, devices)
+	}
+
+	// 2) 引数省略 + TTY は対話入力できる。
+	id2, code2, secret2 := startPairing("tty-pc")
+	out.Reset()
+	if err := runPair(cfg, nil, strings.NewReader(code2+"\n"), true, &out); err != nil {
+		t.Fatalf("runPair (TTY 入力): %v", err)
+	}
+	if !strings.Contains(out.String(), "登録しました: tty-pc（device）") {
+		t.Errorf("TTY 入力の成功表示 = %q", out.String())
+	}
+	if st := poll(id2, secret2); st["status"] != "approved" {
+		t.Errorf("poll (TTY) = %v", st)
+	}
+
+	// 3) 引数省略 + 非 TTY は使い方を出してエラー。
+	if err := runPair(cfg, nil, strings.NewReader(code+"\n"), false, &out); err == nil || !strings.Contains(err.Error(), "使い方") {
+		t.Errorf("非 TTY の引数なし = %v, want usage error", err)
+	}
+	// 4) 不正なコードは日本語エラー。
+	if err := runPair(cfg, []string{"bad"}, strings.NewReader(""), false, &out); err == nil || !strings.Contains(err.Error(), "英数字") {
+		t.Errorf("不正コードのエラー = %v", err)
+	}
+	// 5) 同じコードの2回目は使用済みエラー。
+	if err := runPair(cfg, []string{code}, strings.NewReader(""), false, &out); err == nil || !strings.Contains(err.Error(), "使用") {
+		t.Errorf("使用済みコードのエラー = %v", err)
 	}
 }
 

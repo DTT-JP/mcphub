@@ -1,12 +1,12 @@
 # openapi.yaml で type: object としている本文の定義 (?は省略可)
 
 ## リクエスト
-- auth/bootstrap {code, name, client_key, user_key} → {client_id}
+- auth/bootstrap → 410 Gone {code: "bootstrap_removed", message, hint}（廃止。端末の『登録』で英数字8文字コードを発行し、サーバーで `mcphub pair <8文字>` または既存の WebUI / `hubctl approve <8文字>` で承認する）
 - auth/challenge {client_id, count?: 1..32} → {challenge, challenges: [...]} (v0.2.1: count 省略/0 は1枚。各チャレンジは独立の単発使い捨て)
 - auth/login {client_id} → {token, expires_at}
 - auth/reauth (本文なし) → {valid_until}
-- pairing {name, kind: device} または {name, kind: client, client_key, user_key} → {id, code, poll_secret}
-- pairing/approve {code}
+- pairing {name, kind: device} または {name, kind: client, client_key, user_key} → {id, code: "XXXX-XXXX", poll_secret}（コードは crypto/rand 一様の英数字8文字。表示は XXXX-XXXX、入力はハイフン・空白・全角英数字・小文字を正規化）
+- pairing/approve {code}（英数字8文字。ハイフン・空白・全角・小文字は正規化。1台目は name="owner" の admin 主体を自動作成し Owner 権限を強制付与してから紐づける）
 - admin/principals/{id} PUT {disabled: true|false}
 - admin/principals/{id} DELETE (本文なし) → 204。主体を完全に削除(端末の抹消。トークン・権限・表札・登録情報も消す。管理者は 403)
 - principals {name, kind: ai|device}

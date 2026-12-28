@@ -1,7 +1,7 @@
 # 実装状況 (2026-12-26 完成版)
 
 ## 手順1(認証・権限・監査・設定API)
-- 済: bootstrap、2本の鍵によるログインとロック解除、クライアント管理、ペアリング、主体、トークン、権限、緊急停止、設定、監査、レート制限、Idempotency-Key、PC一覧、表札、参照用CLI(cmd/hubctl)
+- 済: ペアリングによる端末登録（英数字 8 文字コード、1台目は mcphub pair で Owner 自動作成）、2本の鍵によるログインとロック解除、クライアント管理、ペアリング、主体、トークン、権限、緊急停止、設定、監査、レート制限、Idempotency-Key、PC一覧、表札、参照用CLI(cmd/hubctl)
 - 済: ペアリング承認待ちの上限(`pairing_pending_max`)、主体名の検証
 - 済: 承認の瞬間に依頼者が停止・無効なら許可しない(緊急停止を優先)
 
@@ -104,12 +104,12 @@
     sudo install -D -m 640 config/hub.toml.example /etc/mcphub/hub.toml   # 編集する
     sudo cp deploy/mcphub.service /etc/systemd/system/
     sudo systemctl daemon-reload && sudo systemctl enable --now mcphub
-    sudo -u mcphub mcphub -config /etc/mcphub/hub.toml bootstrap    # 登録コードが出る(10分有効)
 
 ## クライアントの登録と操作
-    ./hubctl register https://mcp.dttjp.com <コード> wsl
+    ./hubctl pair https://mcp.dttjp.com wsl      # コード(XXXX-XXXX)を表示(10分有効)
+    sudo -u mcphub mcphub -config /etc/mcphub/hub.toml pair XXXX-XXXX   # 1台目を承認(owner 自動作成)
     ./hubctl GET /api/admin/settings
-    ./hubctl pair https://mcp.dttjp.com phone    # 2台目。表示されたコマンドを登録済みの端末で実行
+    ./hubctl pair https://mcp.dttjp.com phone    # 2台目以降は表示されたコードを既存の端末で hubctl approve
     ./hubctl push <PCのID> <PCのパス> [共有名]     # PC → Hub(直接転送)
     ./hubctl pull <PCのID> <ファイルID> <PCのパス> [上書き前のsha256]  # Hub → PC
 

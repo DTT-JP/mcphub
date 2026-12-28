@@ -431,14 +431,14 @@ func newState(raw, pin string) *state {
 func load() *state {
 	b, err := os.ReadFile(file())
 	if err != nil {
-		log.Fatalf("まだ登録されていません（%s がありません）。\n先に次のどちらかを実行してください:\n  hubctl register <URL> <登録コード> <名前>\n  hubctl pair <URL> <名前>", file())
+		log.Fatalf("まだ登録されていません（%s がありません）。\n先に `hubctl pair <URL> <名前>` を実行し、表示された英数字 8 文字コード (XXXX-XXXX) を\nサーバーで `mcphub pair XXXX-XXXX`（2台目以降は既存の端末で `hubctl approve XXXX-XXXX`）で承認してください。", file())
 	}
 	s := &state{}
 	must(0, json.Unmarshal(b, s))
 	return s
 }
 
-// register は register(最初の1台)と pair(2台目以降)の共通部分。
+// register は新規クライアント登録 (pair) の鍵生成と POST /api/v1/pairing の共通部分。
 func register(raw, uri string, fields map[string]string) (*state, []byte) {
 	if _, err := os.Stat(file()); err == nil {
 		log.Fatalf("登録済みです。やり直すには %s を削除してください", file())
@@ -453,12 +453,81 @@ func register(raw, uri string, fields map[string]string) (*state, []byte) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	cached = user // 承認後のログインでは PIN を聞き直さない (1回のコマンドでは1度だけ)
 	fields["client_key"], fields["user_key"] = public(s.clientKey()), public(user)
 	code, b := s.send("POST", uri, must(json.Marshal(fields)), hub.RegisterChallenge, s.clientKey(), user)
 	if code != 201 {
 		log.Fatalf("登録失敗 (%d): %s", code, b)
 	}
 	return s, b
+}
+
+// 承認待ちポーリングの間隔と上限 (テストで短縮する)。
+var (
+	pairPollInterval = 3 * time.Second
+	pairWaitTimeout  = 15 * time.Minute
+)
+
+// runPair は `hubctl pair <URL> <名前>` (と非推奨の別名 register)。
+// 鍵を生成して POST /api/v1/pairing を呼び、英数字8文字コード (XXXX-XXXX) を大きく表示し、
+// 承認を待って、承認後にログインする。
+func runPair(rawURL, name string, deprecated bool) error {
+	if deprecated {
+		fmt.Fprintln(os.Stderr, "注意: `hubctl register` は非推奨です。同じ動きの `hubctl pair <URL> <名前>` を使ってください。")
+	}
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("使い方: hubctl pair <URL> <名前>")
+	}
+	s, b := register(rawURL, "/api/v1/pairing", map[string]string{"name": name, "kind": "client"})
+	var p struct {
+		ID     string `json:"id"`
+		Code   string `json:"code"`
+		Secret string `json:"poll_secret"`
+	}
+	must(0, json.Unmarshal(b, &p))
+	code := p.Code
+	if normalized, ok := hub.NormalizePairingCode(p.Code); ok {
+		code = hub.FormatPairingCode(normalized)
+	}
+	fmt.Println()
+	fmt.Println("==================================================")
+	fmt.Println("  この端末のペアリングコード（10分間有効・1回限り）")
+	fmt.Println()
+	fmt.Printf("        %s\n", code)
+	fmt.Println()
+	fmt.Println("  承認するには:")
+	fmt.Printf("    1台目 (Owner 不在):  サーバーで  sudo -u mcphub mcphub -config /etc/mcphub/hub.toml pair %s\n", code)
+	fmt.Printf("    2台目以降:           既存の端末で  hubctl approve %s\n", code)
+	fmt.Println("                         (既存の WebUI の「8文字コードで承認」でも可)")
+	fmt.Println("==================================================")
+	fmt.Println()
+	deadline := time.Now().Add(pairWaitTimeout)
+	for {
+		if time.Now().After(deadline) {
+			return errors.New("ペアリングの待機がタイムアウトしました (15分)")
+		}
+		time.Sleep(pairPollInterval)
+		status, r := s.send("GET", "/api/v1/pairing/"+url.PathEscape(p.ID), nil, "", nil, nil, "X-Poll-Secret", p.Secret)
+		var out struct {
+			Status   string
+			ClientID string `json:"client_id"`
+		}
+		if status != 200 || json.Unmarshal(r, &out) != nil {
+			return fmt.Errorf("失敗しました: %s", r)
+		}
+		if out.Status == "approved" {
+			s.ClientID = out.ClientID
+			s.save()
+			if err := s.login(); err != nil {
+				return fmt.Errorf("承認後のログインに失敗しました: %v", err)
+			}
+			fmt.Printf("登録しました: %s\nログインしました（%s）\n", name, s.URL)
+			return nil
+		}
+		if out.Status != "" && out.Status != "pending" {
+			return fmt.Errorf("ペアリングが終了しました: %s", out.Status)
+		}
+	}
 }
 
 func main() {
@@ -618,52 +687,18 @@ func runRaw(r route) error {
 	return nil
 }
 
-// runLegacy は従来からのコマンド (register / pair / upload / download / push / pull) をそのまま動かす。
+// runLegacy は従来からのコマンド (pair と旧名 register / upload / download / push / pull) を動かす。
 func runLegacy(r route) error {
 	a := append([]string{r.cmd}, r.args...)
-	if len(a) == 4 && a[0] == "register" {
-		s, b := register(a[1], "/api/v1/auth/bootstrap", map[string]string{"code": a[2], "name": a[3]})
-		var out struct {
-			ClientID string `json:"client_id"`
+	if a[0] == "pair" || a[0] == "register" {
+		deprecated := a[0] == "register"
+		if deprecated && len(a) == 4 {
+			return fmt.Errorf("旧来の `hubctl register <URL> <コード> <名前>` は廃止されました。\n  端末側: hubctl pair <URL> <名前>  で英数字 8 文字コード (XXXX-XXXX) を表示\n  サーバー側 (1台目): mcphub pair XXXX-XXXX  (Owner を自動作成)\n  2台目以降: 既存の端末で hubctl approve XXXX-XXXX")
 		}
-		must(0, json.Unmarshal(b, &out))
-		s.ClientID = out.ClientID
-		s.save()
-		fmt.Println("登録しました")
-		return nil
-	}
-	if len(a) == 3 && a[0] == "pair" {
-		s, b := register(a[1], "/api/v1/pairing", map[string]string{"name": a[2], "kind": "client"})
-		var p struct {
-			ID, Code string
-			Secret   string `json:"poll_secret"`
+		if len(a) != 3 {
+			return fmt.Errorf("使い方: hubctl pair <URL> <名前>")
 		}
-		must(0, json.Unmarshal(b, &p))
-		fmt.Printf("登録済みのクライアントで実行してください:\n  hubctl POST /api/admin/pairing/approve '{\"code\":\"%s\"}'\n", p.Code)
-		deadline := time.Now().Add(15 * time.Minute)
-		for {
-			if time.Now().After(deadline) {
-				log.Fatal("ペアリングの待機がタイムアウトしました (15分)")
-			}
-			time.Sleep(3 * time.Second)
-			code, r := s.send("GET", "/api/v1/pairing/"+url.PathEscape(p.ID), nil, "", nil, nil, "X-Poll-Secret", p.Secret)
-			var out struct {
-				Status   string
-				ClientID string `json:"client_id"`
-			}
-			if code != 200 || json.Unmarshal(r, &out) != nil {
-				log.Fatalf("失敗しました: %s", r)
-			}
-			if out.Status == "approved" {
-				s.ClientID = out.ClientID
-				s.save()
-				fmt.Println("登録しました")
-				return nil
-			}
-			if out.Status != "" && out.Status != "pending" {
-				log.Fatalf("ペアリングが終了しました: %s", out.Status)
-			}
-		}
+		return runPair(a[1], a[2], deprecated)
 	}
 	if (len(a) == 2 || len(a) == 3) && a[0] == "upload" {
 		id := ""
@@ -693,5 +728,5 @@ func runLegacy(r route) error {
 		load().transfer("/api/v1/devices/"+a[1]+"/file-pull", body)
 		return nil
 	}
-	return fmt.Errorf("使い方:\n  hubctl register <URL> <コード> <名前>\n  hubctl pair <URL> <名前>\n  hubctl upload <ファイル> [upload_id]\n  hubctl download <ファイルID> <保存先>\n  hubctl push <PCのID> <PCのパス> [共有名]\n  hubctl pull <PCのID> <ファイルID> <PCのパス> [上書き前のsha256]\n  hubctl <METHOD> <パス> [JSON] [If-Match]\nコマンドの一覧は `hubctl help` です。")
+	return fmt.Errorf("使い方:\n  hubctl pair <URL> <名前>\n  hubctl upload <ファイル> [upload_id]\n  hubctl download <ファイルID> <保存先>\n  hubctl push <PCのID> <PCのパス> [共有名]\n  hubctl pull <PCのID> <ファイルID> <PCのパス> [上書き前のsha256]\n  hubctl <METHOD> <パス> [JSON] [If-Match]\nコマンドの一覧は `hubctl help` です。")
 }

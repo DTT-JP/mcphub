@@ -23,9 +23,11 @@
 ヘッダー: X-Challenge、X-Client-Signature、X-User-Signature
 
 ## 流れ
-1. 登録(最初): POST /api/v1/auth/bootstrap。チャレンジは固定文字列 `register`、両方の鍵で署名。
-2. 登録(2台目以降): POST /api/v1/pairing (kind=client)。同じく `register` で署名。
-   承認後 GET /api/v1/pairing/{id} で client_id を受け取る。
+1. 登録: POST /api/v1/pairing (kind=client)。チャレンジは固定文字列 `register`、両方の鍵で署名。
+   応答の code は英数字8文字（表示 `XXXX-XXXX`）。コード入力はハイフン・空白・全角英数字・小文字を正規化して受け付ける。
+2. 承認: 1台目はサーバーで `mcphub pair XXXX-XXXX`（kind='admin' が居なければ name="owner" の admin 主体を自動作成し Owner 権限を付与）、
+   2台目以降は既存の端末で `hubctl approve XXXX-XXXX` または WebUI。
+   承認後 GET /api/v1/pairing/{id} で client_id を受け取る。旧 POST /api/v1/auth/bootstrap は 410 Gone (bootstrap_removed)。
 3. チャレンジ: POST /api/v1/auth/challenge。1回だけ使え、challenge_sec で失効する。
 4. ログイン: POST /api/v1/auth/login。両方の鍵で署名。
 5. 以後は毎回チャレンジを取り、Authorization: Bearer とクライアント鍵の署名を付ける。

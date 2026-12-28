@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"mcphub/internal/hub"
 )
 
 func enabledLabel(disabled bool) string {
@@ -677,13 +679,17 @@ func cliApprove(s *state, args []string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("使い方: hubctl approve <コード>")
 	}
-	code := strings.ToUpper(strings.TrimSpace(args[0]))
-	if code == "" {
-		return fmt.Errorf("コードを指定してください")
+	normalized, ok := hub.NormalizePairingCode(args[0])
+	if !ok {
+		return fmt.Errorf("ペアリングコードは英数字8文字で入力してください（例: ABCD-2345）")
 	}
-	if err := s.approvePairing(code); err != nil {
-		if statusOf(err) == 404 {
+	code := hub.FormatPairingCode(normalized)
+	if err := s.approvePairing(normalized); err != nil {
+		switch statusOf(err) {
+		case 404:
 			return fmt.Errorf("コード %s は見つかりません（期限切れか入力ミスの可能性があります）", code)
+		case 410:
+			return fmt.Errorf("コード %s は有効期限切れです（端末側で新しいコードを再発行してください）", code)
 		}
 		return err
 	}

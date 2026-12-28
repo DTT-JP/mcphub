@@ -8,7 +8,6 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -402,37 +401,22 @@ func (h *Hub) audit(actor, action, target string, allowed bool, detail string) {
 	}
 }
 
-// NewBootstrapCode は最初のクライアントを登録する一回限りのコードを発行する。
-func (h *Hub) NewBootstrapCode() (string, error) {
-	var n int
-	if err := h.db.QueryRow(`SELECT count(*) FROM clients WHERE revoked_at IS NULL`).Scan(&n); err != nil {
-		return "", err
-	}
-	if n > 0 {
-		return "", errors.New("クライアントは登録済みです(全部なくした場合は mcphub recover)")
-	}
-	ttl := h.seconds("bootstrap_code_sec")
-	code := randString(16)
-	if _, err := h.db.Exec(`DELETE FROM codes WHERE type='bootstrap'`); err != nil {
-		return "", err
-	}
-	_, err := h.db.Exec(`INSERT INTO codes(id,type,hash,data,expires_at) VALUES(?,'bootstrap',?,'{}',?)`,
-		randString(12), hashToken(code), h.now().Add(ttl).Unix())
-	return code, err
-}
-
-// Recover は全クライアントと持ち主のセッションを無効にして、登録コードを出し直す。
-// サーバーにログインできる人だけが実行できる。
-func (h *Hub) Recover() (string, error) {
+// Recover は緊急用: 全クライアントと持ち主のセッション・端末トークンを無効にする。
+// サーバーにログインできる人だけが実行できる。復旧後は端末の『登録』で英数字 8 文字コードを
+// 発行し、サーバーで `mcphub pair <8文字>` を実行して承認する (Owner が居なければ pair が自動作成する)。
+func (h *Hub) Recover() error {
 	now := h.now().Unix()
 	if _, err := h.db.Exec(`UPDATE tokens SET revoked_at=? WHERE type='session' AND revoked_at IS NULL`, now); err != nil {
-		return "", err
+		return err
 	}
 	if _, err := h.db.Exec(`UPDATE clients SET revoked_at=? WHERE revoked_at IS NULL`, now); err != nil {
-		return "", err
+		return err
+	}
+	if _, err := h.db.Exec(`UPDATE tokens SET revoked_at=? WHERE type='device' AND revoked_at IS NULL`, now); err != nil {
+		return err
 	}
 	h.audit("", "auth.recover", "", true, "")
-	return h.NewBootstrapCode()
+	return nil
 }
 
 // Cleanup は期限を過ぎた監査ログなどを削除する。

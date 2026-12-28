@@ -105,14 +105,15 @@ func newEnv(t *testing.T) *env {
 	t.Cleanup(func() { h.Close() })
 	e := &env{t: t, h: h, clock: time.Now(), keys: newKeys()}
 	h.now = func() time.Time { return e.clock }
-	code, err := h.NewBootstrapCode()
-	if err != nil {
-		t.Fatal(err)
+	// 1台目のクライアントはペアリングで登録する (旧 bootstrap は廃止)。
+	// 承認はサーバーのローカル CLI (`mcphub pair`) と同じ共通ロジックで行う。
+	body := `{"name":"pc","kind":"client","client_key":"` + pub(e.keys.client) + `","user_key":"` + pub(e.keys.user) + `"}`
+	p := e.want(201, "POST", "/api/v1/pairing", "", body, sign(RegisterChallenge, "POST", "/api/v1/pairing", body, e.keys)...)
+	if _, pe := h.ApprovePairingCode(p["code"].(string), ""); pe != nil {
+		t.Fatalf("1台目のペアリング承認: %+v", pe)
 	}
-	body := `{"code":"` + code + `","name":"pc","client_key":"` + pub(e.keys.client) + `","user_key":"` + pub(e.keys.user) + `"}`
-	reg := sign(RegisterChallenge, "POST", "/api/v1/auth/bootstrap", body, e.keys)
-	e.clientID = e.want(201, "POST", "/api/v1/auth/bootstrap", "", body, reg...)["client_id"].(string)
-	e.want(403, "POST", "/api/v1/auth/bootstrap", "", body, reg...) // 一回限り
+	out := e.want(200, "GET", "/api/v1/pairing/"+p["id"].(string), "", "", "X-Poll-Secret", p["poll_secret"].(string))
+	e.clientID = out["client_id"].(string)
 	e.admin = e.login()
 	return e
 }

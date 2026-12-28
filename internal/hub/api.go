@@ -233,7 +233,7 @@ func (h *Hub) Handler() http.Handler {
 		fn    handler
 	}{
 		"GET /api/v1/meta":                                         {"public", h.meta},
-		"POST /api/v1/auth/bootstrap":                              {"public", h.bootstrap},
+		"POST /api/v1/auth/bootstrap":                              {"public", h.bootstrapRemoved},
 		"POST /api/v1/auth/challenge":                              {"public", h.newChallenge},
 		"POST /api/v1/auth/login":                                  {"public", h.login},
 		"POST /api/v1/auth/logout":                                 {"logout", h.logout},

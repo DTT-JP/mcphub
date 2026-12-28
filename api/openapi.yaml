@@ -15,7 +15,15 @@ paths:
   # ---- 認証 ----
   # 持ち主のリクエストは X-Challenge と X-Client-Signature(変更は X-User-Signature も)が必須。docs/CLIENT.md
   /api/v1/auth/bootstrap:
-    post: {summary: 一回限りのコードで最初のクライアントを登録, security: [], requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: client_id}}}
+    post:
+      summary: "廃止 (410 Gone: bootstrap_removed)。端末の登録で発行した英数字8文字コードを mcphub pair / WebUI / hubctl approve で承認"
+      description: |
+        旧ブートストラップ登録は廃止。常に 410 Gone を返す。
+        応答は {code: "bootstrap_removed", message, hint}。
+        端末の『登録』(POST /api/v1/pairing) で英数字 8 文字コード (XXXX-XXXX) を発行し、
+        サーバーで `mcphub pair <8文字>` または既存の WebUI / `hubctl approve <8文字>` で承認する。
+      security: []
+      responses: {'410': {description: bootstrap_removed}}
   /api/v1/auth/challenge:
     post:
       summary: "一回限りのチャレンジを取得 (任意の count: 1..32 で一括発行。空/省略は1枚)"
@@ -39,10 +47,13 @@ paths:
     delete: {summary: 失効(最後の1台は不可), x-permission: admin, responses: {'204': {description: OK}}}
   /api/v1/pairing:
     post:
-      summary: 新しい端末が短いコードを取得
+      summary: "新しい端末が英数字8文字のペアリングコード (表示 XXXX-XXXX) を取得"
+      description: |
+        コードは crypto/rand 一様の英数字8文字。表示は XXXX-XXXX（応答の code）、
+        承認時の入力はハイフン・空白・全角英数字・小文字を正規化して受け付ける。
       security: []
       requestBody: {$ref: '#/components/requestBodies/Json'}
-      responses: {'201': {description: codeとpoll_secret}}
+      responses: {'201': {description: "{id, code: XXXX-XXXX, poll_secret}"}}
   /api/v1/pairing/{id}:
     parameters: [{$ref: '#/components/parameters/Id'}]
     get:
@@ -63,10 +74,14 @@ paths:
   # ---- 管理 ----
   /api/admin/pairing/approve:
     post:
-      summary: コードを入力して端末を承認
+      summary: "コードを入力して端末を承認 (英数字8文字。ハイフン・空白・全角・小文字は正規化)"
+      description: |
+        本文は {"code": "XXXX-XXXX"}。英数字8文字（ハイフン・空白・全角英数字・小文字は正規化）。
+        kind='admin' が居ない1台目の承認では name="owner" の admin 主体を自動作成し、
+        Owner 権限を強制付与してから紐づける。
       x-permission: admin
       requestBody: {$ref: '#/components/requestBodies/Json'}
-      responses: {'204': {description: OK}}
+      responses: {'204': {description: OK}, '400': {description: PAIRING_INVALID_CODE}, '404': {description: PAIRING_INVALID_CODE}, '409': {description: PAIRING_ALREADY_USED / conflict}, '410': {description: PAIRING_EXPIRED}}
   /api/admin/principals:
     get: {summary: 人間・AI・PCの一覧, x-permission: admin, responses: {'200': {description: OK}}}
     post: {summary: 主体を追加, x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: OK}}}

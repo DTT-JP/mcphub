@@ -56,24 +56,34 @@ func newTestState(t *testing.T, h *hub.Hub, baseURL string) *state {
 	if err != nil {
 		t.Fatalf("unlock: %v", err)
 	}
-	code, err := h.NewBootstrapCode()
-	if err != nil {
-		t.Fatalf("NewBootstrapCode: %v", err)
-	}
+	// 1台目はペアリングで登録し、サーバーのローカル CLI (`mcphub pair`) と同じ共通ロジックで承認する。
 	fields := map[string]string{
-		"code": code, "name": "test-client",
+		"name": "test-client", "kind": "client",
 		"client_key": public(s.clientKey()), "user_key": public(user),
 	}
 	body, _ := json.Marshal(fields)
-	got, b := s.send("POST", "/api/v1/auth/bootstrap", body, hub.RegisterChallenge, s.clientKey(), user)
+	got, b := s.send("POST", "/api/v1/pairing", body, hub.RegisterChallenge, s.clientKey(), user)
 	if got != 201 {
-		t.Fatalf("bootstrap: %d %s", got, b)
+		t.Fatalf("pairing: %d %s", got, b)
+	}
+	var p struct {
+		ID     string `json:"id"`
+		Code   string `json:"code"`
+		Secret string `json:"poll_secret"`
+	}
+	if err := json.Unmarshal(b, &p); err != nil || p.ID == "" || p.Code == "" || p.Secret == "" {
+		t.Fatalf("pairing の応答を読めません: %s", b)
+	}
+	if _, pe := h.ApprovePairingCode(p.Code, ""); pe != nil {
+		t.Fatalf("ApprovePairingCode: %+v", pe)
 	}
 	var out struct {
+		Status   string `json:"status"`
 		ClientID string `json:"client_id"`
 	}
-	if err := json.Unmarshal(b, &out); err != nil || out.ClientID == "" {
-		t.Fatalf("bootstrap の応答を読めません: %s", b)
+	pc, pb := s.send("GET", "/api/v1/pairing/"+p.ID, nil, "", nil, nil, "X-Poll-Secret", p.Secret)
+	if pc != 200 || json.Unmarshal(pb, &out) != nil || out.Status != "approved" || out.ClientID == "" {
+		t.Fatalf("pairing poll: %d %s", pc, pb)
 	}
 	s.ClientID = out.ClientID
 	return s

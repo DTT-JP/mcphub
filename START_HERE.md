@@ -122,15 +122,15 @@ sudo mkdir -p /etc/mcphub && sudo touch /etc/mcphub/env && sudo chmod 600 /etc/m
 sudo cp deploy/mcphub.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now mcphub
 
-# 4) 最初のクライアント(自分のPC)を登録する
-sudo -u mcphub mcphub -config /etc/mcphub/hub.toml bootstrap   # 表示されたコードを控える
-hubctl register https://hub.example.com <コード> my-pc         # 2回PINを聞かれる(6文字以上)
+# 4) 最初のクライアント(自分のPC)を登録する（1台目も2台目以降も英数字 8 文字コード XXXX-XXXX）
+hubctl pair https://hub.example.com my-pc   # 鍵を作ってコード(XXXX-XXXX)を表示。2回PINを聞かれる(6文字以上)
+sudo -u mcphub mcphub -config /etc/mcphub/hub.toml pair XXXX-XXXX   # 1台目を承認 (name="owner" の管理者を自動作成)
 
 # 5) 動作確認
 hubctl GET /api/admin/settings
 ```
 
-- 2台目以降のクライアントは `hubctl pair https://hub.example.com phone` → 表示された承認コマンドを登録済み端末で実行。
+- 2台目以降も同じく `hubctl pair https://hub.example.com phone` → 表示された `XXXX-XXXX` を、既存の端末で `hubctl approve XXXX-XXXX`（または WebUI の「8文字コードで承認」）で承認。
 - 全部の鍵をなくしたら、サーバーで `sudo -u mcphub mcphub -config /etc/mcphub/hub.toml recover`。
 - 持ち主の変更操作(GET以外)は毎回 PIN を聞きます。閲覧は最後の本人確認から5分有効です。
 - 持ち主の `/api/v1` は、権限の付与がなければ拒否されます(例: 共有ファイルを使うなら自分に `file.read` などを付与)。
@@ -203,7 +203,7 @@ hubctl help                                   # 日本語ヘルプ（コマン�
 - `<ID|名前>` はどちらでも指定できます（名前は大文字小文字を無視。同じ名前が複数あるときは候補の ID を表示します）。
 - 権限プリセット: `pc-view`（device.view, screen.view）/ `pc-full`（device.view, screen.view, input.control, cmd.run, file.read, file.write, file.delete）/ `files`（file.read, file.write, file.delete）/ `mail`（mail.use）/ `none`（全部外す）/ `all`（全11種）
 - 既定は既存の権限に追加（マージ）、`--replace` で置き換え。`hubctl grant <名前> none` は全削除。
-- 従来の `hubctl register` / `pair` / `upload` / `download` / `push` / `pull` と生 API（`hubctl GET|POST|PUT|DELETE|PATCH /api/... [JSON] [If-Match]`）もそのまま使えます。
+- `hubctl pair <URL> <名前>` が端末登録、`hubctl approve <コード>` が既存の端末からの承認です（`hubctl register` は `pair` の非推奨別名）。従来の `upload` / `download` / `push` / `pull` と生 API（`hubctl GET|POST|PUT|DELETE|PATCH /api/... [JSON] [If-Match]`）もそのまま使えます。
 
 ## 5. よくあるつまずき Q&A
 
@@ -217,7 +217,7 @@ A. 閲覧の有効期限(5分)が切れています。`hubctl` は自動で本�
 A. 権限の付与がありません。`hubctl grants <AIの名前>` で確認し、`hubctl grant <AIの名前> pc-view` のように付与します（生APIなら `PUT /api/admin/principals/{id}/grants`、If-Match 必須）。PCを隠す設定 (`device.view`) がない場合も 404 になります。
 
 **Q. PIN を忘れた / client.json をなくした**
-A. PIN は保存されていません。サーバー上で `sudo -u mcphub mcphub -config /etc/mcphub/hub.toml recover` を実行して新しい登録コードを出し、端末の `client.json`（Windows: `%AppData%\mcphub\client.json`、Linux: `~/.config/mcphub/client.json`）を削除してから `hubctl register <URL> <コード> <名前>` で登録し直します（既存のクライアントは失効します）。
+A. PIN は保存されていません。サーバー上で `sudo -u mcphub mcphub -config /etc/mcphub/hub.toml recover` を実行して全クライアントを失効させ、端末の `client.json`（Windows: `%AppData%\mcphub\client.json`、Linux: `~/.config/mcphub/client.json`）を削除してから `hubctl pair <URL> <名前>` で新しい英数字 8 文字コード (XXXX-XXXX) を表示し、サーバーで `sudo -u mcphub mcphub -config /etc/mcphub/hub.toml pair XXXX-XXXX` を実行して登録し直します（既存のクライアントは失効します）。
 
 **Q. メールの添付ファイルを読めないと言われた**
 A. 仕様として、**添付を受け取った相手は `file.read` 権限がなくてもその添付ファイルを一覧・ダウンロード・閲覧(Range)できます**(REST でも MCP でも直接転送でも同じ)。ただし 明示の拒否(deny)・緊急停止・無効化 は常に優先します。受け取っただけのファイルを別の相手へ添付し直す/外部AIへ送るには `file.read` が必要です。

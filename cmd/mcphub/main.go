@@ -47,7 +47,9 @@ func usageText() string {
   doctor     書込可否・ポート・版の簡易診断を実行
   version    バージョンを表示
   update     最新版へ更新 (--check / --yes / --manifest / --pubkey)
-  recover    緊急用: 全クライアント・端末・セッションを無効化してコード再発行
+  pair <8文字> 端末に表示された英数字 8 文字コード (XXXX-XXXX) をローカルで承認
+             1台目 (Owner 不在) なら name="owner" の管理者を作成し Owner 権限を付与
+  recover    緊急用: 全クライアント・端末・セッションを無効化 (以後は端末の登録 → pair で再登録)
   help       このヘルプを表示`
 }
 
@@ -228,7 +230,14 @@ func main() {
 			log.Fatal(err)
 		}
 		return
-	case "", "bootstrap", "recover":
+	case "":
+		// 続行して設定読み込み・DB オープン
+	case "pair":
+		if err := runPair(cfgPath, flag.Args()[1:], os.Stdin, isTTY(os.Stdin), os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "recover":
 		// 続行して設定読み込み・DB オープン
 	default:
 		fmt.Fprintln(os.Stderr, usageText())
@@ -253,17 +262,13 @@ func main() {
 	defer h.Close()
 
 	if cmd != "" {
-		var code string
 		switch cmd {
-		case "bootstrap":
-			code, err = h.NewBootstrapCode()
 		case "recover":
-			code, err = h.Recover()
+			if err := h.Recover(); err != nil {
+				log.Fatal(err)
+			}
+			fmt.Println(recoverGuideText())
 		}
-		if err != nil {
-			log.Fatal(err)
-		}
-		fmt.Println(code)
 		return
 	}
 

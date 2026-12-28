@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/mattn/go-runewidth"
+
+	"mcphub/internal/hub"
 )
 
 // ---- Hub の応答の形 ----
@@ -395,10 +397,14 @@ func (s *state) listAudit() ([]AuditEntry, error) {
 	return all, nil
 }
 
-// approvePairing はペアリングコードを承認する。コードは大文字にそろえる。
+// approvePairing はペアリングコードを承認する。
+// 小文字・ハイフン・空白・全角英数字を正規化してから送る。
 func (s *state) approvePairing(code string) error {
-	code = strings.ToUpper(strings.TrimSpace(code))
-	_, _, err := s.api("POST", "/api/admin/pairing/approve", map[string]string{"code": code})
+	normalized, ok := hub.NormalizePairingCode(code)
+	if !ok {
+		return fmt.Errorf("ペアリングコードは英数字8文字で入力してください（例: ABCD-2345）")
+	}
+	_, _, err := s.api("POST", "/api/admin/pairing/approve", map[string]string{"code": normalized})
 	return err
 }
 

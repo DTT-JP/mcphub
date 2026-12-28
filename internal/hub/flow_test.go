@@ -130,8 +130,7 @@ func TestAddAndRevokeClient(t *testing.T) {
 	e.want(204, "DELETE", "/api/admin/clients/"+firstID, e.admin, "")
 	e.want(401, "GET", "/api/admin/clients", first, "")
 	e.want(409, "DELETE", "/api/admin/clients/"+e.clientID, e.admin, "")
-	code, err := e.h.Recover()
-	if err != nil || code == "" {
+	if err := e.h.Recover(); err != nil {
 		t.Fatal(err)
 	}
 	e.want(401, "GET", "/api/admin/clients", e.admin, "")

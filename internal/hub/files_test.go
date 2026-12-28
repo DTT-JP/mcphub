@@ -149,7 +149,7 @@ func TestOwnerUpload(t *testing.T) {
 	e := newEnv(t)
 	var owner string
 	e.h.db.QueryRow(`SELECT id FROM principals WHERE kind='admin'`).Scan(&owner)
-	// Owner には bootstrap 時に初期グラントが入るため、現在の grants_version に合わせる (#20)
+	// Owner には 1台目のペアリング承認時に初期グラントが入るため、現在の grants_version に合わせる (#20)
 	var gv int64
 	if err := e.h.db.QueryRow(`SELECT grants_version FROM principals WHERE id=?`, owner).Scan(&gv); err != nil {
 		t.Fatal(err)
