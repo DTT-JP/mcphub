@@ -40,8 +40,13 @@ func (h *Hub) idempotent(r *http.Request, s *session, fn handler) (int, any, *ap
 		return 0, nil, errBad
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	// クエリ (?binary / ?format / ?quality / ?max_width / ?live) も操作内容の一部なので指紋に含める
-	fp := sha256.Sum256(append([]byte(r.URL.Path+"?"+r.URL.RawQuery+"\x00"), body...))
+	// クエリ (?binary / ?format / ?quality / ?max_width / ?live) も操作内容の一部なので指紋に含める。
+	// クエリが空のときは旧版の指紋 (path + NUL) のままで、保存済みの冪等記録と互換を保つ。
+	idPart := r.URL.Path + "\x00"
+	if r.URL.RawQuery != "" {
+		idPart = r.URL.Path + "?" + r.URL.RawQuery + "\x00"
+	}
+	fp := sha256.Sum256(append([]byte(idPart), body...))
 	gcm, err := idemCipher(r, key)
 	if err != nil {
 		return 0, nil, errInternal

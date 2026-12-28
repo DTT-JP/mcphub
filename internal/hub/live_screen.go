@@ -318,6 +318,15 @@ func serveLiveFrame(w http.ResponseWriter, f *liveFrame) {
 	if f.height > 0 {
 		hd.Set("X-Mcphub-Height", strconv.Itoa(f.height))
 	}
+	// 元のウィンドウ矩形 (画像の縮小率とは別。座標復元に使う)
+	hd.Set("X-Mcphub-Rect-X", strconv.Itoa(f.rectX))
+	hd.Set("X-Mcphub-Rect-Y", strconv.Itoa(f.rectY))
+	if f.rectWidth > 0 {
+		hd.Set("X-Mcphub-Rect-Width", strconv.Itoa(f.rectWidth))
+	}
+	if f.rectHeight > 0 {
+		hd.Set("X-Mcphub-Rect-Height", strconv.Itoa(f.rectHeight))
+	}
 	if f.windowTitle != "" {
 		hd.Set("X-Mcphub-Window-Title", sanitizeHeaderValue(f.windowTitle))
 	}
