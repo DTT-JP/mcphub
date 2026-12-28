@@ -70,6 +70,7 @@ func (h *Hub) listBoardThreads(r *http.Request, s *session) (int, any, *apiError
 		items = items[:p.Limit]
 	}
 	var minSeq, maxSeq int64
+	var creatorIDs []string
 	for _, it := range items {
 		sq := it["seq"].(int64)
 		if minSeq == 0 || sq < minSeq {
@@ -77,6 +78,17 @@ func (h *Hub) listBoardThreads(r *http.Request, s *session) (int, any, *apiError
 		}
 		if sq > maxSeq {
 			maxSeq = sq
+		}
+		if cid, _ := it["creator_id"].(string); cid != "" {
+			creatorIDs = append(creatorIDs, cid)
+		}
+	}
+	names := batchPrincipalNames(h, creatorIDs)
+	for _, it := range items {
+		if cid, _ := it["creator_id"].(string); cid != "" {
+			if n := names[cid]; n != "" {
+				it["creator_name"] = n
+			}
 		}
 	}
 	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
@@ -90,48 +102,86 @@ func (h *Hub) getBoardThread(r *http.Request, s *session) (int, any, *apiError) 
 	if !h.Active(s.Principal) {
 		return 0, nil, errForbid
 	}
+	out, e := h.boardThreadDetail(r.PathValue("id"), from)
+	if e != nil {
+		return 0, nil, e
+	}
+	return 200, out, nil
+}
+
+// adminGetBoardThread は単体取得 GET /api/admin/board/threads/{id} (H5)。
+func (h *Hub) adminGetBoardThread(r *http.Request, s *session) (int, any, *apiError) {
 	id := r.PathValue("id")
+	out, e := h.boardThreadDetail(id, 0)
+	if e == errNotFound {
+		h.audit(s.ID, "admin.board.read", id, false, "not_found")
+		return 0, nil, e
+	}
+	if e != nil {
+		return 0, nil, e
+	}
+	h.audit(s.ID, "admin.board.read", id, true, "")
+	return 200, out, nil
+}
+
+// boardThreadDetail はスレッド詳細と投稿を、作成者・投稿者の名前付きで返す (H4)。
+func (h *Hub) boardThreadDetail(id string, from int64) (map[string]any, *apiError) {
 	var seq, createdAt, updatedAt int64
 	var title, creator string
 	var pinned, locked bool
 	err := h.db.QueryRow(`SELECT seq,title,creator_id,pinned,locked,created_at,updated_at FROM board_threads WHERE id=?`, id).
 		Scan(&seq, &title, &creator, &pinned, &locked, &createdAt, &updatedAt)
 	if err == sql.ErrNoRows {
-		return 0, nil, errNotFound
+		return nil, errNotFound
 	}
 	if err != nil {
-		return 0, nil, errInternal
+		return nil, errInternal
 	}
 	rows, err := h.db.Query(`SELECT seq,id,author_id,body,coalesce(reply_to,''),created_at
 		FROM board_posts WHERE thread_id=? AND seq>? ORDER BY seq LIMIT 200`, id, from)
 	if err != nil {
-		return 0, nil, errInternal
+		return nil, errInternal
 	}
-	defer rows.Close()
 	posts := []map[string]any{}
 	next := from
+	var authorIDs []string
+	authorIDs = append(authorIDs, creator)
 	for rows.Next() {
 		var pseq, pAt int64
 		var pid, author, body, replyTo string
 		if rows.Scan(&pseq, &pid, &author, &body, &replyTo, &pAt) != nil {
-			return 0, nil, errInternal
+			rows.Close()
+			return nil, errInternal
 		}
 		if pseq > next {
 			next = pseq
 		}
+		authorIDs = append(authorIDs, author)
 		posts = append(posts, map[string]any{
 			"seq": pseq, "id": pid, "author_id": author, "body": body,
 			"reply_to": replyTo, "created_at": rfc(pAt),
 		})
 	}
-	if rows.Err() != nil {
-		return 0, nil, errInternal
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, errInternal
 	}
-	return 200, map[string]any{
-		"thread": map[string]any{
-			"seq": seq, "id": id, "title": title, "creator_id": creator,
-			"pinned": pinned, "locked": locked, "created_at": rfc(createdAt), "updated_at": rfc(updatedAt),
-		},
+	names := batchPrincipalNames(h, authorIDs)
+	thread := map[string]any{
+		"seq": seq, "id": id, "title": title, "creator_id": creator,
+		"pinned": pinned, "locked": locked, "created_at": rfc(createdAt), "updated_at": rfc(updatedAt),
+	}
+	if n := names[creator]; n != "" {
+		thread["creator_name"] = n
+	}
+	for _, p := range posts {
+		if n := names[p["author_id"].(string)]; n != "" {
+			p["author_name"] = n
+		}
+	}
+	return map[string]any{
+		"thread":     thread,
 		"posts":      posts,
 		"next_after": next,
 	}, nil
@@ -226,6 +276,9 @@ func (h *Hub) createBoardThread(r *http.Request, s *session) (int, any, *apiErro
 		h.emit(resCalls, cc.TargetID)
 		h.notifyCallTrigger(cc.Seq, cc.ID, cc.TargetID)
 	}
+	if len(createdCalls) > 0 {
+		h.publishBadges()
+	}
 	return 201, map[string]any{"id": threadID, "post_id": postID, "calls": createdCalls}, nil
 }
 
@@ -308,6 +361,9 @@ func (h *Hub) createBoardPost(r *http.Request, s *session) (int, any, *apiError)
 		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
 		h.emit(resCalls, cc.TargetID)
 		h.notifyCallTrigger(cc.Seq, cc.ID, cc.TargetID)
+	}
+	if len(createdCalls) > 0 {
+		h.publishBadges()
 	}
 	return 201, map[string]any{"id": postID, "thread_id": threadID, "calls": createdCalls}, nil
 }

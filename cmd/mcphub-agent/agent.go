@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const agentVersion = "v0.2.0"
+const agentVersion = "v0.2.1"
 
 // exitError はコマンドが 0 以外で終わったことを表す。
 type exitError struct{ code int }

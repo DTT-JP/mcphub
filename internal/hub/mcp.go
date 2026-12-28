@@ -281,7 +281,7 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 				return
 			}
 		}
-		info := map[string]any{"name": "mcphub", "version": "0.2.0"}
+		info := map[string]any{"name": "mcphub", "version": "0.2.1"}
 		result := func(v map[string]any, cacheable bool) {
 			if modern {
 				v["resultType"] = "complete"

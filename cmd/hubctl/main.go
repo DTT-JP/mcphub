@@ -37,8 +37,8 @@ import (
 const (
 	minPIN     = 6
 	iterations = 600_000
-	// Version はこの hubctl の版。Release のタグ v0.2.0 と合わせる。
-	Version = "0.2.0"
+	// Version はこの hubctl の版。Release のタグ v0.2.1 と合わせる。
+	Version = "0.2.1"
 )
 
 const (

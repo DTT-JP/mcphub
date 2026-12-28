@@ -123,7 +123,7 @@ func main() {
 }
 
 
-const hubVersion = "0.2.0"
+const hubVersion = "0.2.1"
 
 func runSelfUpdate(args []string) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)

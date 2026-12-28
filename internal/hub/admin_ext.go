@@ -15,7 +15,11 @@ import (
 	"unicode/utf8"
 )
 
+// adminEvent は管理者向け SSE (/api/admin/events) の1イベント。
+// v0.2.1: Event で種別 (audit / activity / badges / screen_log / job) を分ける。
+// Payload が入っているイベントはそれをそのまま data として送る。
 type adminEvent struct {
+	Event   string `json:"-"`
 	Seq     int64  `json:"seq"`
 	At      string `json:"at"`
 	ActorID string `json:"actor_id"`
@@ -23,6 +27,21 @@ type adminEvent struct {
 	Target  string `json:"target"`
 	Allowed bool   `json:"allowed"`
 	Detail  string `json:"detail"`
+	Payload any    `json:"-"`
+}
+
+func (ev adminEvent) eventName() string {
+	if ev.Event == "" {
+		return "audit"
+	}
+	return ev.Event
+}
+
+// adminSub は SSE 購読者1本。トークンID (同一セッションの接続数制限) と
+// 管理者主体ID (unread_calls などのバッジを購読者ごとに計算するため) を持つ。
+type adminSub struct {
+	tokenID string
+	adminID string
 }
 
 func (h *Hub) publishAdminEvent(ev adminEvent) {
@@ -31,6 +50,46 @@ func (h *Hub) publishAdminEvent(ev adminEvent) {
 	for ch := range h.adminSubs {
 		select {
 		case ch <- ev:
+		default:
+		}
+	}
+}
+
+// publishTypedEvent は audit 以外の種別イベント (activity / badges / screen_log / job) を配信する。
+func (h *Hub) publishTypedEvent(event string, payload any) {
+	h.publishAdminEvent(adminEvent{Event: event, Payload: payload})
+}
+
+// publishBadges は現在のバッジ件数を購読中の管理者 SSE へ push する (H3)。
+// 購読者がいなければ何もしない。
+func (h *Hub) publishBadges() {
+	h.adminSubMu.Lock()
+	if len(h.adminSubs) == 0 {
+		h.adminSubMu.Unlock()
+		return
+	}
+	subs := make([]struct {
+		ch      chan adminEvent
+		adminID string
+	}, 0, len(h.adminSubs))
+	for ch, sub := range h.adminSubs {
+		subs = append(subs, struct {
+			ch      chan adminEvent
+			adminID string
+		}{ch, sub.adminID})
+	}
+	h.adminSubMu.Unlock()
+	base := h.badgeCounts("")
+	for _, sub := range subs {
+		counts := make(map[string]any, len(base))
+		for k, v := range base {
+			counts[k] = v
+		}
+		var unread int64
+		_ = h.db.QueryRow(`SELECT count(*) FROM calls WHERE target_id=? AND state='pending'`, sub.adminID).Scan(&unread)
+		counts["unread_calls"] = unread
+		select {
+		case sub.ch <- adminEvent{Event: "badges", Payload: counts}:
 		default:
 		}
 	}
@@ -93,9 +152,7 @@ func (h *Hub) adminListMail(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	args = append(args, p.Limit+1)
 	rows, err := h.db.Query(`SELECT m.seq,m.id,m.sender_id,coalesce(m.subject,''),coalesce(m.body,''),
-		coalesce(m.reply_to,''),coalesce(m.urgency,''),coalesce(m.thread_id,m.id),coalesce(m.priority,'normal'),coalesce(m.status_tag,''),coalesce(m.refs,'[]'),m.created_at,
-		coalesce((SELECT group_concat(r.principal_id) FROM mail_recipients r WHERE r.mail_id=m.id),''),
-		coalesce((SELECT group_concat(a.file_id) FROM mail_attachments a WHERE a.mail_id=m.id),'')
+		coalesce(m.reply_to,''),coalesce(m.urgency,''),coalesce(m.thread_id,m.id),coalesce(m.priority,'normal'),coalesce(m.status_tag,''),coalesce(m.refs,'[]'),m.created_at
 		FROM mail m WHERE `+strings.Join(where, " AND ")+` ORDER BY `+p.orderSQL("m.seq")+` LIMIT ?`, args...)
 	if err != nil {
 		return 0, nil, errInternal
@@ -104,8 +161,8 @@ func (h *Hub) adminListMail(r *http.Request, s *session) (int, any, *apiError) {
 	items := []map[string]any{}
 	for rows.Next() {
 		var seq, at int64
-		var id, sender, subject, body, reply, urgency, threadID, priority, statusTag, refsJSON, recips, files string
-		if rows.Scan(&seq, &id, &sender, &subject, &body, &reply, &urgency, &threadID, &priority, &statusTag, &refsJSON, &at, &recips, &files) != nil {
+		var id, sender, subject, body, reply, urgency, threadID, priority, statusTag, refsJSON string
+		if rows.Scan(&seq, &id, &sender, &subject, &body, &reply, &urgency, &threadID, &priority, &statusTag, &refsJSON, &at) != nil {
 			return 0, nil, errInternal
 		}
 		items = append(items, map[string]any{
@@ -113,8 +170,6 @@ func (h *Hub) adminListMail(r *http.Request, s *session) (int, any, *apiError) {
 			"excerpt": excerptText(body, 120), "reply_to": reply, "urgency": urgency,
 			"from_id": sender, "thread_id": threadID, "priority": priority, "status_tag": statusTag,
 			"refs": parseMailRefs(refsJSON), "sent_at": rfc(at),
-			"recipients": strings.FieldsFunc(recips, func(c rune) bool { return c == ',' }),
-			"attachment_ids": strings.FieldsFunc(files, func(c rune) bool { return c == ',' }),
 			"created_at": rfc(at),
 		})
 	}
@@ -137,6 +192,17 @@ func (h *Hub) adminListMail(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	rows.Close()
 	h.enrichMailItems(items, s.ID, true)
+	h.enrichMailSubjects(items)
+	for _, it := range items {
+		// 後方互換の recipients 配列 (全宛先。管理者なので BCC も含む) を to/cc/bcc から組み立てる
+		recips := []string{}
+		for _, k := range []string{"to", "cc", "bcc"} {
+			if ids, ok := it[k].([]string); ok {
+				recips = append(recips, ids...)
+			}
+		}
+		it["recipients"] = recips
+	}
 	h.audit(s.ID, "admin.mail.list", "", true, "")
 	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 }
@@ -194,6 +260,7 @@ func (h *Hub) adminListCalls(r *http.Request, s *session) (int, any, *apiError) 
 		return 0, nil, errInternal
 	}
 	h.enrichCallNames(items)
+	h.enrichCallRefs(items)
 	hasMore := len(items) > p.Limit
 	if hasMore {
 		items = items[:p.Limit]
@@ -210,6 +277,25 @@ func (h *Hub) adminListCalls(r *http.Request, s *session) (int, any, *apiError) 
 	}
 	h.audit(s.ID, "admin.calls.list", "", true, "")
 	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
+}
+
+// adminGetCall は単体取得 GET /api/admin/calls/{id} (H5)。
+func (h *Hub) adminGetCall(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	_ = h.sweep()
+	items, err := h.queryCallsLimit(`WHERE id=?`, "seq ASC", id, 1)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	if len(items) == 0 {
+		h.audit(s.ID, "admin.calls.read", id, false, "not_found")
+		return 0, nil, errNotFound
+	}
+	h.enrichCallNames(items)
+	h.enrichCallRefs(items)
+	items[0].ClaimID = ""
+	h.audit(s.ID, "admin.calls.read", id, true, "")
+	return 200, items[0], nil
 }
 
 func (h *Hub) adminCancelCall(r *http.Request, s *session) (int, any, *apiError) {
@@ -230,6 +316,7 @@ func (h *Hub) adminCancelCall(r *http.Request, s *session) (int, any, *apiError)
 	}
 	h.audit(s.ID, "admin.calls.cancel", id, true, "")
 	h.emit(resCalls, creator, target)
+	h.publishBadges()
 	return 200, map[string]any{"id": id, "state": "cancelled"}, nil
 }
 
@@ -367,7 +454,7 @@ func (h *Hub) adminListJobs(r *http.Request, s *session) (int, any, *apiError) {
 		args = append(args, like, like, like)
 	}
 	args = append(args, p.Limit+1)
-	rows, err := h.db.Query(`SELECT rowid,id,device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at
+	rows, err := h.db.Query(`SELECT rowid,id,device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at,args
 		FROM jobs WHERE `+strings.Join(where, " AND ")+` ORDER BY `+p.orderSQL("rowid")+` LIMIT ?`, args...)
 	if err != nil {
 		return 0, nil, errInternal
@@ -375,25 +462,28 @@ func (h *Hub) adminListJobs(r *http.Request, s *session) (int, any, *apiError) {
 	defer rows.Close()
 	items := []map[string]any{}
 	seqs := []int64{}
+	var pids []string
 	for rows.Next() {
 		var rid int64
-		var id, dev, req, kind, state string
+		var id, dev, req, kind, state, argsRaw string
 		var exit sql.NullInt64
 		var trunc bool
 		var created, updated int64
-		if rows.Scan(&rid, &id, &dev, &req, &kind, &state, &exit, &trunc, &created, &updated) != nil {
+		if rows.Scan(&rid, &id, &dev, &req, &kind, &state, &exit, &trunc, &created, &updated, &argsRaw) != nil {
 			return 0, nil, errInternal
 		}
 		m := map[string]any{
 			"cursor": encodeCursor(rid),
-			"id": id, "device_id": dev, "requester_id": req, "kind": kind,
+			"id":     id, "device_id": dev, "requester_id": req, "kind": kind,
 			"state": state, "truncated": trunc, "created_at": rfc(created), "updated_at": rfc(updated),
 		}
 		if exit.Valid {
 			m["exit_code"] = exit.Int64
 		}
+		applyJobPayload(m, kind, argsRaw)
 		items = append(items, m)
 		seqs = append(seqs, rid)
+		pids = append(pids, dev, req)
 	}
 	if rows.Err() != nil {
 		return 0, nil, errInternal
@@ -413,8 +503,53 @@ func (h *Hub) adminListJobs(r *http.Request, s *session) (int, any, *apiError) {
 		}
 	}
 	rows.Close()
+	names := batchPrincipalNames(h, pids)
+	for _, it := range items {
+		if n := names[it["requester_id"].(string)]; n != "" {
+			it["requester_name"] = n
+		}
+		if n := names[it["device_id"].(string)]; n != "" {
+			it["device_name"] = n
+		}
+	}
 	h.audit(s.ID, "admin.jobs.list", "", true, "")
 	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
+}
+
+// adminGetJob は単体取得 GET /api/admin/jobs/{id} (H5)。出力ではなくメタ情報+引数プレビューを返す。
+func (h *Hub) adminGetJob(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	h.sweepJobs()
+	var dev, req, kind, state, argsRaw string
+	var exit sql.NullInt64
+	var trunc bool
+	var created, updated int64
+	err := h.db.QueryRow(`SELECT device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at,args FROM jobs WHERE id=?`, id).
+		Scan(&dev, &req, &kind, &state, &exit, &trunc, &created, &updated, &argsRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		h.audit(s.ID, "admin.jobs.read", id, false, "not_found")
+		return 0, nil, errNotFound
+	}
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	m := map[string]any{
+		"id": id, "device_id": dev, "requester_id": req, "kind": kind,
+		"state": state, "truncated": trunc, "created_at": rfc(created), "updated_at": rfc(updated),
+	}
+	if exit.Valid {
+		m["exit_code"] = exit.Int64
+	}
+	applyJobPayload(m, kind, argsRaw)
+	names := batchPrincipalNames(h, []string{dev, req})
+	if n := names[req]; n != "" {
+		m["requester_name"] = n
+	}
+	if n := names[dev]; n != "" {
+		m["device_name"] = n
+	}
+	h.audit(s.ID, "admin.jobs.read", id, true, "")
+	return 200, m, nil
 }
 
 func (h *Hub) adminCancelJob(r *http.Request, s *session) (int, any, *apiError) {
@@ -527,8 +662,51 @@ func (h *Hub) adminListAITasks(r *http.Request, s *session) (int, any, *apiError
 		}
 	}
 	rows.Close()
+	var pids []string
+	for _, it := range items {
+		if v, _ := it["requester_id"].(string); v != "" {
+			pids = append(pids, v)
+		}
+	}
+	names := batchPrincipalNames(h, pids)
+	for _, it := range items {
+		if v, _ := it["requester_id"].(string); v != "" {
+			if n := names[v]; n != "" {
+				it["requester_name"] = n
+			}
+		}
+	}
 	h.audit(s.ID, "admin.ai.tasks.list", "", true, "")
 	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
+}
+
+// adminGetAITask は単体取得 GET /api/admin/ai/tasks/{id} (H5)。
+func (h *Hub) adminGetAITask(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	var req, state, model, result string
+	var created int64
+	err := h.db.QueryRow(`SELECT requester_id,state,coalesce(request,''),coalesce(result,''),created_at FROM ai_tasks WHERE id=?`, id).
+		Scan(&req, &state, &model, &result, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		h.audit(s.ID, "admin.ai.tasks.read", id, false, "not_found")
+		return 0, nil, errNotFound
+	}
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	m := map[string]any{
+		"id": id, "task_id": id, "requester_id": req, "state": state, "model": model,
+		"result": result, "created_at": rfc(created),
+	}
+	if state == "failed" || state == "cancelled" {
+		m["error"] = result
+		delete(m, "result")
+	}
+	if n := batchPrincipalNames(h, []string{req})[req]; n != "" {
+		m["requester_name"] = n
+	}
+	h.audit(s.ID, "admin.ai.tasks.read", id, true, "")
+	return 200, m, nil
 }
 
 func (h *Hub) adminCancelAITask(r *http.Request, s *session) (int, any, *apiError) {
@@ -728,9 +906,14 @@ func (h *Hub) adminDeleteSession(r *http.Request, s *session) (int, any, *apiErr
 }
 
 func (h *Hub) adminListPendingPairing(_ *http.Request, s *session) (int, any, *apiError) {
+	h.audit(s.ID, "admin.pairing.pending", "", true, "")
+	return 200, map[string]any{"items": h.pendingPairingItems()}, nil
+}
+
+func (h *Hub) pendingPairingItems() []map[string]any {
 	rows, err := h.db.Query(`SELECT id,data,expires_at FROM codes WHERE type='pairing' AND used_at IS NULL AND expires_at>? ORDER BY expires_at DESC LIMIT 200`, h.now().Unix())
 	if err != nil {
-		return 0, nil, errInternal
+		return []map[string]any{}
 	}
 	defer rows.Close()
 	items := []map[string]any{}
@@ -749,17 +932,12 @@ func (h *Hub) adminListPendingPairing(_ *http.Request, s *session) (int, any, *a
 			"id": id, "name": p.Name, "expires_at": rfc(exp),
 		})
 	}
-	rows.Close()
-	h.audit(s.ID, "admin.pairing.pending", "", true, "")
-	return 200, map[string]any{"items": items}, nil
+	return items
 }
 
 // ---- 概要・SSEイベントストリーム ----
 
-func (h *Hub) adminOverview(_ *http.Request, s *session) (int, any, *apiError) {
-	_ = h.sweep()
-	h.sweepApprovals()
-	h.sweepJobs()
+func (h *Hub) overviewCounts() map[string]any {
 	var principals, callsPending, approvalsPending, jobsRunning, aiRunning, filesTotal, uploadsPending, mailTotal, boardThreads int64
 	_ = h.db.QueryRow(`SELECT count(*) FROM principals`).Scan(&principals)
 	_ = h.db.QueryRow(`SELECT count(*) FROM calls WHERE state IN('pending','claimed')`).Scan(&callsPending)
@@ -770,8 +948,7 @@ func (h *Hub) adminOverview(_ *http.Request, s *session) (int, any, *apiError) {
 	_ = h.db.QueryRow(`SELECT count(*) FROM files WHERE complete=0`).Scan(&uploadsPending)
 	_ = h.db.QueryRow(`SELECT count(*) FROM mail`).Scan(&mailTotal)
 	_ = h.db.QueryRow(`SELECT count(*) FROM board_threads`).Scan(&boardThreads)
-	h.audit(s.ID, "admin.overview", "", true, "")
-	return 200, map[string]any{
+	return map[string]any{
 		"principals":        principals,
 		"calls_active":      callsPending,
 		"approvals_pending": approvalsPending,
@@ -781,7 +958,172 @@ func (h *Hub) adminOverview(_ *http.Request, s *session) (int, any, *apiError) {
 		"uploads_pending":   uploadsPending,
 		"mail_total":        mailTotal,
 		"board_threads":     boardThreads,
+	}
+}
+
+func (h *Hub) adminOverview(_ *http.Request, s *session) (int, any, *apiError) {
+	_ = h.sweep()
+	h.sweepApprovals()
+	h.sweepJobs()
+	h.audit(s.ID, "admin.overview", "", true, "")
+	return 200, h.overviewCounts(), nil
+}
+
+// adminDashboard は概要画面が必要とする情報を1JSONにまとめて返す (H6)。
+func (h *Hub) adminDashboard(_ *http.Request, s *session) (int, any, *apiError) {
+	_ = h.sweep()
+	h.sweepApprovals()
+	h.sweepJobs()
+	counts := h.overviewCounts()
+
+	// 緊急停止の一覧 (対象名付き)
+	stops := []map[string]any{}
+	var stopTargets []string
+	stopRows, err := h.db.Query(`SELECT id,scope,coalesce(target,''),coalesce(reason,''),created_at FROM stops ORDER BY rowid DESC`)
+	if err == nil {
+		for stopRows.Next() {
+			var id, scope, target, reason string
+			var created int64
+			if stopRows.Scan(&id, &scope, &target, &reason, &created) == nil {
+				stops = append(stops, map[string]any{"id": id, "scope": scope, "target": target, "reason": reason, "created_at": rfc(created)})
+				if (scope == "principal" || scope == "device") && target != "" {
+					stopTargets = append(stopTargets, target)
+				}
+			}
+		}
+		stopRows.Close()
+	}
+	if len(stopTargets) > 0 {
+		names := batchPrincipalNames(h, stopTargets)
+		for _, st := range stops {
+			if n := names[st["target"].(string)]; n != "" {
+				st["target_name"] = n
+			}
+		}
+	}
+
+	// 承認待ち上位5件 (名前・コマンドプレビュー付き)
+	pendingApprovals, _, err := h.queryApprovalItems("state='pending'", "expires_at ASC", 5)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+
+	// 端末一覧 (表札・警告・オンライン付き)
+	var devices []map[string]any
+	if recs, err := h.loadDeviceRecords(); err == nil {
+		devices = h.deviceItems(recs, s.Principal)
+	} else {
+		devices = []map[string]any{}
+	}
+
+	recentAudit := h.recentAuditItems(6)
+	h.audit(s.ID, "admin.dashboard", "", true, "")
+	return 200, map[string]any{
+		"counts":            counts,
+		"active_stops":      stops,
+		"pending_approvals": pendingApprovals,
+		"devices":           devices,
+		"pending_pairings":  h.pendingPairingItems(),
+		"recent_audit":      recentAudit,
 	}, nil
+}
+
+// recentAuditItems は閲覧系 (read=true) を除いた直近の監査ログを enrichment 付きで返す。
+func (h *Hub) recentAuditItems(limit int) []map[string]any {
+	rows, err := h.db.Query(`SELECT seq,at,coalesce(actor_id,''),action,coalesce(target,''),allowed,coalesce(detail,'')
+		FROM audit ORDER BY seq DESC LIMIT ?`, limit*25)
+	if err != nil {
+		return []map[string]any{}
+	}
+	items := []map[string]any{}
+	for rows.Next() {
+		var seq, at int64
+		var actor, action, target, detail string
+		var allowed bool
+		if rows.Scan(&seq, &at, &actor, &action, &target, &allowed, &detail) == nil {
+			items = append(items, map[string]any{"seq": seq, "cursor": encodeCursor(seq), "at": rfc(at), "actor_id": actor,
+				"action": action, "target": target, "allowed": allowed, "detail": detail})
+		}
+	}
+	rows.Close()
+	h.enrichAuditItems(items)
+	out := make([]map[string]any, 0, limit)
+	for _, it := range items {
+		if read, _ := it["read"].(bool); read {
+			continue
+		}
+		out = append(out, it)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+// jobItemByID は単体取得・SSE event: job で共用する、名前と引数プレビュー付きのジョブ情報 (監査なし)。
+func (h *Hub) jobItemByID(id string) (map[string]any, bool) {
+	var dev, req, kind, state, argsRaw string
+	var exit sql.NullInt64
+	var trunc bool
+	var created, updated int64
+	err := h.db.QueryRow(`SELECT device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at,args FROM jobs WHERE id=?`, id).
+		Scan(&dev, &req, &kind, &state, &exit, &trunc, &created, &updated, &argsRaw)
+	if err != nil {
+		return nil, false
+	}
+	m := map[string]any{
+		"id": id, "device_id": dev, "requester_id": req, "kind": kind,
+		"state": state, "truncated": trunc, "created_at": rfc(created), "updated_at": rfc(updated),
+	}
+	if exit.Valid {
+		m["exit_code"] = exit.Int64
+	}
+	applyJobPayload(m, kind, argsRaw)
+	names := batchPrincipalNames(h, []string{dev, req})
+	if n := names[req]; n != "" {
+		m["requester_name"] = n
+	}
+	if n := names[dev]; n != "" {
+		m["device_name"] = n
+	}
+	return m, true
+}
+
+func (h *Hub) publishJobEvent(id string) {
+	if item, ok := h.jobItemByID(id); ok {
+		h.publishTypedEvent("job", item)
+	}
+}
+
+// adminGetFile は単体取得 GET /api/admin/files/{id} (メタ情報。中身は既存の /content) (H5)。
+func (h *Hub) adminGetFile(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	var seq, size, at, ver int64
+	var owner, name, sha, lid string
+	var isLatest, complete bool
+	err := h.db.QueryRow(`SELECT coalesce(q.seq,0),f.owner_id,f.name,f.size,f.sha256,f.created_at,coalesce(f.logical_id,f.id),coalesce(f.version,1),coalesce(f.is_latest,1),f.complete
+		FROM files f LEFT JOIN file_seq q ON q.file_id=f.id WHERE f.id=?`, id).
+		Scan(&seq, &owner, &name, &size, &sha, &at, &lid, &ver, &isLatest, &complete)
+	if errors.Is(err, sql.ErrNoRows) {
+		h.audit(s.ID, "admin.files.read", id, false, "not_found")
+		return 0, nil, errNotFound
+	}
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	m := map[string]any{
+		"seq": seq, "id": id, "owner_id": owner, "name": name, "size": size,
+		"sha256": sha, "created_at": rfc(at), "logical_id": lid, "version": ver, "is_latest": isLatest,
+		"complete": complete,
+	}
+	if n := batchPrincipalNames(h, []string{owner})[owner]; n != "" {
+		m["owner_name"] = n
+	}
+	if complete {
+		m["content_url"] = "/api/admin/files/" + id + "/content"
+	}
+	h.audit(s.ID, "admin.files.read", id, true, "")
+	return 200, m, nil
 }
 
 // adminEvents は署名付き管理者専用の SSE ストリーム(15秒 heartbeat & Last-Event-ID 対応)。
@@ -827,8 +1169,8 @@ func (h *Hub) adminEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	perSess := 0
-	for _, tid := range h.adminSubs {
-		if tid == s.TokenID {
+	for _, sub := range h.adminSubs {
+		if sub.tokenID == s.TokenID {
 			perSess++
 		}
 	}
@@ -837,7 +1179,7 @@ func (h *Hub) adminEvents(w http.ResponseWriter, r *http.Request) {
 		write(w, 429, fail(429, "rate_limited", "同一セッションのイベント接続上限に達しました"))
 		return
 	}
-	h.adminSubs[ch] = s.TokenID
+	h.adminSubs[ch] = adminSub{tokenID: s.TokenID, adminID: s.ID}
 	h.adminSubMu.Unlock()
 	h.audit(s.ID, "admin.events.open", "", true, strconv.FormatInt(lastID, 10))
 	defer func() {
@@ -854,11 +1196,25 @@ func (h *Hub) adminEvents(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetWriteDeadline(time.Time{})
 
 	send := func(ev adminEvent) bool {
-		b, err := json.Marshal(ev)
+		var b []byte
+		var err error
+		if ev.Payload != nil {
+			b, err = json.Marshal(ev.Payload)
+		} else {
+			b, err = json.Marshal(ev)
+		}
 		if err != nil || !utf8.Valid(b) {
 			return false
 		}
-		if _, err := fmt.Fprintf(w, "id: %d\nevent: audit\ndata: %s\n\n", ev.Seq, b); err != nil {
+		name := ev.eventName()
+		var line string
+		if name == "audit" && ev.Payload == nil {
+			line = fmt.Sprintf("id: %d\nevent: audit\ndata: %s\n\n", ev.Seq, b)
+		} else {
+			// audit 以外は id を付けない (Last-Event-ID は audit の seq だけを指す)
+			line = fmt.Sprintf("event: %s\ndata: %s\n\n", name, b)
+		}
+		if _, err := io.WriteString(w, line); err != nil {
 			return false
 		}
 		return rc.Flush() == nil
@@ -874,6 +1230,10 @@ func (h *Hub) adminEvents(w http.ResponseWriter, r *http.Request) {
 				var ev adminEvent
 				var at int64
 				if rows.Scan(&ev.Seq, &at, &ev.ActorID, &ev.Action, &ev.Target, &ev.Allowed, &ev.Detail) == nil {
+					if isReadOnlyAuditAction(ev.Action) {
+						continue // 閲覧系の監査ノイズは再送しない
+					}
+					ev.Event = "audit"
 					ev.At = rfc(at)
 					replay = append(replay, ev)
 				}
@@ -887,6 +1247,10 @@ func (h *Hub) adminEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if _, err := io.WriteString(w, ": connected\n\n"); err != nil || rc.Flush() != nil {
+		return
+	}
+	// 接続直後に現在のバッジ件数を1回だけ送る (30秒ポーリングの置き換え用)。
+	if !send(adminEvent{Event: "badges", Payload: h.badgeCounts(s.ID)}) {
 		return
 	}
 

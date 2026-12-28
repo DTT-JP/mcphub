@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"mime"
@@ -163,7 +164,7 @@ func (h *Hub) wrap(level string, fn handler) http.HandlerFunc {
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		var e *apiError
 		switch {
-		case !h.allowRate(key):
+		case !h.allowRequestRate(r, s, key):
 			e = fail(429, "rate_limited", "回数の上限を超えました")
 		case level == "public":
 		case s == nil:
@@ -236,114 +237,125 @@ func (h *Hub) Handler() http.Handler {
 		"POST /api/v1/calls/{id}/{action}":                         {"api", h.actCall},
 		"GET /api/v1/mail":                                         {"api", h.listMail},
 		"POST /api/v1/mail":                                        {"api", h.sendMail},
-		"GET /api/v1/mail/{id}":                                   {"api", h.getMail},
+		"GET /api/v1/mail/{id}":                                    {"api", h.getMail},
 		"GET /api/admin/approvals":                                 {"admin", h.listApprovals},
+		"GET /api/admin/approvals/{id}":                            {"admin", h.adminGetApproval},
 		"POST /api/admin/approvals/{id}":                           {"admin", h.decideApproval},
 		"GET /api/admin/oauth/requests/{id}":                       {"admin", h.getOAuthRequest},
 		"POST /api/admin/oauth/requests/{id}":                      {"admin", h.decideOAuth},
 		"GET /api/v1/devices/{id}/windows":                         {"api", h.listWindows},
 		"POST /api/v1/devices/{id}/windows/{window_id}/screenshot": {"api", h.screenshot},
-		"POST /api/v1/devices/{id}/windows/{window_id}/input": {"api", h.windowOp("input", inputActions)},
+		"POST /api/v1/devices/{id}/windows/{window_id}/input":      {"api", h.windowOp("input", inputActions)},
 		"POST /api/v1/devices/{id}/windows/{window_id}/state": {"api", h.windowOp("window_state",
 			[]string{"focus", "minimize", "maximize", "restore", "move", "resize", "close"})},
-		"POST /api/v1/devices/{id}/jobs":         {"api", h.createJob},
-		"POST /api/v1/devices/{id}/file-push":    {"api", h.filePush},
-		"POST /api/v1/devices/{id}/file-pull":    {"api", h.filePull},
-		"PUT " + agentContentPattern:             {"agent", h.agentPushContent},
-		"GET " + agentContentPattern:             {"agent", h.agentPullContent},
-		"GET /api/v1/jobs/{id}":                  {"api", h.getJob},
-		"DELETE /api/v1/jobs/{id}":               {"api", h.cancelJob},
-		"GET /api/v1/devices/{id}/files":         {"api", h.deviceFile("file.read", "file_read")},
-		putPattern:                               {"api", h.deviceFile("file.write", "file_write")},
-		"DELETE /api/v1/devices/{id}/files":      {"api", h.deviceFile("file.delete", "file_delete")},
-		"POST /api/v1/ai/tasks":                  {"api", h.createAITask},
-		"GET /api/v1/ai/tasks/{id}":              {"api", h.getAITask},
-		"GET /agent/v1/poll":                     {"agent", h.poll},
-		"POST /agent/v1/heartbeat":               {"agent", h.heartbeat},
-		eventPattern:                             {"agent", h.jobEvent},
-		"GET /api/v1/files":                      {"api", h.listFiles},
-		"GET /api/v1/files/{id}":                 {"api", h.getFile},
-		"DELETE /api/v1/files/{id}":              {"api", h.deleteFile},
-		"POST /api/v1/uploads":                   {"api", h.startUpload},
-		"GET /api/v1/uploads/{id}":               {"api", h.getUploadStatus},
-		partPattern:                              {"api", h.putPart},
-		"POST /api/v1/uploads/{id}/complete":     {"api", h.completeUpload},
-		"GET /api/v1/devices":                    {"api", h.devices},
-		"GET /api/v1/devices/{id}/sign":          {"api", h.getSign},
-		"PUT /api/v1/devices/{id}/sign":          {"api", h.putSign},
-		"POST /api/v1/pairing":                   {"public", h.startPairing},
-		"GET /api/v1/pairing/{id}":               {"public", h.pollPairing},
-		"POST /api/admin/pairing/approve":        {"admin", h.approvePairing},
-		"PUT /api/admin/principals/{id}":         {"admin", h.setDisabled},
-		"PUT /api/admin/principals/{id}/notify":  {"admin", h.setPrincipalNotify},
-		"PUT /api/admin/principals/{id}/wake":    {"admin", h.setPrincipalWake},
-		"DELETE /api/admin/principals/{id}":      {"admin", h.deletePrincipal},
-		"GET /api/admin/principals":              {"admin", h.listPrincipals},
-		"POST /api/admin/principals":             {"admin", h.addPrincipal},
-		"POST /api/admin/principals/{id}/tokens": {"admin", h.issueToken},
-		"DELETE /api/admin/tokens/{id}":          {"admin", h.revokeToken},
-		"GET /api/admin/principals/{id}/grants":  {"admin", h.getGrants},
-		"PUT /api/admin/principals/{id}/grants":  {"admin", h.putGrants},
-		"GET /api/admin/stops":                   {"admin", h.listStops},
-		"POST /api/admin/stops":                  {"admin", h.addStop},
-		"DELETE /api/admin/stops/{id}":           {"admin", h.deleteStop},
-		"GET /api/admin/settings":                {"admin", h.getSettings},
-		"PUT /api/admin/settings":                {"admin", h.putSettings},
-		"GET /api/admin/audit":                   {"admin", h.listAudit},
-		"GET /api/admin/overview":                {"admin", h.adminOverview},
-		"GET /api/admin/mail":                    {"admin", h.adminListMail},
-		"GET /api/admin/mail/{id}":               {"admin", h.adminGetMail},
-		"GET /api/admin/calls":                   {"admin", h.adminListCalls},
-		"POST /api/admin/calls/{id}/cancel":      {"admin", h.adminCancelCall},
-		"GET /api/admin/files":                   {"admin", h.adminListFiles},
-		"GET /api/admin/files/{id}/content":      {"admin", h.adminDownloadFile},
-		"DELETE /api/admin/files/{id}":           {"admin", h.adminDeleteFile},
-		"GET /api/admin/uploads":                 {"admin", h.adminListUploads},
-		"DELETE /api/admin/uploads/{id}":         {"admin", h.adminDeleteUpload},
-		"GET /api/admin/jobs":                    {"admin", h.adminListJobs},
-		"POST /api/admin/jobs/{id}/cancel":       {"admin", h.adminCancelJob},
-		"GET /api/admin/signs":                   {"admin", h.adminListSigns},
-		"DELETE /api/admin/signs/{device_id}":    {"admin", h.adminDeleteSign},
-		"GET /api/admin/ai/tasks":                {"admin", h.adminListAITasks},
-		"POST /api/admin/ai/tasks/{id}/cancel":   {"admin", h.adminCancelAITask},
-		"GET /api/admin/devices/{id}/transfers":  {"admin", h.adminDeviceTransfers},
-		"GET /api/admin/tokens":                  {"admin", h.adminListTokens},
-		"GET /api/admin/principals/{id}/tokens":  {"admin", h.adminListPrincipalTokens},
-		"POST /api/admin/principals/{id}/board/rotate": {"admin", h.adminRotateBoardID},
-		"GET /api/admin/oauth/requests":          {"admin", h.adminListOAuthRequests},
-		"GET /api/admin/oauth/clients":           {"admin", h.adminListOAuthClients},
-		"DELETE /api/admin/oauth/clients/{id}":   {"admin", h.adminDeleteOAuthClient},
-		"GET /api/admin/sessions":                {"admin", h.adminListSessions},
-		"DELETE /api/admin/sessions/{id}":        {"admin", h.adminDeleteSession},
-		"GET /api/admin/pairing/pending":         {"admin", h.adminListPendingPairing},
-		"PUT /api/admin/board/threads/{id}":      {"admin", h.adminUpdateBoardThread},
-		"DELETE /api/admin/board/threads/{id}":   {"admin", h.adminDeleteBoardThread},
-		"GET /api/v1/whoami":                     {"api", h.whoami},
-		"GET /api/v1/directory":                  {"api", h.directory},
-		"POST /api/v1/mail-and-call":             {"api", h.sendMailAndCall},
-		"GET /api/v1/board/threads":              {"api", h.listBoardThreads},
-		"POST /api/v1/board/threads":             {"api", h.createBoardThread},
-		"GET /api/v1/board/threads/{id}":         {"api", h.getBoardThread},
-		"POST /api/v1/board/threads/{id}/posts":  {"api", h.createBoardPost},
-		"GET /api/v1/files/{id}/versions":        {"api", h.listFileVersions},
-		"POST /api/v1/files/text":                {"api", h.writeTextFile},
-		"PUT /api/v1/files/{id}/text":            {"api", h.updateTextFile},
-		"GET /api/v1/ai/models":                  {"api", h.listAIModels},
-		"GET /api/v1/ai/tasks":                   {"api", h.listAITasks},
-		"GET /api/v1/briefing":                   {"api", h.briefing},
-		"GET /api/v1/guides":                      {"api", h.listGuides},
-		"GET /api/v1/guides/{id}":                 {"api", h.getGuide},
-		"GET /api/v1/devices/{id}/clipboard":      {"api", h.clipboardGet},
-		"PUT /api/v1/devices/{id}/clipboard":      {"api", h.clipboardSet},
+		"POST /api/v1/devices/{id}/jobs":                        {"api", h.createJob},
+		"POST /api/v1/devices/{id}/file-push":                   {"api", h.filePush},
+		"POST /api/v1/devices/{id}/file-pull":                   {"api", h.filePull},
+		"PUT " + agentContentPattern:                            {"agent", h.agentPushContent},
+		"GET " + agentContentPattern:                            {"agent", h.agentPullContent},
+		"GET /api/v1/jobs/{id}":                                 {"api", h.getJob},
+		"DELETE /api/v1/jobs/{id}":                              {"api", h.cancelJob},
+		"GET /api/v1/devices/{id}/files":                        {"api", h.deviceFile("file.read", "file_read")},
+		putPattern:                                              {"api", h.deviceFile("file.write", "file_write")},
+		"DELETE /api/v1/devices/{id}/files":                     {"api", h.deviceFile("file.delete", "file_delete")},
+		"POST /api/v1/ai/tasks":                                 {"api", h.createAITask},
+		"GET /api/v1/ai/tasks/{id}":                             {"api", h.getAITask},
+		"GET /agent/v1/poll":                                    {"agent", h.poll},
+		"POST /agent/v1/heartbeat":                              {"agent", h.heartbeat},
+		eventPattern:                                            {"agent", h.jobEvent},
+		"GET /api/v1/files":                                     {"api", h.listFiles},
+		"GET /api/v1/files/{id}":                                {"api", h.getFile},
+		"DELETE /api/v1/files/{id}":                             {"api", h.deleteFile},
+		"POST /api/v1/uploads":                                  {"api", h.startUpload},
+		"GET /api/v1/uploads/{id}":                              {"api", h.getUploadStatus},
+		partPattern:                                             {"api", h.putPart},
+		"POST /api/v1/uploads/{id}/complete":                    {"api", h.completeUpload},
+		"GET /api/v1/devices":                                   {"api", h.devices},
+		"GET /api/v1/devices/{id}/sign":                         {"api", h.getSign},
+		"PUT /api/v1/devices/{id}/sign":                         {"api", h.putSign},
+		"POST /api/v1/pairing":                                  {"public", h.startPairing},
+		"GET /api/v1/pairing/{id}":                              {"public", h.pollPairing},
+		"POST /api/admin/pairing/approve":                       {"admin", h.approvePairing},
+		"PUT /api/admin/principals/{id}":                        {"admin", h.setDisabled},
+		"PUT /api/admin/principals/{id}/notify":                 {"admin", h.setPrincipalNotify},
+		"PUT /api/admin/principals/{id}/wake":                   {"admin", h.setPrincipalWake},
+		"DELETE /api/admin/principals/{id}":                     {"admin", h.deletePrincipal},
+		"GET /api/admin/principals":                             {"admin", h.listPrincipals},
+		"GET /api/admin/principals/{id}":                        {"admin", h.adminGetPrincipal},
+		"POST /api/admin/principals":                            {"admin", h.addPrincipal},
+		"POST /api/admin/principals/{id}/tokens":                {"admin", h.issueToken},
+		"DELETE /api/admin/tokens/{id}":                         {"admin", h.revokeToken},
+		"GET /api/admin/principals/{id}/grants":                 {"admin", h.getGrants},
+		"PUT /api/admin/principals/{id}/grants":                 {"admin", h.putGrants},
+		"GET /api/admin/stops":                                  {"admin", h.listStops},
+		"POST /api/admin/stops":                                 {"admin", h.addStop},
+		"DELETE /api/admin/stops/{id}":                          {"admin", h.deleteStop},
+		"GET /api/admin/settings":                               {"admin", h.getSettings},
+		"PUT /api/admin/settings":                               {"admin", h.putSettings},
+		"GET /api/admin/audit":                                  {"admin", h.listAudit},
+		"GET /api/admin/audit/action-types":                     {"admin", h.auditActionTypes},
+		"GET /api/admin/overview":                               {"admin", h.adminOverview},
+		"GET /api/admin/dashboard":                              {"admin", h.adminDashboard},
+		"GET /api/admin/mail":                                   {"admin", h.adminListMail},
+		"GET /api/admin/mail/{id}":                              {"admin", h.adminGetMail},
+		"GET /api/admin/calls":                                  {"admin", h.adminListCalls},
+		"GET /api/admin/calls/{id}":                             {"admin", h.adminGetCall},
+		"POST /api/admin/calls/{id}/cancel":                     {"admin", h.adminCancelCall},
+		"GET /api/admin/files":                                  {"admin", h.adminListFiles},
+		"GET /api/admin/files/{id}":                             {"admin", h.adminGetFile},
+		"GET /api/admin/files/{id}/content":                     {"admin", h.adminDownloadFile},
+		"DELETE /api/admin/files/{id}":                          {"admin", h.adminDeleteFile},
+		"GET /api/admin/uploads":                                {"admin", h.adminListUploads},
+		"DELETE /api/admin/uploads/{id}":                        {"admin", h.adminDeleteUpload},
+		"GET /api/admin/jobs":                                   {"admin", h.adminListJobs},
+		"GET /api/admin/jobs/{id}":                              {"admin", h.adminGetJob},
+		"POST /api/admin/jobs/{id}/cancel":                      {"admin", h.adminCancelJob},
+		"GET /api/admin/signs":                                  {"admin", h.adminListSigns},
+		"DELETE /api/admin/signs/{device_id}":                   {"admin", h.adminDeleteSign},
+		"GET /api/admin/ai/tasks":                               {"admin", h.adminListAITasks},
+		"GET /api/admin/ai/tasks/{id}":                          {"admin", h.adminGetAITask},
+		"POST /api/admin/ai/tasks/{id}/cancel":                  {"admin", h.adminCancelAITask},
+		"GET /api/admin/devices/{id}/transfers":                 {"admin", h.adminDeviceTransfers},
+		"GET /api/admin/tokens":                                 {"admin", h.adminListTokens},
+		"GET /api/admin/principals/{id}/tokens":                 {"admin", h.adminListPrincipalTokens},
+		"POST /api/admin/principals/{id}/board/rotate":          {"admin", h.adminRotateBoardID},
+		"GET /api/admin/oauth/requests":                         {"admin", h.adminListOAuthRequests},
+		"GET /api/admin/oauth/clients":                          {"admin", h.adminListOAuthClients},
+		"DELETE /api/admin/oauth/clients/{id}":                  {"admin", h.adminDeleteOAuthClient},
+		"GET /api/admin/sessions":                               {"admin", h.adminListSessions},
+		"DELETE /api/admin/sessions/{id}":                       {"admin", h.adminDeleteSession},
+		"GET /api/admin/pairing/pending":                        {"admin", h.adminListPendingPairing},
+		"GET /api/admin/board/threads/{id}":                     {"admin", h.adminGetBoardThread},
+		"PUT /api/admin/board/threads/{id}":                     {"admin", h.adminUpdateBoardThread},
+		"DELETE /api/admin/board/threads/{id}":                  {"admin", h.adminDeleteBoardThread},
+		"GET /api/v1/whoami":                                    {"api", h.whoami},
+		"GET /api/v1/directory":                                 {"api", h.directory},
+		"POST /api/v1/mail-and-call":                            {"api", h.sendMailAndCall},
+		"GET /api/v1/board/threads":                             {"api", h.listBoardThreads},
+		"POST /api/v1/board/threads":                            {"api", h.createBoardThread},
+		"GET /api/v1/board/threads/{id}":                        {"api", h.getBoardThread},
+		"POST /api/v1/board/threads/{id}/posts":                 {"api", h.createBoardPost},
+		"GET /api/v1/files/{id}/versions":                       {"api", h.listFileVersions},
+		"POST /api/v1/files/text":                               {"api", h.writeTextFile},
+		"PUT /api/v1/files/{id}/text":                           {"api", h.updateTextFile},
+		"GET /api/v1/ai/models":                                 {"api", h.listAIModels},
+		"GET /api/v1/ai/tasks":                                  {"api", h.listAITasks},
+		"GET /api/v1/briefing":                                  {"api", h.briefing},
+		"GET /api/v1/guides":                                    {"api", h.listGuides},
+		"GET /api/v1/guides/{id}":                               {"api", h.getGuide},
+		"GET /api/v1/devices/{id}/clipboard":                    {"api", h.clipboardGet},
+		"PUT /api/v1/devices/{id}/clipboard":                    {"api", h.clipboardSet},
 		"GET /api/v1/devices/{id}/windows/{window_id}/elements": {"api", h.windowElements},
-		"POST /api/v1/devices/{id}/to-hub":        {"api", h.filePush},
-		"POST /api/v1/devices/{id}/from-hub":      {"api", h.filePull},
-		"PUT /api/admin/principals/{id}/capabilities": {"admin", h.adminSetDeviceCapabilities},
-		"POST /api/v1/access/check":              {"api", h.checkAccess},
-		"GET /api/admin/activity":                {"admin", h.adminListActivity},
-		"POST /api/admin/activity/{id}/review":   {"admin", h.adminReviewActivity},
-		"GET /api/admin/badges":                  {"admin", h.adminBadges},
-		"GET /api/admin/screen/logs":             {"admin", h.adminListScreenLogs},
+		"POST /api/v1/devices/{id}/to-hub":                      {"api", h.filePush},
+		"POST /api/v1/devices/{id}/from-hub":                    {"api", h.filePull},
+		"PUT /api/admin/principals/{id}/capabilities":           {"admin", h.adminSetDeviceCapabilities},
+		"POST /api/v1/access/check":                             {"api", h.checkAccess},
+		"GET /api/admin/activity":                               {"admin", h.adminListActivity},
+		"GET /api/admin/activity/{id}":                          {"admin", h.adminGetActivity},
+		"POST /api/admin/activity/{id}/review":                  {"admin", h.adminReviewActivity},
+		"GET /api/admin/badges":                                 {"admin", h.adminBadges},
+		"GET /api/admin/screen/logs":                            {"admin", h.adminListScreenLogs},
+		"GET /api/admin/screen/logs/{id}":                       {"admin", h.adminGetScreenLog},
 	} {
 		m.HandleFunc(pattern, h.wrap(rt.level, rt.fn))
 	}
@@ -412,24 +424,73 @@ func after(r *http.Request) (int64, *apiError) {
 }
 
 func (h *Hub) devices(_ *http.Request, s *session) (int, any, *apiError) {
-	all, err := h.principals(`WHERE kind='device'`)
+	all, err := h.loadDeviceRecords()
 	if err != nil {
 		return 0, nil, errInternal
 	}
-	type item struct {
-		Principal
-		Warning string `json:"warning,omitempty"`
-	}
-	items := []item{}
+	visible := make([]deviceRecord, 0, len(all))
 	for _, d := range all {
 		if h.Authorize(Access{Permission: "device.view", DeviceID: d.ID}, s.Principal) != Allow {
 			continue
 		}
-		sign, err := h.sign(d.ID, s.Principal)
-		if err != nil {
-			return 0, nil, errInternal
-		}
-		items = append(items, item{d, sign.Warning})
+		visible = append(visible, d)
 	}
+	items := h.deviceItems(visible, s.Principal)
 	return 200, map[string]any{"items": items}, nil
+}
+
+// isLiveScreenshotRequest はライブ画面監視のスクリーンショット要求
+// (POST .../screenshot?live=1|true、または本文 {"live":true}) か。
+// 本文形式も見分けるため、対象ルートでは本文を先読みして元に戻す。
+func isLiveScreenshotRequest(r *http.Request) bool {
+	if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/screenshot") || !strings.Contains(r.URL.Path, "/api/v1/devices/") {
+		return false
+	}
+	if v, present, ok := parseOptionalBool(r.URL.Query().Get("live")); ok && present && v {
+		return true
+	}
+	return screenshotBodyLive(r)
+}
+
+// screenshotBodyLive は screenshot の本文が {"live":true} かを判定する。
+// 後続のハンドラ (idempotent / screenshot) が同じ本文を読めるよう、読んだ本文はそのまま戻す。
+// 判定できない本文は false を返すだけで、本来の検証は screenshot() に任せる。
+func screenshotBodyLive(r *http.Request) bool {
+	if r.Body == nil || r.Body == http.NoBody {
+		return false
+	}
+	const peekMax = 4096
+	orig := r.Body
+	b, err := io.ReadAll(io.LimitReader(orig, peekMax+1))
+	if err != nil || len(b) > peekMax {
+		// 読めなかった・大きすぎる本文は通常バケット扱い。読めた分は戻して後続に任せる。
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(b), orig), orig}
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(b))
+	if len(bytes.TrimSpace(b)) == 0 {
+		return false
+	}
+	var in struct {
+		Live bool `json:"live"`
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
+		return false
+	}
+	return in.Live
+}
+
+// allowRequestRate は、管理者セッションのライブ画面監視 (screenshot?live=1 または本文 {"live":true}) だけに
+// 専用のバケットを割り当て、UI操作の通常バケットを食い潰さないようにする。
+// 非管理者 (AIなど) や匿名の要求は従来どおりのキー・制限のまま。
+func (h *Hub) allowRequestRate(r *http.Request, s *session, key string) bool {
+	if s != nil && s.Kind == "admin" && s.Type == "session" && isLiveScreenshotRequest(r) {
+		return h.allowRateWith("live:"+s.ID, h.setting("live_screenshot_rate_per_sec"), h.setting("live_screenshot_burst"))
+	}
+	return h.allowRate(key)
 }

@@ -1,8 +1,8 @@
 package hub
 
 import (
-	"encoding/json"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strings"
@@ -57,8 +57,7 @@ func (h *Hub) listMail(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	args = append(args, p.Limit+1)
 	rows, err := h.db.Query(`SELECT m.seq,m.id,m.sender_id,coalesce(m.subject,''),coalesce(m.body,''),
-		coalesce(m.reply_to,''),coalesce(m.urgency,''),coalesce(m.thread_id,m.id),coalesce(m.priority,'normal'),coalesce(m.status_tag,''),coalesce(m.refs,'[]'),m.created_at,
-		coalesce((SELECT group_concat(a.file_id) FROM mail_attachments a WHERE a.mail_id=m.id),'')
+		coalesce(m.reply_to,''),coalesce(m.urgency,''),coalesce(m.thread_id,m.id),coalesce(m.priority,'normal'),coalesce(m.status_tag,''),coalesce(m.refs,'[]'),m.created_at
 		FROM mail m WHERE `+strings.Join(where, " AND ")+` ORDER BY `+p.orderSQL("m.seq")+` LIMIT ?`, args...)
 	if err != nil {
 		return 0, nil, errInternal
@@ -67,8 +66,8 @@ func (h *Hub) listMail(r *http.Request, s *session) (int, any, *apiError) {
 	items := []map[string]any{}
 	for rows.Next() {
 		var seq, at int64
-		var id, sender, subject, body, reply, urgency, threadID, priority, statusTag, refsJSON, files string
-		if rows.Scan(&seq, &id, &sender, &subject, &body, &reply, &urgency, &threadID, &priority, &statusTag, &refsJSON, &at, &files) != nil {
+		var id, sender, subject, body, reply, urgency, threadID, priority, statusTag, refsJSON string
+		if rows.Scan(&seq, &id, &sender, &subject, &body, &reply, &urgency, &threadID, &priority, &statusTag, &refsJSON, &at) != nil {
 			return 0, nil, errInternal
 		}
 		items = append(items, map[string]any{
@@ -76,7 +75,6 @@ func (h *Hub) listMail(r *http.Request, s *session) (int, any, *apiError) {
 			"body": body, "reply_to": reply, "urgency": urgency,
 			"from_id": sender, "thread_id": threadID, "priority": priority, "status_tag": statusTag,
 			"refs": parseMailRefs(refsJSON), "sent_at": rfc(at), "created_at": rfc(at),
-			"attachment_ids": strings.FieldsFunc(files, func(c rune) bool { return c == ',' }),
 		})
 	}
 	if rows.Err() != nil {
@@ -98,6 +96,7 @@ func (h *Hub) listMail(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	rows.Close()
 	h.enrichMailItems(items, s.ID, false)
+	h.enrichMailSubjects(items)
 	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 }
 
@@ -106,13 +105,15 @@ var (
 	mailStatusTags = []string{"", "started", "progress", "blocked", "done"}
 )
 
-
 var mailRefTypes = []string{"file", "device", "call", "mail", "board", "job", "approval", "principal", "other"}
 
 type mailRef struct {
 	Type  string `json:"type"`
 	ID    string `json:"id"`
 	Label string `json:"label,omitempty"`
+	// v0.2.1: サーバー側で解決したラベルと補足 (送信時の label 指定はそのまま残す)
+	ResolvedLabel string `json:"resolved_label,omitempty"`
+	Sub           string `json:"sub,omitempty"`
 }
 
 func validateMailRefs(refs []mailRef) *apiError {
@@ -332,11 +333,11 @@ func (h *Hub) sendMail(r *http.Request, s *session) (int, any, *apiError) {
 		Attachments   []string `json:"attachment_ids"`
 		ReplyTo       string   `json:"reply_to"`
 		Urgency       string
-		Priority      string   `json:"priority"`
-		ThreadID      string   `json:"thread_id"`
-		StatusTag     string   `json:"status_tag"`
-		NotifyTo      *bool    `json:"notify_to"`
-		NotifyCC      *bool    `json:"notify_cc"`
+		Priority      string    `json:"priority"`
+		ThreadID      string    `json:"thread_id"`
+		StatusTag     string    `json:"status_tag"`
+		NotifyTo      *bool     `json:"notify_to"`
+		NotifyCC      *bool     `json:"notify_cc"`
 		NotifyBCC     *bool     `json:"notify_bcc"`
 		Refs          []mailRef `json:"refs"`
 		CreateCall    bool      `json:"create_call"`
@@ -436,6 +437,9 @@ func (h *Hub) sendMail(r *http.Request, s *session) (int, any, *apiError) {
 		h.emit(resCalls, cc.TargetID)
 		h.notifyCallTrigger(cc.Seq, cc.ID, cc.TargetID)
 	}
+	if len(calls) > 0 {
+		h.publishBadges()
+	}
 	return 201, map[string]any{
 		"id": id, "mail_id": id, "thread_id": threadID, "from_id": s.ID, "sent_at": rfc(now),
 		"to": mi.To, "cc": mi.CC, "bcc": mi.BCC,
@@ -459,14 +463,14 @@ func (h *Hub) sendMailAndCall(r *http.Request, s *session) (int, any, *apiError)
 		Attachments   []string `json:"attachment_ids"`
 		ReplyTo       string   `json:"reply_to"`
 		Urgency       string
-		Priority      string   `json:"priority"`
-		ThreadID      string   `json:"thread_id"`
-		StatusTag     string   `json:"status_tag"`
-		NotifyTo      *bool    `json:"notify_to"`
-		NotifyCC      *bool    `json:"notify_cc"`
-		NotifyBCC     *bool    `json:"notify_bcc"`
-		NotBefore     string   `json:"not_before"`
-		ExpiresAt     string   `json:"expires_at"`
+		Priority      string    `json:"priority"`
+		ThreadID      string    `json:"thread_id"`
+		StatusTag     string    `json:"status_tag"`
+		NotifyTo      *bool     `json:"notify_to"`
+		NotifyCC      *bool     `json:"notify_cc"`
+		NotifyBCC     *bool     `json:"notify_bcc"`
+		NotBefore     string    `json:"not_before"`
+		ExpiresAt     string    `json:"expires_at"`
 		DetailRef     string    `json:"detail_ref"`
 		Refs          []mailRef `json:"refs"`
 	}
@@ -558,6 +562,9 @@ func (h *Hub) sendMailAndCall(r *http.Request, s *session) (int, any, *apiError)
 	for _, cc := range calls {
 		callIDs = append(callIDs, cc.ID)
 	}
+	if len(calls) > 0 {
+		h.publishBadges()
+	}
 	return 201, map[string]any{
 		"id": mailID, "mail_id": mailID, "thread_id": threadID, "from_id": s.ID, "sent_at": rfc(now),
 		"to": mi.To, "cc": mi.CC, "bcc": mi.BCC,
@@ -570,84 +577,117 @@ func (h *Hub) sendMailAndCall(r *http.Request, s *session) (int, any, *apiError)
 	}, nil
 }
 
-// enrichMailItems は一覧返却後に sender_name / to / cc / (bcc) / attachments を付与する。
+type mailRecipientRow struct{ pid, role string }
+
+// enrichMailItems は一覧返却後に sender_name / to / cc / (bcc) / attachments / refs[].resolved_label を付与する。
 // BCC は送信者本人と管理者のみ全件を返し、一般受信者には他のBCC宛先を漏らさない。
+// v0.2.1 (H7): mail_recipients / principals / files を IN (...) のバッチクエリで引く (N+1 解消)。
 // SQLite 単一接続でのデッドロックを避けるため、必ず rows.Close() の後に呼ぶこと。
 func (h *Hub) enrichMailItems(items []map[string]any, viewerID string, isAdmin bool) {
 	if len(items) == 0 {
 		return
 	}
-	nameCache := map[string]string{}
-	lookupName := func(id string) string {
-		if id == "" {
-			return ""
+	var mailIDs, senderIDs, allFileIDs []string
+	attIDsFromItem := map[string][]string{}
+	for _, it := range items {
+		id, _ := it["id"].(string)
+		if id != "" {
+			mailIDs = append(mailIDs, id)
 		}
-		if n, ok := nameCache[id]; ok {
-			return n
+		if sid, _ := it["sender_id"].(string); sid != "" {
+			senderIDs = append(senderIDs, sid)
 		}
-		var n string
-		if h.db.QueryRow(`SELECT coalesce(name,'') FROM principals WHERE id=?`, id).Scan(&n) == nil {
-			nameCache[id] = n
-		} else {
-			nameCache[id] = ""
+		if arr, ok := it["attachment_ids"].([]string); ok {
+			attIDsFromItem[id] = arr
+			allFileIDs = append(allFileIDs, arr...)
 		}
-		return nameCache[id]
 	}
+	mailIDs = uniqueNonEmpty(mailIDs)
+	byMail := map[string][]mailRecipientRow{}
+	attByMail := map[string][]string{}
+	if len(mailIDs) > 0 {
+		ph := placeholders(len(mailIDs))
+		if rows, err := h.db.Query(`SELECT mail_id,principal_id,coalesce(role,'to') FROM mail_recipients WHERE mail_id IN(`+ph+`) ORDER BY role,principal_id`, stringArgs(mailIDs)...); err == nil {
+			for rows.Next() {
+				var mid, pid, role string
+				if rows.Scan(&mid, &pid, &role) == nil {
+					byMail[mid] = append(byMail[mid], mailRecipientRow{pid, role})
+				}
+			}
+			rows.Close()
+		}
+		if rows, err := h.db.Query(`SELECT mail_id,file_id FROM mail_attachments WHERE mail_id IN(`+ph+`) ORDER BY file_id`, stringArgs(mailIDs)...); err == nil {
+			for rows.Next() {
+				var mid, fid string
+				if rows.Scan(&mid, &fid) == nil {
+					attByMail[mid] = append(attByMail[mid], fid)
+					allFileIDs = append(allFileIDs, fid)
+				}
+			}
+			rows.Close()
+		}
+	}
+	var allPIDs []string
+	allPIDs = append(allPIDs, senderIDs...)
+	for _, rs := range byMail {
+		for _, r := range rs {
+			allPIDs = append(allPIDs, r.pid)
+		}
+	}
+	names := batchPrincipalNames(h, allPIDs)
 	fileCache := map[string]map[string]any{}
-	lookupFile := func(id string) map[string]any {
-		if m, ok := fileCache[id]; ok {
-			return m
+	if ids := uniqueNonEmpty(allFileIDs); len(ids) > 0 {
+		if rows, err := h.db.Query(`SELECT id,name,size,coalesce(version,1) FROM files WHERE id IN(`+placeholders(len(ids))+`)`, stringArgs(ids)...); err == nil {
+			for rows.Next() {
+				var id, name string
+				var size int64
+				var ver int
+				if rows.Scan(&id, &name, &size, &ver) == nil {
+					fileCache[id] = map[string]any{"id": id, "name": name, "size": size, "version": ver}
+				}
+			}
+			rows.Close()
 		}
-		var name string
-		var size int64
-		var ver int
-		if h.db.QueryRow(`SELECT name,size,coalesce(version,1) FROM files WHERE id=?`, id).Scan(&name, &size, &ver) == nil {
-			m := map[string]any{"id": id, "name": name, "size": size, "version": ver}
-			fileCache[id] = m
-			return m
-		}
-		m := map[string]any{"id": id, "name": "", "size": int64(0), "version": 0}
-		fileCache[id] = m
-		return m
 	}
+	var refKeys []refKey
+	for _, it := range items {
+		if refs, ok := it["refs"].([]mailRef); ok {
+			for _, r := range refs {
+				if r.ID != "" && r.Type != "" {
+					refKeys = append(refKeys, refKey{r.Type, r.ID})
+				}
+			}
+		}
+	}
+	resolved := h.resolveRefKeys(refKeys)
 	for _, it := range items {
 		mailID, _ := it["id"].(string)
 		senderID, _ := it["sender_id"].(string)
 		if senderID != "" {
-			it["sender_name"] = lookupName(senderID)
+			it["sender_name"] = names[senderID]
 		}
 		canSeeBCC := isAdmin || (viewerID != "" && viewerID == senderID)
 		toIDs, ccIDs, bccIDs := []string{}, []string{}, []string{}
 		isBCC := false
-		if mailID != "" {
-			rrows, err := h.db.Query(`SELECT principal_id,coalesce(role,'to') FROM mail_recipients WHERE mail_id=? ORDER BY role,principal_id`, mailID)
-			if err == nil {
-				for rrows.Next() {
-					var pid, role string
-					if rrows.Scan(&pid, &role) != nil {
-						continue
-					}
-					switch role {
-					case "cc":
-						ccIDs = append(ccIDs, pid)
-					case "bcc":
-						if pid == viewerID {
-							isBCC = true
-						}
-						if canSeeBCC {
-							bccIDs = append(bccIDs, pid)
-						}
-					default:
-						toIDs = append(toIDs, pid)
-					}
+		for _, r := range byMail[mailID] {
+			switch r.role {
+			case "cc":
+				ccIDs = append(ccIDs, r.pid)
+			case "bcc":
+				if r.pid == viewerID {
+					isBCC = true
 				}
-				rrows.Close()
+				if canSeeBCC {
+					bccIDs = append(bccIDs, r.pid)
+				}
+			default:
+				toIDs = append(toIDs, r.pid)
 			}
 		}
 		nameMap := func(ids []string) map[string]string {
 			m := make(map[string]string, len(ids))
 			for _, id := range ids {
-				m[id] = lookupName(id)
+				m[id] = names[id]
 			}
 			return m
 		}
@@ -661,12 +701,97 @@ func (h *Hub) enrichMailItems(items []map[string]any, viewerID string, isAdmin b
 		} else if isBCC {
 			it["is_bcc"] = true
 		}
-		if rawAtts, ok := it["attachment_ids"].([]string); ok && len(rawAtts) > 0 {
-			atts := make([]map[string]any, 0, len(rawAtts))
-			for _, fid := range rawAtts {
-				atts = append(atts, lookupFile(fid))
+		attIDs := attByMail[mailID]
+		if attIDs == nil {
+			attIDs = attIDsFromItem[mailID]
+		}
+		if attIDs == nil {
+			attIDs = []string{}
+		}
+		it["attachment_ids"] = attIDs
+		if len(attIDs) > 0 {
+			atts := make([]map[string]any, 0, len(attIDs))
+			for _, fid := range attIDs {
+				if m, ok := fileCache[fid]; ok {
+					atts = append(atts, m)
+				} else {
+					atts = append(atts, map[string]any{"id": fid, "name": "", "size": int64(0), "version": 0})
+				}
 			}
 			it["attachments"] = atts
+		}
+		if refs, ok := it["refs"].([]mailRef); ok && len(refs) > 0 {
+			out := make([]mailRef, len(refs))
+			copy(out, refs)
+			for i := range out {
+				if r, ok := resolved.lookup(out[i].Type, out[i].ID); ok {
+					out[i].ResolvedLabel = r.Label
+					out[i].Sub = r.Sub
+				}
+			}
+			it["refs"] = out
+		}
+	}
+}
+
+// enrichMailSubjects は返信先とスレッドの件名 (reply_to_subject / thread_subject) を IN で一括取得して付ける (H4)。
+func (h *Hub) enrichMailSubjects(items []map[string]any) {
+	if len(items) == 0 {
+		return
+	}
+	var ids []string
+	for _, it := range items {
+		if v, _ := it["reply_to"].(string); v != "" {
+			ids = append(ids, v)
+		}
+		if v, _ := it["thread_id"].(string); v != "" {
+			ids = append(ids, v)
+		}
+	}
+	subj := map[string]string{}
+	if ids = uniqueNonEmpty(ids); len(ids) > 0 {
+		if rows, err := h.db.Query(`SELECT id,coalesce(subject,'') FROM mail WHERE id IN(`+placeholders(len(ids))+`)`, stringArgs(ids)...); err == nil {
+			for rows.Next() {
+				var id, s string
+				if rows.Scan(&id, &s) == nil {
+					subj[id] = s
+				}
+			}
+			rows.Close()
+		}
+		// スレッドIDが先頭メールのIDでない場合 (thread_id を明示指定した場合) は、
+		// そのスレッドの最初のメールの件名を使う
+		var missing []string
+		for _, it := range items {
+			if v, _ := it["thread_id"].(string); v != "" {
+				if s, ok := subj[v]; !ok || s == "" {
+					missing = append(missing, v)
+				}
+			}
+		}
+		if missing = uniqueNonEmpty(missing); len(missing) > 0 {
+			if rows, err := h.db.Query(`SELECT coalesce(thread_id,id),coalesce(subject,'') FROM mail
+				WHERE coalesce(thread_id,id) IN(`+placeholders(len(missing))+`) ORDER BY seq ASC`, stringArgs(missing)...); err == nil {
+				for rows.Next() {
+					var tid, s string
+					if rows.Scan(&tid, &s) == nil {
+						if prev, ok := subj[tid]; !ok || prev == "" {
+							subj[tid] = s
+						}
+					}
+				}
+				rows.Close()
+			}
+		}
+	}
+	for _, it := range items {
+		if v, _ := it["reply_to"].(string); v != "" {
+			it["reply_to_subject"] = subj[v]
+		}
+		if v, _ := it["thread_id"].(string); v != "" {
+			if s, ok := subj[v]; ok {
+				it["thread_subject"] = s
+			}
 		}
 	}
 }
@@ -756,6 +881,7 @@ func (h *Hub) getMailDetail(id, viewerID string, isAdmin, markRead bool) (map[st
 	}
 	items := []map[string]any{item}
 	h.enrichMailItems(items, viewerID, isAdmin)
+	h.enrichMailSubjects(items)
 	// read_status にも表示名を付与（enrichMailItems のキャッシュは小さいため都度解決）
 	for _, entry := range readStatus {
 		pid, _ := entry["principal_id"].(string)

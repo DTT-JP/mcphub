@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"log"
 	"math/big"
@@ -135,18 +136,41 @@ func (h *Hub) checkOwner(r *http.Request, s *session, level string) *apiError {
 	return nil
 }
 
+// newChallenge は単発使い捨てのチャレンジを発行する。
+// v0.2.1: 任意で count (1..32) を受け付け、まとめて count 枚を返す (H1)。
+// 各チャレンジは従来どおり独立・単発・同じ TTL。count 省略 (や 0) は 1 枚。
+// 後方互換のため "challenge" に先頭の1枚を残し、"challenges" に全枚数を入れる。
 func (h *Hub) newChallenge(r *http.Request, _ *session) (int, any, *apiError) {
 	var in struct {
 		ClientID string `json:"client_id"`
+		Count    *int   `json:"count"`
 	}
-	if e := decode(r, &in); e != nil {
+	body, e := readBody(r)
+	if e != nil {
 		return 0, nil, e
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		d := json.NewDecoder(bytes.NewReader(body))
+		d.DisallowUnknownFields()
+		if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
+			return 0, nil, errBad
+		}
 	}
 	var n int
 	if h.db.QueryRow(`SELECT count(*) FROM clients WHERE id=? AND revoked_at IS NULL`, in.ClientID).Scan(&n) != nil || n != 1 {
 		return 0, nil, errAuth
 	}
-	c, now := randString(32), h.now().Unix()
+	count := 1
+	if in.Count != nil {
+		if *in.Count < 0 || *in.Count > 32 {
+			return 0, nil, failEx(400, "bad_request", "count は 1〜32 の整数で指定してください", false, false, "")
+		}
+		if *in.Count > 0 {
+			count = *in.Count
+		}
+	}
+	now := h.now().Unix()
+	exp := now + h.setting("challenge_sec")
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for k, v := range h.challenges {
@@ -154,11 +178,16 @@ func (h *Hub) newChallenge(r *http.Request, _ *session) (int, any, *apiError) {
 			delete(h.challenges, k)
 		}
 	}
-	if len(h.challenges) >= 65536 {
+	if len(h.challenges)+count > 65536 {
 		return 0, nil, fail(429, "rate_limited", "回数の上限を超えました")
 	}
-	h.challenges[c] = challenge{in.ClientID, now + h.setting("challenge_sec")}
-	return 200, map[string]any{"challenge": c}, nil
+	list := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		c := randString(32)
+		h.challenges[c] = challenge{in.ClientID, exp}
+		list = append(list, c)
+	}
+	return 200, map[string]any{"challenge": list[0], "challenges": list}, nil
 }
 
 func (h *Hub) login(r *http.Request, _ *session) (int, any, *apiError) {

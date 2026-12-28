@@ -19,21 +19,24 @@ var (
 var errConflict = fail(409, "conflict", "claim済みか、leaseが切れています")
 
 type Call struct {
-	Seq       int64  `json:"seq"`
-	ID        string `json:"id"`
+	Seq         int64  `json:"seq"`
+	ID          string `json:"id"`
 	CreatorID   string `json:"creator_id,omitempty"`
 	CreatorName string `json:"creator_name,omitempty"`
 	TargetID    string `json:"target_id"`
 	TargetName  string `json:"target_name,omitempty"`
-	Kind      string `json:"kind,omitempty"`
-	Urgency   string `json:"urgency"`
-	State     string `json:"state"`
-	ClaimID   string `json:"claim_id,omitempty"`
-	NotBefore string `json:"not_before,omitempty"`
-	ExpiresAt string `json:"expires_at,omitempty"`
-	DetailRef string `json:"detail_ref,omitempty"`
-	ResultRef string `json:"result_ref,omitempty"`
-	UpdatedAt string `json:"updated_at"`
+	Kind        string `json:"kind,omitempty"`
+	Urgency     string `json:"urgency"`
+	State       string `json:"state"`
+	ClaimID     string `json:"claim_id,omitempty"`
+	NotBefore   string `json:"not_before,omitempty"`
+	ExpiresAt   string `json:"expires_at,omitempty"`
+	DetailRef   string `json:"detail_ref,omitempty"`
+	// v0.2.1: detail_ref の解決済みラベルと参照一覧 (admin 一覧・単体のみ。公開ボードでは常に空)
+	DetailRefLabel string        `json:"detail_ref_label,omitempty"`
+	Refs           []resolvedRef `json:"refs,omitempty"`
+	ResultRef      string        `json:"result_ref,omitempty"`
+	UpdatedAt      string        `json:"updated_at"`
 }
 
 type createdCall struct {
@@ -151,12 +154,18 @@ func (h *Hub) resolveTarget(id string) string {
 // sweep は期限切れとlease切れを反映する。呼び出しを読み書きする前に必ず通す。
 func (h *Hub) sweep() error {
 	now := h.now().Unix()
-	if _, err := h.db.Exec(`UPDATE calls SET state='expired',claim_id=NULL,lease_until=NULL,updated_at=?
-		WHERE state IN('pending','claimed') AND expires_at<=?`, now, now); err != nil {
+	r1, err := h.db.Exec(`UPDATE calls SET state='expired',claim_id=NULL,lease_until=NULL,updated_at=?
+		WHERE state IN('pending','claimed') AND expires_at<=?`, now, now)
+	if err != nil {
 		return err
 	}
-	_, err := h.db.Exec(`UPDATE calls SET state='pending',claim_id=NULL,lease_until=NULL,updated_at=?
+	r2, err := h.db.Exec(`UPDATE calls SET state='pending',claim_id=NULL,lease_until=NULL,updated_at=?
 		WHERE state='claimed' AND lease_until<=?`, now, now)
+	n1, _ := r1.RowsAffected()
+	n2, _ := r2.RowsAffected()
+	if n1 > 0 || n2 > 0 {
+		h.publishBadges()
+	}
 	return err
 }
 
@@ -204,6 +213,7 @@ func (h *Hub) SweepReminders() {
 			h.audit(c.creator, "call.remind", c.id, true, remID)
 			h.emit(resCalls, c.creator)
 			h.notifyCallTrigger(seq, remID, c.creator)
+			h.publishBadges()
 		}
 	}
 }
@@ -357,6 +367,7 @@ func (h *Hub) createCall(r *http.Request, s *session) (int, any, *apiError) {
 		out["requested_urgency"] = cc.RequestedUrgency
 		out["downgraded_reason"] = cc.DowngradedReason
 	}
+	h.publishBadges()
 	return 201, out, nil
 }
 
@@ -437,6 +448,7 @@ func (h *Hub) actCall(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	h.audit(s.ID, "call."+action, id, true, "")
 	h.emit(resCalls, creator, target)
+	h.publishBadges()
 	return 200, out, nil
 }
 
@@ -499,24 +511,71 @@ func (h *Hub) enrichCallNames(items []Call) {
 	if len(items) == 0 {
 		return
 	}
-	cache := map[string]string{}
-	lookup := func(id string) string {
-		if id == "" {
-			return ""
+	ids := make([]string, 0, len(items)*2)
+	for i := range items {
+		ids = append(ids, items[i].CreatorID, items[i].TargetID)
+	}
+	names := batchPrincipalNames(h, ids)
+	for i := range items {
+		items[i].CreatorName = names[items[i].CreatorID]
+		items[i].TargetName = names[items[i].TargetID]
+	}
+}
+
+// enrichCallRefs は detail_ref を解決済みの refs / detail_ref_label にする (H4)。
+// 呼び出しごとに IN クエリを取らないよう、全件をまとめて1回で解決する。
+func (h *Hub) enrichCallRefs(items []Call) {
+	if len(items) == 0 {
+		return
+	}
+	var keys []refKey
+	parsed := make([][]refKey, len(items))
+	var autos []string
+	for i := range items {
+		ks := parseCallDetailRef(items[i].Kind, items[i].DetailRef)
+		parsed[i] = ks
+		for _, k := range ks {
+			if k.Type == "auto" {
+				autos = append(autos, k.ID)
+			} else {
+				keys = append(keys, k)
+			}
 		}
-		if n, ok := cache[id]; ok {
-			return n
-		}
-		var n string
-		if h.db.QueryRow(`SELECT coalesce(name,'') FROM principals WHERE id=?`, id).Scan(&n) == nil {
-			cache[id] = n
-		} else {
-			cache[id] = ""
-		}
-		return cache[id]
+	}
+	var resolved resolvedRefMap
+	if len(keys) > 0 {
+		resolved = h.resolveRefKeys(keys)
+	}
+	autoResolved := map[string]resolvedRef{}
+	if len(autos) > 0 {
+		autoResolved = h.resolveAutoRefs(autos)
 	}
 	for i := range items {
-		items[i].CreatorName = lookup(items[i].CreatorID)
-		items[i].TargetName = lookup(items[i].TargetID)
+		var refs []resolvedRef
+		for _, k := range parsed[i] {
+			if k.Type == "auto" {
+				if r, ok := autoResolved[k.ID]; ok {
+					refs = append(refs, r)
+				}
+				continue
+			}
+			if r, ok := resolved.lookup(k.Type, k.ID); ok {
+				refs = append(refs, r)
+			}
+		}
+		if len(refs) > 0 {
+			items[i].Refs = refs
+			label := refs[0].Label
+			if len(refs) > 1 {
+				for j := 1; j < len(refs); j++ {
+					if refs[j].Type == "board_post" && refs[j].Sub != "" {
+						label = refs[j].Sub
+					}
+				}
+			}
+			items[i].DetailRefLabel = label
+		} else if d := strings.TrimSpace(items[i].DetailRef); d != "" {
+			items[i].DetailRefLabel = excerptText(oneLine(d), 80)
+		}
 	}
 }
