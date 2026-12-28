@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"mime"
@@ -438,16 +439,53 @@ func (h *Hub) devices(_ *http.Request, s *session) (int, any, *apiError) {
 	return 200, map[string]any{"items": items}, nil
 }
 
-// isLiveScreenshotRequest はライブ画面監視のスクリーンショット要求 (POST .../screenshot?live=1|true) か。
+// isLiveScreenshotRequest はライブ画面監視のスクリーンショット要求
+// (POST .../screenshot?live=1|true、または本文 {"live":true}) か。
+// 本文形式も見分けるため、対象ルートでは本文を先読みして元に戻す。
 func isLiveScreenshotRequest(r *http.Request) bool {
 	if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/screenshot") || !strings.Contains(r.URL.Path, "/api/v1/devices/") {
 		return false
 	}
-	v, present, ok := parseOptionalBool(r.URL.Query().Get("live"))
-	return ok && present && v
+	if v, present, ok := parseOptionalBool(r.URL.Query().Get("live")); ok && present && v {
+		return true
+	}
+	return screenshotBodyLive(r)
 }
 
-// allowRequestRate は、管理者セッションのライブ画面監視 (screenshot?live=1) だけに
+// screenshotBodyLive は screenshot の本文が {"live":true} かを判定する。
+// 後続のハンドラ (idempotent / screenshot) が同じ本文を読めるよう、読んだ本文はそのまま戻す。
+// 判定できない本文は false を返すだけで、本来の検証は screenshot() に任せる。
+func screenshotBodyLive(r *http.Request) bool {
+	if r.Body == nil || r.Body == http.NoBody {
+		return false
+	}
+	const peekMax = 4096
+	orig := r.Body
+	b, err := io.ReadAll(io.LimitReader(orig, peekMax+1))
+	if err != nil || len(b) > peekMax {
+		// 読めなかった・大きすぎる本文は通常バケット扱い。読めた分は戻して後続に任せる。
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(b), orig), orig}
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(b))
+	if len(bytes.TrimSpace(b)) == 0 {
+		return false
+	}
+	var in struct {
+		Live bool `json:"live"`
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
+		return false
+	}
+	return in.Live
+}
+
+// allowRequestRate は、管理者セッションのライブ画面監視 (screenshot?live=1 または本文 {"live":true}) だけに
 // 専用のバケットを割り当て、UI操作の通常バケットを食い潰さないようにする。
 // 非管理者 (AIなど) や匿名の要求は従来どおりのキー・制限のまま。
 func (h *Hub) allowRequestRate(r *http.Request, s *session, key string) bool {

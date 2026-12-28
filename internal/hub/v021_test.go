@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1137,6 +1138,25 @@ func TestV021LiveScreenshot(t *testing.T) {
 	}
 	if e.h.allowRate(admin) {
 		t.Fatal("live requests must not refill/consume the shared bucket")
+	}
+	// 本文 {"live": true} の形でも専用バケットを使い、本文は後続のハンドラ用にそのまま残る
+	bodyLiveReq := httptest.NewRequest("POST", url, strings.NewReader(`{"live":true}`))
+	if !e.h.allowRequestRate(bodyLiveReq, adminSess, admin) {
+		t.Fatal("body {live:true} screenshot must use the dedicated live bucket, not the exhausted shared one")
+	}
+	if got, err := io.ReadAll(bodyLiveReq.Body); err != nil || string(got) != `{"live":true}` {
+		t.Fatalf("live rate check must leave the request body intact, got %q (err %v)", got, err)
+	}
+	if e.h.allowRate(admin) {
+		t.Fatal("body live requests must not refill/consume the shared bucket")
+	}
+	// 本文が live でなければ ({"live":false} など) 従来どおり通常バケットを使う
+	nonLiveReq := httptest.NewRequest("POST", url, strings.NewReader(`{"live":false}`))
+	if e.h.allowRequestRate(nonLiveReq, adminSess, admin) {
+		t.Fatal("non-live body request must use the normal (exhausted) bucket")
+	}
+	if got, err := io.ReadAll(nonLiveReq.Body); err != nil || string(got) != `{"live":false}` {
+		t.Fatalf("rate check must leave a non-live body intact, got %q (err %v)", got, err)
 	}
 	for i := 0; i < 30; i++ {
 		e.h.allowRate(ai.ID)

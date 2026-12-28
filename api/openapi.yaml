@@ -18,14 +18,14 @@ paths:
     post: {summary: 一回限りのコードで最初のクライアントを登録, security: [], requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: client_id}}}
   /api/v1/auth/challenge:
     post:
-      summary: 一回限りのチャレンジを取得 (任意の count: 1..32 で一括発行。空/省略は1枚)
+      summary: "一回限りのチャレンジを取得 (任意の count: 1..32 で一括発行。空/省略は1枚)"
       description: |
         本文は {"client_id": "...", "count"?: 1..32}。
         応答は {"challenge": 先頭の1枚, "challenges": [...]}。
         各チャレンジは独立した単発使い捨て・同じTTL・同じ総数上限。
       security: []
       requestBody: {$ref: '#/components/requestBodies/Json'}
-      responses: {'200': {description: challenge / challenges}, '400': {description: count が範囲外}, '401': {description: クライアント不明}, '429': {description: 総数上限}}</new_string>
+      responses: {'200': {description: challenge / challenges}, '400': {description: count が範囲外}, '401': {description: クライアント不明}, '429': {description: 総数上限}}
   /api/v1/auth/login:
     post: {summary: 2本の鍵でログイン, security: [], requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: セッショントークン}}}
   /api/v1/auth/logout:
@@ -104,7 +104,7 @@ paths:
     get: {summary: 監査 action の一意一覧(フィルタ候補), x-permission: admin, responses: {'200': {description: '{items: [action, ...]}'}}}
   /api/admin/dashboard:
     get:
-      summary: 概要画面用の軽量まとめ {counts, active_stops, pending_approvals(上位5), devices, pending_pairings, recent_audit(最新6・閲覧系除外)}
+      summary: "概要画面用の軽量まとめ {counts, active_stops, pending_approvals(上位5), devices, pending_pairings, recent_audit(最新6・閲覧系除外)}"
       x-permission: admin
       responses: {'200': {description: OK}}
   /api/admin/oauth/requests/{id}:
@@ -162,7 +162,7 @@ paths:
   /api/v1/devices/{id}/windows/{window_id}/screenshot:
     parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/WindowId'}]
     post:
-      summary: ウィンドウだけを原寸で撮影 (?live=1 でライブ監視: 画像保存・毎フレーム監査を省略)
+      summary: "ウィンドウだけを原寸で撮影 (?live=1 でライブ監視: 画像保存・毎フレーム監査を省略)"
       description: |
         v0.2.1: 任意で ?live=1 (または本文 {"live": true})。
         管理者セッションのときだけライブ扱いになり、screen_logs への画像保存と毎フレームの監査ログを省き、
@@ -289,10 +289,10 @@ paths:
     get: {summary: 外部AIタスク1件(requester_name付き), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
   /api/admin/board/threads/{id}:
     parameters: [{$ref: '#/components/parameters/Id'}]
-    get: {summary: 掲示板スレッド1件(creator_name/posts[].author_name付き), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
+    get: {summary: "掲示板スレッド1件(creator_name/posts[].author_name付き)", x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
   /api/admin/events:
     get:
-      summary: 管理者向け SSE (event: audit | activity | badges | screen_log | job)
+      summary: "管理者向け SSE (event: audit | activity | badges | screen_log | job)"
       description: |
         v0.2.1: event 種別を分離。audit は従来どおり id: <audit seq> 付きで Last-Event-ID の再送対象。
         activity / badges / screen_log / job は id を付けず、それぞれ enrichment 済み JSON を data に載せる。
