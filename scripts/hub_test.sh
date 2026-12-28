@@ -137,6 +137,18 @@ out=$(bash -s -- --help < "$HERE/hub.sh" 2>&1)
 rc=$?
 check "curl | bash 相当 (標準入力) でも usage を出す (rc=$rc)" "$([[ $rc -eq 0 ]] && contains "$out" 'MCP Hub 管理ツール' && echo 0 || echo 1)"
 
+# ---- 全角 ０ / ｑ / Ｑ でも run_menu が終了する (#15) ----
+for input in '０' 'ｑ' 'Ｑ'; do
+  out=$(printf '%s\n' "$input" | run_menu 2>&1)
+  rc=$?
+  check "run_menu は全角 ${input} で終了する (rc=$rc)" "$([[ $rc -eq 0 ]] && contains "$out" '何もせずに終了します' && echo 0 || echo 1)"
+done
+
+# ---- 非 root でも hub.sh status が動く (#16) ----
+out=$(bash "$HERE/hub.sh" status 2>&1)
+rc=$?
+check "hub.sh status は非 root でも root エラーにならない (rc=$rc)" "$([[ $rc -eq 0 ]] && not_contains "$out" 'root 権限が必要です' && echo 0 || echo 1)"
+
 if [[ "$FAILS" -ne 0 ]]; then
   echo "FAILED: $FAILS 件" >&2
   exit 1

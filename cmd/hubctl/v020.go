@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"time"
 	"strconv"
 	"strings"
 
@@ -588,7 +591,7 @@ func cliGuide(s *state, args []string) error {
 	var out struct {
 		ID      string `json:"id"`
 		Title   string `json:"title"`
-		Body string `json:"body"`
+		Body    string `json:"body"`
 	}
 	if err := json.Unmarshal(b, &out); err == nil && out.Body != "" {
 		fmt.Printf("# %s (%s)\n\n%s\n", out.Title, out.ID, out.Body)
@@ -607,6 +610,12 @@ func cliUpdate(args []string) error {
 	pubKey := fs.String("pubkey", os.Getenv("MCPHUB_UPDATE_PUBKEY"), "Ed25519 公開鍵 (hex、任意)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	selfPath, selfErr := os.Executable()
+	if !*checkOnly && selfErr == nil {
+		if err := selfupdate.CheckWritable(selfPath); err != nil {
+			return fmt.Errorf("書き込み権限がありません: %w\n`sudo hubctl update` で実行してください（または `sudo bash update.sh`）", err)
+		}
 	}
 	effectivePub := strings.TrimSpace(*pubKey)
 	if effectivePub == "" {
@@ -646,6 +655,47 @@ func cliUpdate(args []string) error {
 	if err := selfupdate.ApplyManifest(m, Version, effectivePub, opts); err != nil {
 		return err
 	}
-	fmt.Printf("%s に更新しました。\n", res.LatestVersion)
+	fmt.Printf("hubctl を %s に更新しました。\n", res.LatestVersion)
+
+	// Linux で同じディレクトリに mcphub があれば一緒に更新し、VERSION 更新とサービス再起動を行う (#13)
+	if runtime.GOOS == "linux" && selfErr == nil {
+		mcphubPath := filepath.Join(filepath.Dir(selfPath), "mcphub")
+		if _, statErr := os.Stat(mcphubPath); statErr == nil {
+			if mRes, mMan, mErr := selfupdate.CheckAuto(*manifestURL, "mcphub", Version, opts); mErr == nil && mRes.UpdateAvailable && mRes.AssetURL != "" {
+				if err := selfupdate.ApplyToPath(mMan, mcphubPath, opts); err != nil {
+					fmt.Fprintf(os.Stderr, "警告: mcphub の更新に失敗しました: %v\n", err)
+				} else {
+					fmt.Printf("mcphub を %s に更新しました。\n", mRes.LatestVersion)
+				}
+			}
+			v := strings.TrimSpace(res.LatestVersion)
+			if v != "" && !strings.HasPrefix(v, "v") {
+				v = "v" + v
+			}
+			if v != "" {
+				if _, etcErr := os.Stat("/etc/mcphub"); etcErr == nil {
+					_ = os.WriteFile("/etc/mcphub/VERSION", []byte(v+"\n"), 0o644)
+				}
+			}
+			if os.Geteuid() == 0 {
+				if _, lookErr := exec.LookPath("systemctl"); lookErr == nil {
+					if exec.Command("systemctl", "is-active", "--quiet", "mcphub").Run() == nil {
+						if err := exec.Command("systemctl", "restart", "mcphub").Run(); err == nil {
+							time.Sleep(500 * time.Millisecond)
+							if exec.Command("systemctl", "is-active", "--quiet", "mcphub").Run() == nil {
+								fmt.Println("mcphub サービスを再起動しました。")
+							} else {
+								fmt.Println("警告: 再起動後に mcphub が active になっていません。ログ: journalctl -u mcphub -n 50 --no-pager")
+							}
+						} else {
+							fmt.Printf("警告: mcphub の再起動に失敗しました: %v\n", err)
+						}
+					}
+				}
+			} else {
+				fmt.Println("mcphub サービスを再起動するには: sudo systemctl restart mcphub")
+			}
+		}
+	}
 	return nil
 }
