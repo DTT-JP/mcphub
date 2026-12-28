@@ -9,7 +9,7 @@ type settingMeta struct {
 	Deprecated  bool
 }
 
-// settingsMeta は config/settings.json の全 77 キーに対する日本語メタ情報。
+// settingsMeta は config/settings.json の全 80 キーに対する日本語メタ情報。
 var settingsMeta = map[string]settingMeta{
 	// 認証・セッション
 	"challenge_sec": {
@@ -289,6 +289,24 @@ var settingsMeta = map[string]settingMeta{
 		Title:       "ライブ画面監視の監査間引き",
 		Description: "ライブ画面取得の監査ログを同一主体・端末・ウィンドウで間引く間隔秒数。",
 		Unit:        "秒",
+		Category:    "screen",
+	},
+	"live_screenshot_quality": {
+		Title:       "ライブ画面監視の JPEG 品質",
+		Description: "ライブ画面取得（live=1）で JPEG を使うときの既定品質（1〜100、大きいほど高画質）。",
+		Unit:        "％",
+		Category:    "screen",
+	},
+	"live_screenshot_max_width": {
+		Title:       "ライブ画面監視の最大幅",
+		Description: "ライブ画面取得で画像を縮小するときの最大幅（320〜3840）。",
+		Unit:        "ピクセル",
+		Category:    "screen",
+	},
+	"screenshot_jpeg_quality": {
+		Title:       "スクリーンショット JPEG 品質",
+		Description: "通常のスクリーンショットを JPEG で撮るときの既定品質（1〜100、大きいほど高画質）。",
+		Unit:        "％",
 		Category:    "screen",
 	},
 
