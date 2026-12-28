@@ -6,8 +6,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"math"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -51,6 +51,7 @@ var tools = []tool{
 	{"file_read", "共有ファイル読取", "GET", "/api/v1/files/{id}", "id:s! offset:i length:i"},
 	{"file_write", "共有テキスト書込(create|overwrite|append)", "POST", "/api/v1/files/text", "name:s! content:s! mode:s if_match:s"},
 	{"file_delete", "共有ファイル削除", "DELETE", "/api/v1/files/{id}", "id:s!"},
+	{"files_stats", "共有ファイルの容量・空き・件数統計", "GET", "/api/v1/files/stats", ""},
 	// 端末・操作 (デスクトップ/マルチモニタ/モバイル/ゲーム対応)
 	{"command_run", "端末でコマンド実行", "POST", "/api/v1/devices/{device_id}/jobs", "device_id:s! command:s! cwd:s elevated:b timeout_sec:i wait_sec:i summary:s reason:s"},
 	{"job_get", "ジョブ状態・出力取得", "GET", "/api/v1/jobs/{id}", "id:s! after:s"},

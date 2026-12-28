@@ -27,7 +27,8 @@ func (h *Hub) buildFileStats() (map[string]any, *apiError) {
 		return nil, errInternal
 	}
 
-	rows, err := h.db.Query(`SELECT owner_id, count(*), coalesce(sum(size),0)
+	// file_count は最新版だけを数え、used_bytes は完成した全版を合計する
+	rows, err := h.db.Query(`SELECT owner_id, sum(CASE WHEN is_latest=1 THEN 1 ELSE 0 END), coalesce(sum(size),0)
 		FROM files WHERE complete=1 GROUP BY owner_id ORDER BY sum(size) DESC, owner_id ASC`)
 	if err != nil {
 		return nil, errInternal
