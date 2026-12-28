@@ -467,9 +467,23 @@ func (h *Hub) runLiveScreenshot(r *http.Request, s *session, device, winID strin
 				return 0, nil, agentError(h.output(id, "stderr"), st)
 			}
 		case <-timer.C:
-			return 202, map[string]any{"job_id": id, "state": "running"}, nil
+			// 待ち時間切れで待機を降ろすので、ジョブを中止して宙ぶらりんにしない (Codex P2)
+			h.cancelLiveJob(id, s.ID)
+			return 202, map[string]any{"job_id": id, "state": "cancelled"}, nil
 		case <-r.Context().Done():
-			return 202, map[string]any{"job_id": id, "state": "running"}, nil
+			h.cancelLiveJob(id, s.ID)
+			return 202, map[string]any{"job_id": id, "state": "cancelled"}, nil
 		}
 	}
+}
+
+// cancelLiveJob は応答待ちが切れたライブ撮影ジョブを中止する。
+func (h *Hub) cancelLiveJob(id, requester string) {
+	res, err := h.db.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE id=? AND state IN('queued','running')`, h.now().Unix(), id)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n == 1 {
+			h.emit(resJobsPfx+id, requester)
+		}
+	}
+	h.signal()
 }

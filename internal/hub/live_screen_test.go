@@ -384,3 +384,33 @@ func TestIdempotencyFingerprintIncludesQuery(t *testing.T) {
 		t.Fatalf("replay id = %v, want %v", again["id"], first["id"])
 	}
 }
+
+func TestLiveScreenshotTimeoutCancelsJob(t *testing.T) {
+	e := newEnv(t)
+	d := e.newPC()
+	// 待ち時間を最小の 5 秒にして、エージェントが応答しないままタイムアウトさせる
+	e.want(200, "PUT", "/api/admin/settings", e.admin, `{"agent_request_timeout_sec":5}`)
+	url := "/api/v1/devices/" + d.id + "/windows/101/screenshot"
+	w := e.raw("POST", url+"?live=1", e.admin, nil)
+	if w.Code != 202 {
+		t.Fatalf("timeout response = %d %s, want 202", w.Code, w.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || out["state"] != "cancelled" || out["job_id"] == nil {
+		t.Fatalf("timeout body = %s", w.Body.String())
+	}
+	jobID := out["job_id"].(string)
+	var state string
+	if err := e.h.db.QueryRow(`SELECT state FROM jobs WHERE id=?`, jobID).Scan(&state); err != nil || state != "cancelled" {
+		t.Fatalf("job state = %q (%v), want cancelled", state, err)
+	}
+	// 遅れてきた /live push は 409 になるだけで、実行中のまま放置されない
+	if code := postAsDevice(e, "POST", "/agent/v1/jobs/"+jobID+"/live", d.token, []byte("late"),
+		"Content-Type", "image/png").Code; code != 409 {
+		t.Fatalf("late live push = %d, want 409", code)
+	}
+	// 監査: タイムアウト応答では screenshot.live を記録しない
+	if n := countRows(e, "audit", "action='screenshot.live'"); n != 0 {
+		t.Fatalf("timeout must not write screenshot.live audit, got %d", n)
+	}
+}
