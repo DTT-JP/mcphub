@@ -302,7 +302,7 @@ valid_data_dir() {
   local d="$1"
   [[ "$d" == /* ]] || return 1
   [[ "$d" != "/" ]] || return 1
-  [[ "$d" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 0
+  [[ "$d" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
   return 0
 }
 
@@ -948,7 +948,7 @@ do_update() {
 
   for name in mcphub hubctl; do
     install -m 755 "$TMP_ROOT/$name" "$BIN_DIR/.$name.new"
-    mv -f "$TMP_ROOT/.$name.new" "$BIN_DIR/$name" 2>/dev/null || mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name"
+    mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name"
     ok "$BIN_DIR/$name を入れ替えました"
   done
 
