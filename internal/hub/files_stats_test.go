@@ -57,3 +57,13 @@ func TestFileStatsRoutes(t *testing.T) {
 		t.Errorf("by_owner[0] = %#v, want file_count=1 used_bytes=160", owner)
 	}
 }
+
+func TestAdminFileStatsRouteIgnoresFileReadStop(t *testing.T) {
+	e := newEnv(t)
+	stopOut := e.want(201, "POST", "/api/admin/stops", e.admin, `{"scope":"permission","target":"file.read","reason":"stats-test"}`)
+	if code, _ := e.call("GET", "/api/v1/files/stats", e.admin, ""); code != 403 {
+		t.Errorf("GET /api/v1/files/stats while file.read stopped = %d, want 403", code)
+	}
+	e.want(200, "GET", "/api/admin/files/stats", e.admin, "")
+	e.want(204, "DELETE", "/api/admin/stops/"+stopOut["id"].(string), e.admin, "")
+}

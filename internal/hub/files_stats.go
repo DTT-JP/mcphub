@@ -72,6 +72,17 @@ func (h *Hub) buildFileStats() (map[string]any, *apiError) {
 	}, nil
 }
 
+// adminFileStats は GET /api/admin/files/stats（管理画面向け）。
+// ルートが admin セッション限定なので、file.read の拒否や緊急停止では絞らない (Codex P2)。
+func (h *Hub) adminFileStats(r *http.Request, s *session) (int, any, *apiError) {
+	out, e := h.buildFileStats()
+	if e != nil {
+		return 0, nil, e
+	}
+	h.audit(s.ID, "admin.files.stats", "", true, "")
+	return 200, out, nil
+}
+
 // fileStats は GET /api/v1/files/stats（AI・人間向け）。
 func (h *Hub) fileStats(_ *http.Request, s *session) (int, any, *apiError) {
 	if !h.may(s, "file.read") {

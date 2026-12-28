@@ -303,7 +303,7 @@ func (h *Hub) Handler() http.Handler {
 		"GET /api/admin/calls/{id}":                             {"admin", h.adminGetCall},
 		"POST /api/admin/calls/{id}/cancel":                     {"admin", h.adminCancelCall},
 		"GET /api/admin/files":                                  {"admin", h.adminListFiles},
-		"GET /api/admin/files/stats":                            {"admin", h.fileStats},
+		"GET /api/admin/files/stats":                            {"admin", h.adminFileStats},
 		"GET /api/admin/files/{id}":                             {"admin", h.adminGetFile},
 		"GET /api/admin/files/{id}/content":                     {"admin", h.adminDownloadFile},
 		"DELETE /api/admin/files/{id}":                          {"admin", h.adminDeleteFile},
