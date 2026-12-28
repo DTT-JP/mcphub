@@ -462,15 +462,20 @@ func TestTUIKeyNavigation(t *testing.T) {
 		t.Errorf("Tab 後の画面 = %v, want scrDevices", m.scr)
 	}
 	m.loading = false
-	// 数字キーで直接
+	// 数字キーで直接 (v0.2.2 #40: 14 タブ。3=操作, 4=AI, 9=権限)
 	press(m, "3")
-	if m.scr != scrAI {
+	if m.scr != scrOps {
 		t.Errorf("3 キー後の画面 = %v", m.scr)
+	}
+	m.loading = false
+	press(m, "4")
+	if m.scr != scrAI {
+		t.Errorf("4 キー後の画面 = %v", m.scr)
 	}
 	m.loading = false
 	// 矢印で左右
 	press(m, "right")
-	if m.scr != scrGrants {
+	if m.scr != scrMail {
 		t.Errorf("→ の画面 = %v", m.scr)
 	}
 	m.loading = false
@@ -481,13 +486,23 @@ func TestTUIKeyNavigation(t *testing.T) {
 	m.loading = false
 	// Shift+Tab で逆戻り
 	press(m, "shift+tab")
-	if m.scr != scrDevices {
+	if m.scr != scrOps {
 		t.Errorf("Shift+Tab の画面 = %v", m.scr)
 	}
 	m.loading = false
-	// 8 → 監査ログ、1 → 概要
+	press(m, "shift+tab")
+	if m.scr != scrDevices {
+		t.Errorf("Shift+Tab 2回の画面 = %v", m.scr)
+	}
+	m.loading = false
+	// 9 → 権限、8 → 共有ファイル、1 → 概要
+	press(m, "9")
+	if m.scr != scrGrants {
+		t.Errorf("9 キー後の画面 = %v", m.scr)
+	}
+	m.loading = false
 	press(m, "8")
-	if m.scr != scrAudit {
+	if m.scr != scrFiles {
 		t.Errorf("8 キー後の画面 = %v", m.scr)
 	}
 	m.loading = false
@@ -662,13 +677,15 @@ func TestTUIAIAndOtherTabs(t *testing.T) {
 	}
 	press(m, "n")
 
-	// 端末
-	m.scr = scrClients
+	// 端末 (設定・端末・セッション タブの「端末」サブ画面)
+	m.scr = scrSettings
+	m.settingsView = 1
 	press(m, "x")
 	if m.confirm == nil || m.confirm.action != "client.delete" || m.confirm.id != "client-1" {
 		t.Fatalf("クライアント削除の確認が出ない: %+v", m.confirm)
 	}
 	press(m, "n")
+	m.settingsView = 0
 
 	// 緊急停止: 一覧から解除、n で追加候補
 	m.scr = scrStops

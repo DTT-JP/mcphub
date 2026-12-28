@@ -619,6 +619,34 @@ func execArgs(a []string) error {
 		return cliGuide(load(), r.args)
 	case "update":
 		return cliUpdate(r.args)
+	case "service":
+		return cliService(r.args)
+	case "logs":
+		return cliLogs(load(), r.args)
+	case "log":
+		return cliLog(load(), r.args)
+	case "calls":
+		return cliCalls(load(), r.args)
+	case "call":
+		return cliCall(load(), r.args)
+	case "files":
+		return cliFiles(load(), r.args)
+	case "settings":
+		return cliSettings(load(), r.args)
+	case "setting":
+		return cliSetting(load(), r.args)
+	case "jobs":
+		return cliJobs(load(), r.args)
+	case "job":
+		return cliJob(load(), r.args)
+	case "ai-tasks":
+		return cliAITasks(load(), r.args)
+	case "ai-task":
+		return cliAITask(load(), r.args)
+	case "sessions", "session":
+		return cliSessions(load(), r.args)
+	case "oauth":
+		return cliOAuth(load(), r.args)
 	}
 	return fmt.Errorf("不明なコマンドです: %s", r.cmd)
 }
@@ -662,7 +690,9 @@ func parseRoute(a []string) (route, error) {
 	case "register", "pair", "upload", "download", "push", "pull",
 		"status", "approve", "devices", "device", "clients", "client", "ai",
 		"grants", "grant", "approvals", "allow", "deny", "audit", "stops", "stop", "resume",
-		"badges", "activity", "board", "screen", "clipboard", "mail", "guides", "guide", "update":
+		"badges", "activity", "board", "screen", "clipboard", "mail", "guides", "guide", "update",
+		"service", "logs", "log", "calls", "call", "files", "settings", "setting", "jobs", "job",
+		"ai-tasks", "ai-task", "sessions", "session", "oauth":
 		return route{cmd: head, args: a[1:]}, nil
 	}
 	return route{}, fmt.Errorf("不明なコマンドです: %s\n`hubctl help` で使い方を確認できます。", head)

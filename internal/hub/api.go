@@ -304,6 +304,7 @@ func (h *Hub) Handler() http.Handler {
 		"PUT /api/admin/settings":                               {"admin", h.putSettings},
 		"GET /api/admin/audit":                                  {"admin", h.listAudit},
 		"GET /api/admin/audit/action-types":                     {"admin", h.auditActionTypes},
+		"GET /api/admin/logs":                                   {"admin", h.adminListLogs},
 		"GET /api/admin/overview":                               {"admin", h.adminOverview},
 		"GET /api/admin/dashboard":                              {"admin", h.adminDashboard},
 		"GET /api/admin/mail":                                   {"admin", h.adminListMail},

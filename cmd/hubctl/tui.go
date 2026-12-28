@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -19,19 +20,35 @@ import (
 
 type screenID int
 
+// v0.2.2 #40: 14 タブ。
 const (
 	scrStatus screenID = iota
 	scrDevices
+	scrOps
 	scrAI
+	scrMail
+	scrCalls
+	scrBoard
+	scrFiles
 	scrGrants
 	scrApprovals
-	scrClients
 	scrStops
 	scrAudit
+	scrGuides
+	scrSettings
 	numScreens
 )
 
-var screenNames = [numScreens]string{"概要", "PC", "AI", "権限", "承認待ち", "端末", "緊急停止", "監査ログ"}
+var screenNames = [numScreens]string{
+	"概要", "PC", "操作", "AI", "メール", "呼び出し", "掲示板", "共有ファイル",
+	"権限", "承認待ち", "緊急停止", "監査ログ", "ブリーフィング・ガイド", "設定・端末・セッション",
+}
+
+// screenShortNames はタブ行に並べる短い名前 (幅に収めるため)。
+var screenShortNames = [numScreens]string{
+	"概要", "PC", "操作", "AI", "メール", "呼出", "掲示板", "ファイル",
+	"権限", "承認", "停止", "監査", "ガイド", "設定",
+}
 
 func isTTY() bool {
 	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
@@ -68,6 +85,7 @@ type loadedMsg struct {
 	grants     []Grant
 	etag       string
 	targetID   string
+	data       any // 追加タブ (操作/メール/呼び出し/掲示板/ファイル/ガイド/設定) のデータ
 }
 
 type actionDoneMsg struct {
@@ -158,6 +176,22 @@ type tuiModel struct {
 	grantChecked  map[string]bool
 	grantDirty    bool
 
+	// 追加タブ (v0.2.2 #40)
+	ops              []logRow
+	mails            []mailRow
+	mailBox          string
+	calls            []map[string]any
+	threads          []map[string]any
+	files            []map[string]any
+	fileStats        map[string]any
+	briefing         map[string]any
+	guides           []map[string]any
+	pendingProposals int
+	settings         map[string]settingMeta
+	settingKeys      []string
+	sessions         []map[string]any
+	settingsView     int // 0: 設定, 1: 端末, 2: セッション
+
 	// オーバーレイ
 	helpOpen     bool
 	helpScroll   int
@@ -169,6 +203,7 @@ type tuiModel struct {
 	presetCursor int
 	stopAdd      bool
 	stopCursor   int
+	detail       *detailState
 }
 
 func newTUIModel(st *state) *tuiModel {
@@ -177,6 +212,7 @@ func newTUIModel(st *state) *tuiModel {
 		width:        100,
 		height:       30,
 		grantChecked: map[string]bool{},
+		mailBox:      "inbox",
 		status:       "読み込み中...",
 	}
 }
@@ -206,7 +242,7 @@ func (m *tuiModel) askPIN() (string, error) {
 
 func (m *tuiModel) Init() tea.Cmd {
 	m.status = "読み込み中..."
-	return m.reload()
+	return tea.Batch(m.reload(), tickCmd())
 }
 
 func (m *tuiModel) reload() tea.Cmd {
@@ -214,7 +250,7 @@ func (m *tuiModel) reload() tea.Cmd {
 		return nil
 	}
 	m.loading = true
-	return loadCmd(m.st, m.scr, m.grantTargetID)
+	return loadCmd(m.st, m.scr, m.grantTargetID, m.mailBox, m.settingsView)
 }
 
 func (m *tuiModel) goScreen(s screenID) tea.Cmd {
@@ -228,7 +264,7 @@ func (m *tuiModel) goScreen(s screenID) tea.Cmd {
 }
 
 // loadCmd は画面に必要なデータをまとめて取る。
-func loadCmd(st *state, scr screenID, grantTargetID string) tea.Cmd {
+func loadCmd(st *state, scr screenID, grantTargetID, mailBox string, settingsView int) tea.Cmd {
 	return func() tea.Msg {
 		msg := loadedMsg{}
 		if meta, err := st.getMeta(); err == nil {
@@ -294,13 +330,6 @@ func loadCmd(st *state, scr screenID, grantTargetID string) tea.Cmd {
 			if p, err := st.listPrincipals(); err == nil {
 				msg.principals = p
 			}
-		case scrClients:
-			c, err := st.listClients()
-			if err != nil {
-				msg.err = err
-				return msg
-			}
-			msg.clients = c
 		case scrStops:
 			s, err := st.listStops()
 			if err != nil {
@@ -324,6 +353,13 @@ func loadCmd(st *state, scr screenID, grantTargetID string) tea.Cmd {
 			if p, err := st.listPrincipals(); err == nil {
 				msg.principals = p
 			}
+		default:
+			data, err := loadTabData(st, scr, mailBox, settingsView)
+			if err != nil {
+				msg.err = err
+				return msg
+			}
+			msg.data = data
 		}
 		return msg
 	}
@@ -360,6 +396,9 @@ func (m *tuiModel) handleLoaded(msg loadedMsg) (tea.Model, tea.Cmd) {
 		m.grantChecked = checkboxState(msg.grants)
 		m.grantDirty = false
 		m.grantTargetID = msg.targetID
+	}
+	if msg.data != nil {
+		m.applyTabData(msg.data)
 	}
 	m.clampCursors()
 	if msg.err != nil {
@@ -422,6 +461,20 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.status = "緊急停止を追加しました: " + scopeLabel(msg.stop.Scope)
 		m.statusErr = false
 		return m, m.reload()
+	case detailMsg:
+		m.loading = false
+		if msg.err != nil {
+			m.setErr(msg.err)
+			return m, nil
+		}
+		m.detail = &detailState{title: msg.title, lines: msg.lines}
+		return m, nil
+	case tickMsg:
+		// 自動更新 (短周期)。オーバーレイ中や読み込み中は次回に回す
+		if m.detail == nil && !m.helpOpen && m.confirm == nil && m.prompt == nil && m.pin == nil && m.token == nil && !m.presetOpen && !m.stopAdd && !m.loading {
+			return m, tea.Batch(m.reload(), tickCmd())
+		}
+		return m, tickCmd()
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
@@ -474,6 +527,8 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.keyPreset(msg, k)
 	case m.stopAdd:
 		return m.keyStopAdd(msg, k)
+	case m.detail != nil:
+		return m.keyDetail(msg, k)
 	}
 	return m.keyNormal(msg, k)
 }
@@ -512,7 +567,7 @@ func pageLen(h int) int {
 }
 
 func (m *tuiModel) helpMaxScroll() int {
-	lines := helpLines(m.width - 2)
+	lines := m.helpLines(m.width - 2)
 	max := len(lines) - (m.height - 4)
 	if max < 0 {
 		max = 0
@@ -587,6 +642,10 @@ func (m *tuiModel) runConfirm(c *confirmState) tea.Cmd {
 			err = st.decideApproval(c.id, "deny")
 		case "stop.delete":
 			err = st.deleteStop(c.id)
+		case "call.cancel":
+			_, _, err = st.api("POST", "/api/admin/calls/"+url.PathEscape(c.id)+"/cancel", map[string]any{})
+		case "session.delete":
+			_, _, err = st.api("DELETE", "/api/admin/sessions/"+url.PathEscape(c.id), nil)
 		}
 		if err != nil {
 			return actionDoneMsg{err: err}
@@ -784,7 +843,7 @@ func (m *tuiModel) keyNormal(msg tea.KeyMsg, k string) (tea.Model, tea.Cmd) {
 		m.moveCursor(1)
 		return m, nil
 	}
-	if r := []rune(k); len(r) == 1 && r[0] >= '1' && r[0] <= '8' {
+	if r := []rune(k); len(r) == 1 && r[0] >= '1' && r[0] <= '9' {
 		s := screenID(r[0] - '1')
 		if s < numScreens {
 			return m, m.goScreen(s)
@@ -795,14 +854,28 @@ func (m *tuiModel) keyNormal(msg tea.KeyMsg, k string) (tea.Model, tea.Cmd) {
 		return m.keyDevices(k)
 	case scrAI:
 		return m.keyAI(k)
+	case scrOps:
+		return m.keyOps(k)
+	case scrMail:
+		return m.keyMail(k)
+	case scrCalls:
+		return m.keyCalls(k)
+	case scrBoard:
+		return m.keyBoard(k)
+	case scrFiles:
+		return m.keyFiles(k)
 	case scrGrants:
 		return m.keyGrants(k)
 	case scrApprovals:
 		return m.keyApprovals(k)
-	case scrClients:
-		return m.keyClients(k)
 	case scrStops:
 		return m.keyStops(k)
+	case scrAudit:
+		return m.keyAudit(k)
+	case scrGuides:
+		return m.keyGuides(k)
+	case scrSettings:
+		return m.keySettings(k)
 	}
 	return m, nil
 }
@@ -813,16 +886,35 @@ func (m *tuiModel) itemCount(s screenID) int {
 		return len(filterKind(m.principals, "device"))
 	case scrAI:
 		return len(filterKind(m.principals, "ai"))
+	case scrOps:
+		return len(m.ops)
+	case scrMail:
+		return len(m.mails)
+	case scrCalls:
+		return len(m.calls)
+	case scrBoard:
+		return len(m.threads)
+	case scrFiles:
+		return len(m.files)
 	case scrGrants:
 		return len(allPermissions)
 	case scrApprovals:
 		return len(m.approvals)
-	case scrClients:
-		return len(m.clients)
 	case scrStops:
 		return len(m.stops)
 	case scrAudit:
 		return len(m.audit)
+	case scrGuides:
+		return len(m.guides)
+	case scrSettings:
+		switch m.settingsView {
+		case 1:
+			return len(m.clients)
+		case 2:
+			return len(m.sessions)
+		default:
+			return len(m.settingKeys)
+		}
 	}
 	return 0
 }
@@ -994,7 +1086,7 @@ func (m *tuiModel) keyGrants(k string) (tea.Model, tea.Cmd) {
 		m.loading = true
 		m.status = "読み込み中..."
 		m.statusErr = false
-		return m, loadCmd(m.st, scrGrants, m.grantTargetID)
+		return m, loadCmd(m.st, scrGrants, m.grantTargetID, m.mailBox, m.settingsView)
 	case " ", "space":
 		i := m.cursor[scrGrants]
 		if i >= 0 && i < len(allPermissions) {
@@ -1072,7 +1164,7 @@ func (m *tuiModel) keyClients(k string) (tea.Model, tea.Cmd) {
 	if len(m.clients) == 0 {
 		return m, nil
 	}
-	c := m.clients[m.cursor[scrClients]]
+	c := m.clients[m.cursor[scrSettings]]
 	switch k {
 	case "x", "delete":
 		m.confirm = &confirmState{
@@ -1130,7 +1222,7 @@ func (m *tuiModel) View() string {
 	for len(body) < bodyH {
 		body = append(body, "")
 	}
-	lines := []string{m.headerLine(w), m.tabLine()}
+	lines := []string{m.headerLine(w), m.tabLine(w)}
 	lines = append(lines, body...)
 	lines = append(lines, m.statusLine(w), m.guideLine(w))
 	return strings.Join(lines, "\n")
@@ -1158,9 +1250,9 @@ func (m *tuiModel) headerLine(w int) string {
 	return styleTitle.Render(truncateWidth(s, w))
 }
 
-func (m *tuiModel) tabLine() string {
+func (m *tuiModel) tabLine(w int) string {
 	parts := make([]string, numScreens)
-	for i, n := range screenNames {
+	for i, n := range screenShortNames {
 		label := fmt.Sprintf("%d:%s", i+1, n)
 		if screenID(i) == m.scr {
 			parts[i] = styleTabOn.Render(" " + label + " ")
@@ -1168,7 +1260,7 @@ func (m *tuiModel) tabLine() string {
 			parts[i] = styleTabOff.Render(" " + label + " ")
 		}
 	}
-	return " " + strings.Join(parts, "")
+	return truncateWidth(" "+strings.Join(parts, ""), w)
 }
 
 func (m *tuiModel) statusLine(w int) string {
@@ -1203,12 +1295,13 @@ func (m *tuiModel) guideText() string {
 		return "↑↓/jk 移動  Space 切替  p プリセット  s 保存  [ ] 対象  r 更新  Tab 切替  ? ヘルプ  q 終了"
 	case scrApprovals:
 		return "↑↓/jk 移動  a 許可  d 拒否  r 更新  Tab 切替  ? ヘルプ  q 終了"
-	case scrClients:
-		return "↑↓/jk 移動  x/Delete 削除  r 更新  Tab 切替  ? ヘルプ  q 終了"
 	case scrStops:
 		return "↑↓/jk 移動  n 停止追加  d/Enter 解除  r 更新  Tab 切替  ? ヘルプ  q 終了"
 	case scrAudit:
-		return "↑↓/jk 移動  r 更新  Tab 切替  ? ヘルプ  q 終了"
+		return "↑↓/jk 移動  Enter 詳細  r 更新  Tab 切替  ? ヘルプ  q 終了"
+	}
+	if g := screenGuideText(m.scr); g != "" {
+		return g
 	}
 	return "↑↓/jk 移動  Enter/Space 操作  Tab 切替  r 更新  ? ヘルプ  q 戻る/終了"
 }
@@ -1252,6 +1345,8 @@ func (m *tuiModel) bodyLines(w, avail int) []string {
 		return lines
 	case m.stopAdd:
 		return m.stopAddLines(w, avail)
+	case m.detail != nil:
+		return m.detailLines(w, avail)
 	}
 	switch m.scr {
 	case scrDevices:
@@ -1262,12 +1357,24 @@ func (m *tuiModel) bodyLines(w, avail int) []string {
 		return m.grantsLines(w, avail)
 	case scrApprovals:
 		return m.approvalsLines(w, avail)
-	case scrClients:
-		return m.clientsLines(w, avail)
 	case scrStops:
 		return m.stopsLines(w, avail)
 	case scrAudit:
 		return m.auditLines(w, avail)
+	case scrOps:
+		return m.opsLines(w, avail)
+	case scrMail:
+		return m.mailLines(w, avail)
+	case scrCalls:
+		return m.callsLines(w, avail)
+	case scrBoard:
+		return m.boardLines(w, avail)
+	case scrFiles:
+		return m.filesLines(w, avail)
+	case scrGuides:
+		return m.guidesLines(w, avail)
+	case scrSettings:
+		return m.settingsLines(w, avail)
 	}
 	return m.statusLines(w, avail)
 }
@@ -1454,7 +1561,7 @@ func (m *tuiModel) clientsLines(w, avail int) []string {
 	for i, c := range m.clients {
 		rows[i] = []string{c.ID, c.Name, fmtTime(c.CreatedAt)}
 	}
-	return renderList(w, fmt.Sprintf("クライアント (hubctl端末) — %d 台", len(m.clients)), []string{"ID", "名前", "登録"}, rows, m.cursor[scrClients], avail,
+	return renderList(w, fmt.Sprintf("クライアント (hubctl端末) — %d 台", len(m.clients)), []string{"ID", "名前", "登録"}, rows, m.cursor[scrSettings], avail,
 		"クライアントは登録されていません。")
 }
 
@@ -1528,7 +1635,7 @@ func wrapWidth(s string, w int) []string {
 	return out
 }
 
-// helpLines はヘルプ本文を画面幅に合わせて折り返す。
+// helpLines は全画面ぶんのヘルプ (CLI の helpText) を折り返す。
 func helpLines(w int) []string {
 	var out []string
 	for _, l := range strings.Split(helpText(), "\n") {
@@ -1537,8 +1644,20 @@ func helpLines(w int) []string {
 	return out
 }
 
+// helpLinesFor は「いまの画面の操作」を先頭に、そのあと全体のヘルプを並べる (#40 画面別ヘルプ)。
+func (m *tuiModel) helpLines(w int) []string {
+	var out []string
+	out = append(out, wrapWidth("■ いまの画面: "+screenNames[m.scr]+" の操作", w)...)
+	for _, l := range strings.Split(screenHelp(m.scr), "\n") {
+		out = append(out, wrapWidth(l, w)...)
+	}
+	out = append(out, wrapWidth("", w)...)
+	out = append(out, helpLines(w)...)
+	return out
+}
+
 func (m *tuiModel) viewHelp(w, h int) string {
-	lines := helpLines(w - 2)
+	lines := m.helpLines(w - 2)
 	viewH := h - 4
 	if viewH < 3 {
 		viewH = 3

@@ -5,16 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"slices"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"time"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"mcphub/internal/selfupdate"
 )
@@ -164,47 +164,367 @@ func cliActivity(s *state, args []string) error {
 	return nil
 }
 
-// ---- board rotate ----
+// ---- board ----
+
+func boardThreadLines(it map[string]any) (id, title, creator, state, updated string, posts int) {
+	id = strField(it, "id")
+	title = strField(it, "title")
+	creator = firstNonEmpty(strField(it, "creator_name"), strField(it, "creator_id"))
+	state = "通常"
+	if b, _ := it["pinned"].(bool); b {
+		state = "固定"
+	}
+	if b, _ := it["locked"].(bool); b {
+		if state == "固定" {
+			state += "・ロック"
+		} else {
+			state = "ロック"
+		}
+	}
+	updated = fmtTime(strField(it, "updated_at"))
+	if n, ok := it["post_count"].(float64); ok {
+		posts = int(n)
+	}
+	return
+}
+
+func resolveNotifyList(s *state, csv string) ([]string, error) {
+	raw := splitCSV(csv)
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	all, err := s.listPrincipals()
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, r := range raw {
+		p, err := resolvePrincipal(all, r)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p.ID)
+	}
+	return out, nil
+}
 
 func cliBoard(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
-	if len(args) < 2 || args[0] != "rotate" {
-		return errors.New("使い方: hubctl board rotate <AIのID|名前> [--mail] [--call] [--msg \"...\"] [--json]")
+	if len(args) == 0 {
+		args = []string{"threads"}
 	}
-	targetQuery := args[1]
-	fs := flag.NewFlagSet("board rotate", flag.ContinueOnError)
-	notifyMail := fs.Bool("mail", false, "新しい board_id をメールで通知")
-	notifyCall := fs.Bool("call", false, "新しい board_id を通話で通知")
-	msg := fs.String("msg", "", "通知メッセージ")
-	if err := fs.Parse(args[2:]); err != nil {
-		return err
+	switch args[0] {
+	case "threads", "list":
+		pos, vals, set, err := splitFlags(args[1:], "pinned")
+		if err != nil {
+			return err
+		}
+		if len(pos) > 0 {
+			return errors.New("使い方: hubctl board threads [--q 語] [--limit N] [--pinned] [--json]\n  読む: hubctl board thread <ID>   投稿: hubctl board post <ID> <本文>")
+		}
+		limit, err := intFlag(pos, vals, set, "limit", 30, "")
+		if err != nil {
+			return err
+		}
+		params := url.Values{}
+		params.Set("limit", strconv.Itoa(limit))
+		if v := strings.TrimSpace(vals["q"]); v != "" {
+			params.Set("q", v)
+		}
+		if set["pinned"] {
+			params.Set("pinned", "true")
+		}
+		b, _, err := s.api("GET", "/api/v1/board/threads?"+params.Encode(), nil)
+		if err != nil {
+			if statusOf(err) == 403 {
+				return fmt.Errorf("掲示板を読む権限がありません: %v", err)
+			}
+			return err
+		}
+		if wantJSON {
+			return printRawJSON(b)
+		}
+		var out struct {
+			Items []map[string]any `json:"items"`
+		}
+		if json.Unmarshal(b, &out) != nil {
+			return printRawJSON(b)
+		}
+		if len(out.Items) == 0 {
+			fmt.Println("掲示板のスレッドはありません。\n  作成: hubctl board new \"タイトル\" --body \"本文\"")
+			return nil
+		}
+		rows := make([][]string, len(out.Items))
+		for i, it := range out.Items {
+			id, title, creator, state, updated, posts := boardThreadLines(it)
+			rows[i] = []string{id, state, fmt.Sprintf("%d", posts), orDash(creator), updated, truncateWidth(title, 48)}
+		}
+		fmt.Printf("掲示板スレッド — %d 件\n", len(out.Items))
+		printTable([]string{"ID", "状態", "投稿", "作成者", "更新", "タイトル"}, rows)
+		fmt.Println("\n  読む: hubctl board thread <ID>   投稿: hubctl board post <ID> --body \"本文\"")
+		return nil
+
+	case "thread", "show":
+		pos, _, _, err := splitFlags(args[1:])
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
+			return errors.New("使い方: hubctl board thread <スレッドID> [--json]")
+		}
+		id := strings.TrimSpace(pos[0])
+		b, _, err := s.api("GET", "/api/admin/board/threads/"+url.PathEscape(id), nil)
+		if err != nil {
+			if statusOf(err) == 404 {
+				return fmt.Errorf("スレッド %s は見つかりません。\n  次: hubctl board threads で一覧を確認してください", id)
+			}
+			return err
+		}
+		if wantJSON {
+			return printRawJSON(b)
+		}
+		var out struct {
+			Thread map[string]any   `json:"thread"`
+			Posts  []map[string]any `json:"posts"`
+		}
+		if json.Unmarshal(b, &out) != nil {
+			return printRawJSON(b)
+		}
+		_, title, creator, state, updated, _ := boardThreadLines(out.Thread)
+		fmt.Printf("スレッド %s — %s (%s, 作成者 %s, 更新 %s)\n", id, title, state, orDash(creator), updated)
+		fmt.Println(strings.Repeat("─", 60))
+		for _, p := range out.Posts {
+			author := firstNonEmpty(strField(p, "author_name"), strField(p, "author_id"))
+			fmt.Printf("[%s] %s (%s)\n%s\n\n", fmtTime(strField(p, "created_at")), orDash(author), strField(p, "id"), strField(p, "body"))
+		}
+		fmt.Printf("  投稿: hubctl board post %s --body \"本文\"\n", id)
+		return nil
+
+	case "new":
+		pos, vals, _, err := splitFlags(args[1:])
+		if err != nil {
+			return err
+		}
+		if len(pos) < 1 {
+			return errors.New("使い方: hubctl board new \"タイトル\" --body \"本文\" [--notify 名前,名前] [--urgency normal] [--json]")
+		}
+		title := strings.Join(pos, " ")
+		body := vals["body"]
+		if f := vals["body-file"]; f != "" {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				return fmt.Errorf("本文ファイルが読めません: %v", err)
+			}
+			body = string(data)
+		}
+		if strings.TrimSpace(body) == "" {
+			return errors.New("本文がありません。--body \"本文\" か --body-file <ファイル> を指定してください。")
+		}
+		payload := map[string]any{"title": title, "body": body}
+		if v := strings.TrimSpace(vals["urgency"]); v != "" {
+			payload["urgency"] = v
+		} else {
+			payload["urgency"] = "normal"
+		}
+		if n := vals["notify"]; n != "" {
+			ids, err := resolveNotifyList(s, n)
+			if err != nil {
+				return err
+			}
+			payload["notify_targets"] = ids
+		}
+		b, _, err := s.api("POST", "/api/v1/board/threads", payload)
+		if err != nil {
+			return boardError(err)
+		}
+		if wantJSON {
+			return printRawJSON(b)
+		}
+		var out map[string]any
+		_ = json.Unmarshal(b, &out)
+		fmt.Printf("スレッドを作成しました: %s — %s\n  読む: hubctl board thread %s\n", orDash(strField(out, "id")), title, orDash(strField(out, "id")))
+		return nil
+
+	case "post", "reply":
+		pos, vals, _, err := splitFlags(args[1:])
+		if err != nil {
+			return err
+		}
+		if len(pos) < 1 {
+			return errors.New("使い方: hubctl board post <スレッドID> [--body \"本文\" | 本文...] [--reply-to 投稿ID] [--notify 名前] [--urgency normal] [--json]")
+		}
+		tid := strings.TrimSpace(pos[0])
+		body := vals["body"]
+		if f := vals["body-file"]; f != "" {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				return fmt.Errorf("本文ファイルが読めません: %v", err)
+			}
+			body = string(data)
+		}
+		if body == "" && len(pos) > 1 {
+			body = strings.Join(pos[1:], " ")
+		}
+		if strings.TrimSpace(body) == "" {
+			return errors.New("本文がありません。--body \"本文\" を指定してください（例: hubctl board post " + tid + " --body \"了解です\"）")
+		}
+		payload := map[string]any{"body": body}
+		if v := vals["reply-to"]; v != "" {
+			payload["reply_to"] = v
+		}
+		if v := vals["urgency"]; v != "" {
+			payload["urgency"] = v
+		}
+		if n := vals["notify"]; n != "" {
+			ids, err := resolveNotifyList(s, n)
+			if err != nil {
+				return err
+			}
+			payload["notify_targets"] = ids
+		}
+		b, _, err := s.api("POST", "/api/v1/board/threads/"+url.PathEscape(tid)+"/posts", payload)
+		if err != nil {
+			return boardError(err)
+		}
+		if wantJSON {
+			return printRawJSON(b)
+		}
+		var out map[string]any
+		_ = json.Unmarshal(b, &out)
+		fmt.Printf("投稿しました: %s (スレッド %s)\n", orDash(strField(out, "id")), tid)
+		return nil
+
+	case "pin", "lock":
+		field := args[0]
+		jsonKey := "pinned"
+		if field == "lock" {
+			jsonKey = "locked"
+		}
+		pos, _, _, err := splitFlags(args[1:])
+		if err != nil {
+			return err
+		}
+		if len(pos) < 1 {
+			return fmt.Errorf("使い方: hubctl board %s <スレッドID> [on|off] [--json]", field)
+		}
+		tid := pos[0]
+		b, _, err := s.api("GET", "/api/admin/board/threads/"+url.PathEscape(tid), nil)
+		if err != nil {
+			if statusOf(err) == 404 {
+				return fmt.Errorf("スレッド %s は見つかりません。\n  次: hubctl board threads で一覧を確認してください", tid)
+			}
+			return err
+		}
+		var out struct {
+			Thread map[string]any `json:"thread"`
+		}
+		_ = json.Unmarshal(b, &out)
+		cur, _ := out.Thread[jsonKey].(bool)
+		want := !cur
+		if len(pos) > 1 {
+			switch strings.ToLower(pos[1]) {
+			case "on", "true", "1", "yes":
+				want = true
+			case "off", "false", "0", "no":
+				want = false
+			default:
+				return fmt.Errorf("%s は on か off で指定してください（例: hubctl board %s %s on）", pos[1], field, tid)
+			}
+		}
+		upd, _, err := s.api("PUT", "/api/admin/board/threads/"+url.PathEscape(tid), map[string]bool{jsonKey: want})
+		if err != nil {
+			return err
+		}
+		if wantJSON {
+			return printRawJSON(upd)
+		}
+		label := map[string]string{"pin": "固定", "lock": "ロック"}[field]
+		stateText := "解除"
+		if want {
+			stateText = "設定"
+		}
+		fmt.Printf("スレッド %s の%sを%sしました。\n", tid, label, stateText)
+		return nil
+
+	case "delete", "del", "rm":
+		pos, vals, _, err := splitFlags(args[1:])
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
+			return errors.New("使い方: hubctl board delete <スレッドID> [--post <投稿ID>] [--json]")
+		}
+		uri := "/api/admin/board/threads/" + url.PathEscape(pos[0])
+		if pid := vals["post"]; pid != "" {
+			uri = "/api/admin/board/posts/" + url.PathEscape(pid)
+		}
+		b, _, err := s.api("DELETE", uri, nil)
+		if err != nil {
+			if statusOf(err) == 404 {
+				return fmt.Errorf("対象は見つかりません: %v\n  次: hubctl board threads で一覧を確認してください", err)
+			}
+			return err
+		}
+		if wantJSON {
+			if len(b) == 0 {
+				return printRawJSON([]byte(`{"deleted":"` + pos[0] + `"}`))
+			}
+			return printRawJSON(b)
+		}
+		if vals["post"] != "" {
+			fmt.Printf("投稿を削除しました: %s\n", vals["post"])
+		} else {
+			fmt.Printf("スレッドを削除しました: %s\n", pos[0])
+		}
+		return nil
+
+	case "rotate":
+		if len(args) < 2 {
+			return errors.New("使い方: hubctl board rotate <AIのID|名前> [--mail] [--call] [--msg \"...\"] [--json]")
+		}
+		targetQuery := args[1]
+		fs := flag.NewFlagSet("board rotate", flag.ContinueOnError)
+		notifyMail := fs.Bool("mail", false, "新しい board_id をメールで通知")
+		notifyCall := fs.Bool("call", false, "新しい board_id を通話で通知")
+		msg := fs.String("msg", "", "通知メッセージ")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		principals, err := s.listPrincipals()
+		if err != nil {
+			return err
+		}
+		ai, err := resolveAI(principals, targetQuery)
+		if err != nil {
+			return err
+		}
+		body := map[string]any{
+			"notify_mail": *notifyMail,
+			"notify_call": *notifyCall,
+			"message":     *msg,
+		}
+		b, _, err := s.api("POST", "/api/admin/principals/"+url.PathEscape(ai.ID)+"/board/rotate", body)
+		if err != nil {
+			return err
+		}
+		if wantJSON {
+			return printRawJSON(b)
+		}
+		var out struct {
+			BoardID string `json:"board_id"`
+		}
+		_ = json.Unmarshal(b, &out)
+		fmt.Printf("%s の board_id を再発行しました:\n  %s\n", principalLabel(ai), orDash(out.BoardID))
+		return nil
 	}
-	principals, err := s.listPrincipals()
-	if err != nil {
-		return err
+	return errors.New("使い方: hubctl board <threads|thread|new|post|pin|lock|delete|rotate> ...\n  一覧: hubctl board threads")
+}
+
+func boardError(err error) error {
+	if statusOf(err) == 403 {
+		return fmt.Errorf("掲示板へ投稿できません: %v\n  ヒント: ロックされたスレッドには管理者以外は投稿できません。オーナーの権限も確認してください。", err)
 	}
-	ai, err := resolveAI(principals, targetQuery)
-	if err != nil {
-		return err
-	}
-	body := map[string]any{
-		"notify_mail": *notifyMail,
-		"notify_call": *notifyCall,
-		"message":     *msg,
-	}
-	b, _, err := s.api("POST", "/api/admin/principals/"+url.PathEscape(ai.ID)+"/board/rotate", body)
-	if err != nil {
-		return err
-	}
-	if wantJSON {
-		return printRawJSON(b)
-	}
-	var out struct {
-		BoardID string `json:"board_id"`
-	}
-	_ = json.Unmarshal(b, &out)
-	fmt.Printf("%s の board_id を再発行しました:\n  %s\n", principalLabel(ai), orDash(out.BoardID))
-	return nil
+	return err
 }
 
 // ---- device caps ----
@@ -424,47 +744,42 @@ func cliClipboard(s *state, args []string) error {
 
 // ---- mail ----
 
-func splitCSV(v string) []string {
-	var out []string
-	for _, p := range strings.Split(v, ",") {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
 func cliMail(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) == 0 {
 		args = []string{"list"}
 	}
 	switch args[0] {
-	case "list":
-		fs := flag.NewFlagSet("mail list", flag.ContinueOnError)
-		box := fs.String("box", "inbox", "inbox|sent|all")
-		unread := fs.Bool("unread", false, "未読のみ")
-		limit := fs.Int("limit", 30, "取得件数")
-		q := fs.String("q", "", "検索語")
-		if err := fs.Parse(args[1:]); err != nil {
+	case "list", "ls":
+		pos, vals, set, err := splitFlags(args[1:], "unread")
+		if err != nil {
 			return err
 		}
-		params := url.Values{}
-		if *box != "" {
-			params.Set("box", *box)
+		if len(pos) > 0 {
+			return errors.New("使い方: hubctl mail list [--box inbox|sent|others|all|unread] [--unread] [--q 語] [--limit N] [--json]")
 		}
-		if *unread {
-			params.Set("unread_only", "true")
-		}
-		if *limit > 0 {
-			params.Set("limit", strconv.Itoa(*limit))
-		}
-		if *q != "" {
-			params.Set("q", *q)
-		}
-		b, _, err := s.api("GET", "/api/v1/mail?"+params.Encode(), nil)
+		limit, err := intFlag(pos, vals, set, "limit", 30, "")
 		if err != nil {
+			return err
+		}
+		box := strings.TrimSpace(vals["box"])
+		if box == "" {
+			box = "inbox"
+		}
+		if set["unread"] {
+			box = "unread"
+		}
+		params := url.Values{}
+		params.Set("box", box)
+		params.Set("limit", strconv.Itoa(limit))
+		if q := strings.TrimSpace(vals["q"]); q != "" {
+			params.Set("q", q)
+		}
+		b, _, err := s.api("GET", "/api/admin/mail?"+params.Encode(), nil)
+		if err != nil {
+			if statusOf(err) == 400 {
+				return fmt.Errorf("%v\n  --box は inbox|sent|others|all|unread から選んでください", err)
+			}
 			return err
 		}
 		if wantJSON {
@@ -472,85 +787,168 @@ func cliMail(s *state, args []string) error {
 		}
 		var out struct {
 			Items []struct {
-				ID      string `json:"id"`
-				At      string `json:"created_at"`
-				FromID  string `json:"from_id"`
-				Subject string `json:"subject"`
+				ID            string `json:"id"`
+				At            string `json:"created_at"`
+				FromID        string `json:"from_id"`
+				FromName      string `json:"from_name"`
+				Subject       string `json:"subject"`
+				ReadByOwner   bool   `json:"read_by_owner"`
+				ThreadCount   int    `json:"thread_count"`
+				HasAttachemnt bool   `json:"has_attachments"`
 			} `json:"items"`
 		}
-		if err := json.Unmarshal(b, &out); err != nil {
+		if json.Unmarshal(b, &out) != nil {
 			return printRawJSON(b)
 		}
 		if len(out.Items) == 0 {
-			fmt.Println("メールはありません。")
+			fmt.Printf("メールはありません（フォルダ: %s）。\n  --box all で全件、--box sent で送信済みを表示します。\n", box)
 			return nil
 		}
 		rows := make([][]string, len(out.Items))
 		for i, it := range out.Items {
-			rows[i] = []string{it.ID, fmtTime(it.At), orDash(it.FromID), orDash(it.Subject)}
+			mark := " "
+			if !it.ReadByOwner && (box == "inbox" || box == "unread") {
+				mark = "●"
+			}
+			rows[i] = []string{mark, it.ID, fmtTime(it.At), orDash(firstNonEmpty(it.FromName, it.FromID)), truncateWidth(orDash(it.Subject), 50)}
 		}
-		printTable([]string{"ID", "日時", "差出人", "件名"}, rows)
+		fmt.Printf("メール [%s] — %d 件\n", box, len(out.Items))
+		printTable([]string{"", "ID", "日時", "差出人", "件名"}, rows)
+		fmt.Println("\n  読む: hubctl mail get <ID>   送信: hubctl mail send --to 宛先 --subject 件名 --body 本文")
 		return nil
 
-	case "get":
-		if len(args) < 2 {
+	case "get", "read":
+		pos, _, _, err := splitFlags(args[1:])
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
 			return errors.New("使い方: hubctl mail get <メールID> [--json]")
 		}
-		b, _, err := s.api("GET", "/api/v1/mail/"+url.PathEscape(args[1]), nil)
+		b, _, err := s.api("GET", "/api/admin/mail/"+url.PathEscape(pos[0]), nil)
 		if err != nil {
-			return err
-		}
-		return printRawJSON(b)
-
-	case "send":
-		fs := flag.NewFlagSet("mail send", flag.ContinueOnError)
-		to := fs.String("to", "", "宛先 (カンマ区切り)")
-		cc := fs.String("cc", "", "CC (カンマ区切り)")
-		bcc := fs.String("bcc", "", "BCC (カンマ区切り)")
-		notifyCC := fs.Bool("notify-cc", false, "CCにも通知")
-		notifyBCC := fs.Bool("notify-bcc", false, "BCCにも通知")
-		createCall := fs.Bool("call", false, "同時に call を作成")
-		subject := fs.String("subject", "", "件名")
-		bodyText := fs.String("body", "", "本文")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		toList := splitCSV(*to)
-		if len(toList) == 0 {
-			return errors.New("--to を1件以上指定してください")
-		}
-		payload := map[string]any{
-			"to":          toList,
-			"subject":     *subject,
-			"body":        *bodyText,
-			"create_call": *createCall,
-			"notify_cc":   *notifyCC,
-			"notify_bcc":  *notifyBCC,
-		}
-		if c := splitCSV(*cc); len(c) > 0 {
-			payload["cc"] = c
-		}
-		if bc := splitCSV(*bcc); len(bc) > 0 {
-			payload["bcc"] = bc
-		}
-		b, _, err := s.api("POST", "/api/v1/mail", payload)
-		if err != nil {
+			if statusOf(err) == 404 {
+				return fmt.Errorf("メール %s は見つかりません。\n  次: hubctl mail list で一覧を確認してください", pos[0])
+			}
 			return err
 		}
 		if wantJSON {
 			return printRawJSON(b)
 		}
-		fmt.Println("送信しました。")
-		return printRawJSON(b)
-	default:
-		return errors.New("使い方: hubctl mail <list|get|send> ...")
+		var m map[string]any
+		if json.Unmarshal(b, &m) != nil {
+			return printRawJSON(b)
+		}
+		subj := strField(m, "subject")
+		fmt.Printf("件名: %s\n", orDash(subj))
+		fmt.Printf("  差出人: %s\n", orDash(firstNonEmpty(strField(m, "from_name"), strField(m, "from_id"))))
+		if to, ok := m["to_names"].([]any); ok && len(to) > 0 {
+			parts := make([]string, 0, len(to))
+			for _, t := range to {
+				parts = append(parts, fmt.Sprint(t))
+			}
+			fmt.Printf("  宛先  : %s\n", strings.Join(parts, ", "))
+		}
+		fmt.Printf("  日時  : %s   緊急度: %s   スレッド: %s\n", fmtTime(strField(m, "created_at")), orDash(strField(m, "urgency")), orDash(strField(m, "thread_id")))
+		if att, ok := m["attachment_ids"].([]any); ok && len(att) > 0 {
+			parts := make([]string, 0, len(att))
+			for _, a := range att {
+				parts = append(parts, fmt.Sprint(a))
+			}
+			fmt.Printf("  添付  : %s\n", strings.Join(parts, ", "))
+		}
+		fmt.Println(strings.Repeat("─", 60))
+		fmt.Println(strField(m, "body"))
+		return nil
+
+	case "send":
+		if err := cliMailSend(s, args[1:], wantJSON); err != nil {
+			return err
+		}
+		return nil
 	}
+	return errors.New("使い方: hubctl mail <list|get|send> ...\n  一覧: hubctl mail list [--box inbox|sent|others|all|unread] [--unread] [--q 語]\n  詳細: hubctl mail get <ID>\n  送信: hubctl mail send --to 宛先,宛先 --subject 件名 --body 本文 [--cc] [--bcc] [--call]")
+}
+
+func cliMailSend(s *state, args []string, wantJSON bool) error {
+	pos, vals, set, err := splitFlags(args, "notify-cc", "notify-bcc", "call")
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 && vals["body"] == "" {
+		vals["body"] = strings.Join(pos, " ")
+	}
+	toList := splitCSV(vals["to"])
+	if len(toList) == 0 {
+		return errors.New("--to を1件以上指定してください（例: hubctl mail send --to owner --subject \"件名\" --body \"本文\"）")
+	}
+	all, err := s.listPrincipals()
+	if err != nil {
+		return err
+	}
+	resolveList := func(csv string) ([]string, error) {
+		var out []string
+		for _, r := range splitCSV(csv) {
+			p, err := resolvePrincipal(all, r)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, p.ID)
+		}
+		return out, nil
+	}
+	toIDs, err := resolveList(vals["to"])
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"to":          toIDs,
+		"subject":     vals["subject"],
+		"body":        vals["body"],
+		"create_call": set["call"],
+		"notify_cc":   set["notify-cc"],
+		"notify_bcc":  set["notify-bcc"],
+	}
+	if v := vals["cc"]; v != "" {
+		ids, err := resolveList(v)
+		if err != nil {
+			return err
+		}
+		payload["cc"] = ids
+	}
+	if v := vals["bcc"]; v != "" {
+		ids, err := resolveList(v)
+		if err != nil {
+			return err
+		}
+		payload["bcc"] = ids
+	}
+	if v := vals["reply-to"]; v != "" {
+		payload["reply_to"] = v
+	}
+	if v := vals["urgency"]; v != "" {
+		payload["urgency"] = v
+	}
+	b, _, err := s.api("POST", "/api/v1/mail", payload)
+	if err != nil {
+		return err
+	}
+	if wantJSON {
+		return printRawJSON(b)
+	}
+	var out map[string]any
+	_ = json.Unmarshal(b, &out)
+	fmt.Printf("送信しました: %s\n", orDash(strField(out, "id")))
+	return nil
 }
 
 // ---- guides ----
 
 func cliGuides(s *state, args []string) error {
-	wantJSON, _ := extractJSONFlag(args)
+	wantJSON, args := extractJSONFlag(args)
+	if _, _, _, err := splitFlags(args); err != nil {
+		return err
+	}
 	b, _, err := s.api("GET", "/api/v1/guides", nil)
 	if err != nil {
 		return err
@@ -565,24 +963,152 @@ func cliGuides(s *state, args []string) error {
 			Summary string `json:"summary"`
 		} `json:"items"`
 	}
-	if err := json.Unmarshal(b, &out); err != nil {
+	if json.Unmarshal(b, &out) != nil {
 		return printRawJSON(b)
 	}
 	rows := make([][]string, len(out.Items))
 	for i, g := range out.Items {
-		rows[i] = []string{g.ID, g.Title, g.Summary}
+		rows[i] = []string{g.ID, g.Title, truncateWidth(g.Summary, 44)}
 	}
 	printTable([]string{"ID", "タイトル", "概要"}, rows)
+	fmt.Println("\n  読む: hubctl guide <ID>   変更提案: hubctl guide proposals [--status pending]")
 	return nil
 }
 
 func cliGuide(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) < 1 {
-		return errors.New("使い方: hubctl guide <ID> [--json]")
+		return errors.New("使い方:\n  hubctl guide <ID>                       ガイド本文を表示\n  hubctl guide proposals [--status pending] [--guide ID]\n  hubctl guide proposal <提案ID>\n  hubctl guide approve <提案ID> [--reason 理由]\n  hubctl guide reject <提案ID> [--reason 理由]")
 	}
-	b, _, err := s.api("GET", "/api/v1/guides/"+url.PathEscape(args[0]), nil)
+	switch args[0] {
+	case "proposals", "proposal-list":
+		pos, vals, _, err := splitFlags(args[1:], "json")
+		if err != nil {
+			return err
+		}
+		if len(pos) > 0 {
+			return errors.New("使い方: hubctl guide proposals [--status pending|approved|rejected|withdrawn|all] [--guide ガイドID] [--json]")
+		}
+		params := url.Values{}
+		if v := vals["status"]; v != "" && v != "all" {
+			params.Set("status", v)
+		}
+		if v := vals["guide"]; v != "" {
+			params.Set("guide_id", v)
+		}
+		b, _, err := s.api("GET", "/api/v1/guides/proposals?"+params.Encode(), nil)
+		if err != nil {
+			return err
+		}
+		if wantJSON {
+			return printRawJSON(b)
+		}
+		var out struct {
+			Items []map[string]any `json:"items"`
+		}
+		if json.Unmarshal(b, &out) != nil {
+			return printRawJSON(b)
+		}
+		if len(out.Items) == 0 {
+			fmt.Println("ガイドの変更提案はありません。")
+			return nil
+		}
+		rows := make([][]string, len(out.Items))
+		for i, p := range out.Items {
+			rows[i] = []string{strField(p, "id"), orDash(strField(p, "action")), orDash(strField(p, "status")), orDash(strField(p, "guide_id")), orDash(firstNonEmpty(strField(p, "author_name"), strField(p, "author_id"))), truncateWidth(orDash(strField(p, "title")), 36)}
+		}
+		printTable([]string{"提案ID", "種類", "状態", "ガイド", "提案者", "タイトル"}, rows)
+		fmt.Println("\n  詳細: hubctl guide proposal <提案ID>   承認/拒否: hubctl guide approve|reject <提案ID> [--reason 理由]")
+		return nil
+
+	case "proposal":
+		pos, _, _, err := splitFlags(args[1:])
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
+			return errors.New("使い方: hubctl guide proposal <提案ID> [--json]")
+		}
+		id := pos[0]
+		b, _, err := s.api("GET", "/api/v1/guides/proposals/"+url.PathEscape(id), nil)
+		if err != nil {
+			if statusOf(err) == 404 {
+				return fmt.Errorf("提案 %s は見つかりません。\n  次: hubctl guide proposals で一覧を確認してください", id)
+			}
+			return err
+		}
+		if wantJSON {
+			return printRawJSON(b)
+		}
+		var p map[string]any
+		if json.Unmarshal(b, &p) != nil {
+			return printRawJSON(b)
+		}
+		fmt.Printf("提案 %s — %s / %s (ガイド %s)\n", id, orDash(strField(p, "action")), orDash(strField(p, "status")), orDash(strField(p, "guide_id")))
+		fmt.Printf("  タイトル: %s\n", orDash(strField(p, "title")))
+		fmt.Printf("  提案者  : %s   基準版: %d\n", orDash(firstNonEmpty(strField(p, "author_name"), strField(p, "author_id"))), intField(p, "base_version"))
+		if note := strField(p, "note"); note != "" {
+			fmt.Printf("  メモ    : %s\n", note)
+		}
+		if stale, _ := p["base_version_stale"].(bool); stale {
+			fmt.Println("  ⚠ 基準版が最新ではありません（承認すると最新版に適用されます）")
+		}
+		fmt.Printf("  概要    : %s\n", orDash(strField(p, "summary")))
+		fmt.Println(strings.Repeat("─", 60))
+		fmt.Println(strField(p, "body"))
+		if cur, ok := p["current_guide"].(map[string]any); ok && cur != nil {
+			fmt.Println(strings.Repeat("─", 60))
+			fmt.Println("現在の本文:")
+			fmt.Println(strField(cur, "body"))
+		}
+		if s := strField(p, "status"); s == "pending" {
+			fmt.Printf("\n  承認: hubctl guide approve %s   拒否: hubctl guide reject %s --reason \"理由\"\n", id, id)
+		}
+		return nil
+
+	case "approve", "reject":
+		decision := args[0]
+		pos, vals, _, err := splitFlags(args[1:])
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 {
+			return fmt.Errorf("使い方: hubctl guide %s <提案ID> [--reason 理由] [--json]", decision)
+		}
+		id := pos[0]
+		body := map[string]string{"decision": decision}
+		if r := vals["reason"]; r != "" {
+			body["reason"] = r
+		}
+		b, _, err := s.api("POST", "/api/admin/guides/proposals/"+url.PathEscape(id)+"/decision", body)
+		if err != nil {
+			if statusOf(err) == 409 {
+				return fmt.Errorf("提案 %s はすでに処理済みです。\n  次: hubctl guide proposal %s で状態を確認してください", id, id)
+			}
+			if statusOf(err) == 404 {
+				return fmt.Errorf("提案 %s は見つかりません。\n  次: hubctl guide proposals で一覧を確認してください", id)
+			}
+			return err
+		}
+		if wantJSON {
+			return printRawJSON(b)
+		}
+		var out map[string]any
+		_ = json.Unmarshal(b, &out)
+		if decision == "approve" {
+			fmt.Printf("提案 %s を承認しました (ガイド %s v%d)。\n", id, orDash(strField(out, "guide_id")), intField(out, "applied_version"))
+		} else {
+			fmt.Printf("提案 %s を拒否しました。\n", id)
+		}
+		return nil
+	}
+
+	id := args[0]
+	b, _, err := s.api("GET", "/api/v1/guides/"+url.PathEscape(id), nil)
 	if err != nil {
+		if statusOf(err) == 404 {
+			return fmt.Errorf("ガイド %s は見つかりません。\n  次: hubctl guides で一覧を確認してください", id)
+		}
 		return err
 	}
 	if wantJSON {
@@ -592,12 +1118,20 @@ func cliGuide(s *state, args []string) error {
 		ID      string `json:"id"`
 		Title   string `json:"title"`
 		Body    string `json:"body"`
+		Version int    `json:"version"`
 	}
-	if err := json.Unmarshal(b, &out); err == nil && out.Body != "" {
-		fmt.Printf("# %s (%s)\n\n%s\n", out.Title, out.ID, out.Body)
+	if json.Unmarshal(b, &out); err == nil && out.Body != "" {
+		fmt.Printf("# %s (%s v%d)\n\n%s\n", out.Title, out.ID, out.Version, out.Body)
 		return nil
 	}
 	return printRawJSON(b)
+}
+
+func intField(m map[string]any, k string) int {
+	if v, ok := m[k].(float64); ok {
+		return int(v)
+	}
+	return 0
 }
 
 // ---- self-update ----

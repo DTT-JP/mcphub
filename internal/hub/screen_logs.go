@@ -141,6 +141,20 @@ func (h *Hub) recordScreenActionLog(s *session, deviceID, windowID, captureID, a
 	h.recordScreenActionLogDetail(s, deviceID, windowID, captureID, action, "", nil)
 }
 
+// recordCommandLog はコマンド実行を PC 操作ログ (screen_logs) に action='command' として記録する (#25)。
+// job_id と detail (command / cwd / elevated) を残し、統合監査ログ GET /api/admin/logs の source="op" に出る。
+func (h *Hub) recordCommandLog(s *session, deviceID, jobID, command, cwd string, elevated bool) {
+	b, err := json.Marshal(map[string]any{"command": command, "cwd": cwd, "elevated": elevated})
+	if err != nil {
+		return
+	}
+	id := randString(14)
+	if _, err := h.db.Exec(`INSERT INTO screen_logs(id,at,actor_id,actor_kind,device_id,action,job_id,detail) VALUES(?,?,?,?,?,?,?,?)`,
+		id, h.now().Unix(), s.ID, s.Kind, deviceID, "command", jobID, string(b)); err == nil {
+		h.publishScreenLog(id)
+	}
+}
+
 func (h *Hub) publishScreenLog(id string) {
 	if item := h.screenLogItemByID(id); item != nil {
 		h.publishTypedEvent("screen_log", item)

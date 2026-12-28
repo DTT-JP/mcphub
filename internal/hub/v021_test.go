@@ -500,11 +500,25 @@ func TestV021ApprovalEnrichmentAndFileJob(t *testing.T) {
 	}
 
 	// 画面操作ログ: actor_name/device_name/action_detail/payload_summary/job_id
+	// v0.2.2 #25: コマンド実行も screen_logs (action='command') に記録されるため、
+	// この AI の行はコマンドログ + 画面入力ログの2件になる。
 	logs := e.want(200, "GET", "/api/admin/screen/logs?actor_id="+ai.ID, e.admin, "")["items"].([]any)
-	if len(logs) != 1 {
-		t.Fatalf("expected 1 screen action log, got %d", len(logs))
+	if len(logs) != 2 {
+		t.Fatalf("expected 2 screen logs (command + click), got %d", len(logs))
 	}
-	sl := logs[0].(map[string]any)
+	var sl map[string]any
+	hasCommand := false
+	for _, raw := range logs {
+		m := raw.(map[string]any)
+		if m["action"] == "command" {
+			hasCommand = true
+			continue
+		}
+		sl = m
+	}
+	if !hasCommand || sl == nil {
+		t.Fatalf("expected command and click screen logs, got %v", logs)
+	}
 	if sl["actor_name"] != "appr-ai" || sl["device_name"] != "win" || sl["action"] != "click" {
 		t.Fatalf("screen log enrichment: %v", sl)
 	}
