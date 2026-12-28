@@ -37,8 +37,8 @@ var settingsMeta = map[string]settingMeta{
 		Category:    "auth",
 	},
 	"bootstrap_code_sec": {
-		Title:       "初回登録コード有効期間（非推奨）",
-		Description: "初期クライアント登録用ブートストラップコードの有効秒数（pairing への移行推奨のため非推奨）。",
+		Title:       "旧ブートストラップコード有効期間（廃止・非推奨）",
+		Description: "廃止された旧ブートストラップ登録のコード有効秒数（スキーマ互換のため残した非推奨キー。現在は使用されません）。",
 		Unit:        "秒",
 		Category:    "auth",
 		Deprecated:  true,

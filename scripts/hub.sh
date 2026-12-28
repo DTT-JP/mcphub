@@ -1270,7 +1270,7 @@ run_menu() {
     echo "    hubctl approve <コード>        # 新規PCのペアリング承認"
     echo "    hubctl clients                 # 登録済みクライアント一覧"
     echo "    sudo -u $SERVICE_USER mcphub -config $CONF_FILE recover"
-    echo "      ※注意: recover は全クライアント・全端末・全セッションを無効化し登録コードを再発行します"
+    echo "      ※注意: recover は全クライアント・全端末・全セッションを無効化します (再登録は端末の登録 → mcphub pair XXXX-XXXX)"
     local choice=""
     if ! read -r -u "${TTY_FD:-0}" -p "番号 [0-9] (q で終了): " choice; then
       echo

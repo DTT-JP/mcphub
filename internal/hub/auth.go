@@ -272,60 +272,6 @@ func (k clientKeys) valid(r *http.Request, body []byte) bool {
 		signatureOK(r, "user", k.UserKey, RegisterChallenge, body)
 }
 
-func (h *Hub) addClient(owner, name string, k clientKeys) (string, error) {
-	id := randString(12)
-	_, err := h.db.Exec(`INSERT INTO clients(id,principal_id,name,client_key,user_key,created_at) VALUES(?,?,?,?,?,?)`,
-		id, owner, name, k.ClientKey, k.UserKey, h.now().Unix())
-	return id, err
-}
-
-// bootstrap は最初のクライアントを登録する。コードはサーバー上でしか出せない。
-func (h *Hub) bootstrap(r *http.Request, _ *session) (int, any, *apiError) {
-	body, e := readBody(r)
-	if e != nil {
-		return 0, nil, e
-	}
-	var in struct {
-		Code, Name string
-		clientKeys
-	}
-	if e := decode(r, &in); e != nil {
-		return 0, nil, e
-	}
-	if in.Name == "" || !in.valid(r, body) {
-		return 0, nil, errBad
-	}
-	// 条件付きUPDATEなので、同時に来ても成功は1件
-	res, err := h.db.Exec(`UPDATE codes SET used_at=? WHERE type='bootstrap' AND hash=? AND used_at IS NULL
-		AND expires_at>? AND NOT EXISTS(SELECT 1 FROM clients WHERE revoked_at IS NULL)`,
-		h.now().Unix(), hashToken(in.Code), h.now().Unix())
-	if err != nil {
-		return 0, nil, errInternal
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		h.audit("", "auth.bootstrap", "", false, "")
-		return 0, nil, errForbid
-	}
-	var owner string
-	if h.db.QueryRow(`SELECT id FROM principals WHERE kind='admin'`).Scan(&owner) != nil {
-		owner = randString(12)
-		if _, err := h.db.Exec(`INSERT INTO principals(id,name,kind,created_at) VALUES(?,'owner','admin',?)`,
-			owner, h.now().Unix()); err != nil {
-			return 0, nil, errInternal
-		}
-	}
-	// 新規作成した Owner にもグローバル allow グラントを強制初期付与する (#20)
-	if err := h.ensureAdminGrants(); err != nil {
-		return 0, nil, errInternal
-	}
-	id, err := h.addClient(owner, in.Name, in.clientKeys)
-	if err != nil {
-		return 0, nil, errInternal
-	}
-	h.audit(owner, "auth.bootstrap", id, true, "")
-	return 201, map[string]any{"client_id": id}, nil
-}
-
 func (h *Hub) listClients(_ *http.Request, s *session) (int, any, *apiError) {
 	rows, err := h.db.Query(`SELECT id,name,created_at FROM clients WHERE revoked_at IS NULL ORDER BY rowid`)
 	if err != nil {

@@ -11,6 +11,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
 	"golang.org/x/term"
+
+	"mcphub/internal/hub"
 )
 
 // ---- 画面の種類 ----
@@ -619,10 +621,15 @@ func (m *tuiModel) runPrompt(p *promptState, value string) tea.Cmd {
 			m.setErr(errors.New("コードを入力してください"))
 			return nil
 		}
-		code := strings.ToUpper(value)
+		normalized, ok := hub.NormalizePairingCode(value)
+		if !ok {
+			m.setErr(errors.New("ペアリングコードは英数字8文字で入力してください（例: ABCD-2345）"))
+			return nil
+		}
+		code := hub.FormatPairingCode(normalized)
 		m.loading = true
 		return func() tea.Msg {
-			err := st.approvePairing(code)
+			err := st.approvePairing(normalized)
 			if statusOf(err) == 404 {
 				err = fmt.Errorf("コード %s は見つかりません（期限切れか入力ミスの可能性があります）", code)
 			}
@@ -856,7 +863,7 @@ func (m *tuiModel) keyDevices(k string) (tea.Model, tea.Cmd) {
 	devs := filterKind(m.principals, "device")
 	switch k {
 	case "a":
-		m.prompt = &promptState{title: "ペアリングコードを承認", hint: "PC のインストーラーに表示された 8 文字のコード:", action: "pairing.approve"}
+		m.prompt = &promptState{title: "ペアリングコードを承認", hint: "端末に表示された英数字 8 文字のコード (XXXX-XXXX でも可):", action: "pairing.approve"}
 		return m, nil
 	}
 	if len(devs) == 0 {

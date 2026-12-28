@@ -50,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh |
 
 ## 構成
 - `cmd/mcphub` … Hub 本体(Linux/amd64、CGO 不要、SQLite は modernc.org/sqlite)
-- `cmd/hubctl` … 持ち主用ツール（1つに統合: 対話画面TUI・日本語ヘルプ `hubctl help`・非対話サブコマンド `status` / `approve` / `devices` / `device disable|enable|rm` / `ai add|token|rm` / `grants` / `grant` / `approvals` / `allow` / `deny` / `audit` / `stops` / `stop` / `resume` / `clients` / `client rm` と、従来の `register` / `pair` / `upload` / `download` / `push` / `pull` / 任意の METHOD 呼び出し）
+- `cmd/hubctl` … 持ち主用ツール（1つに統合: 対話画面TUI・日本語ヘルプ `hubctl help`・非対話サブコマンド `status` / `approve` / `devices` / `device disable|enable|rm` / `ai add|token|rm` / `grants` / `grant` / `approvals` / `allow` / `deny` / `audit` / `stops` / `stop` / `resume` / `clients` / `client rm` と、端末登録の `pair`（旧 `register` は非推奨別名） / `upload` / `download` / `push` / `pull` / 任意の METHOD 呼び出し）
 - `cmd/mcphub-agent` … Windows エージェント(windows/amd64。OS 固有部分は `*_windows.go`、共通ロジックは Linux でもテスト)
 - `internal/hub` … Hub の実装(認証・権限・呼び出し・メール・共有ファイル・承認・ジョブ・MCP・OAuth/CIMD・購読)
 - `deploy/` … systemd / Windows の install.ps1・uninstall.ps1・pair.ps1・Inno Setup (mcphub-agent.iss)
@@ -79,12 +79,12 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-H=windowsg
   - スクリーンショットの画素取得を修正 (トップダウン 32bit の DIB セクションで複写、`SRCCOPY | CAPTUREBLT`、PrintWindow が失敗または真っ黒な GPU 描画ウィンドウ (Edge/Chrome/Electron) はデスクトップ DC から BitBlt にフォールバック、エラーに原因を表示)
   - `mcphub-agent.exe` を `-H=windowsgui` でビルドし、ネイティブ Win32 の **ペアリング画面** (`-pair`、8 文字コードを大きく表示・コピーボタン・承認待ち自動更新・承認後に常駐を自動起動) と**状態ウィンドウ** (トレイ左クリック/右クリック「状態を開く」、稼働中/一時停止中/切断・再接続中、Hub URL・PC名・版・最終通信、一時停止/再開・更新を確認・ログを開く・終了。×で閉じても常駐は続く) を追加
   - 多サイズのオリジナルアイコン (16/32/48/64/128/256px × online/paused/offline の 3 色) を作成し、トレイアイコンが状態で自動的に切り替わる。`mcphub-agent-setup.exe` にも `SetupIconFile` を設定し、インストール後のペアリングはコンソールを使わず直接ネイティブ画面を起動
-  - `hub.sh`: メニュー入力の空白/CR を無視し `q`/`Q`/`exit` でも終了。`bootstrap` の終了コードを正しく見て、失敗時の時刻付きログ行を登録コードとして表示しない (2台目以降はペアリング+`hubctl approve` の案内を表示)
+  - `hub.sh`: メニュー入力の空白/CR を無視し `q`/`Q`/`exit` でも終了。旧 `bootstrap` は廃止として終了コード 1 で断り、英数字 8 文字コード (`hubctl pair` → サーバーで `mcphub pair`) の登録手順を案内
 - **hubctl v0.1.4: TUI＋非対話CLI＋日本語ヘルプ**（1つのバイナリに統合）
   - 端末で引数なしの `hubctl` で対話画面（TUI）が開く: 概要 / PC / AI / 権限（チェックボックス＋プリセット、ETag自動）/ 承認待ち / 端末 / 緊急停止 / 監査ログの8タブ、`?` で日本語ヘルプ、抹消・無効化・削除・否認・緊急停止は `y/n` 確認
   - 非対話コマンド: `hubctl status` / `approve <コード>` / `devices` / `device disable|enable|rm <ID|名前>` / `ai` / `ai add|token|rm` / `grants` / `grant <ID|名前> <プリセット|権限,...> [--replace]`（ETag自動で If-Match）/ `approvals` / `allow|deny <ID>` / `audit [件数]` / `stops` / `stop` / `resume` / `clients` / `client rm` / `help` / `version`
   - 名前か ID のどちらでも指定可（同名が複数なら候補 ID を表示）。権限プリセット: `pc-view` / `pc-full` / `files` / `mail` / `none` / `all`
-  - 既存の生 API 呼び出し（`hubctl GET|POST|PUT|DELETE|PATCH /api/... [JSON] [If-Match]`）と `register` / `pair` / `upload` / `download` / `push` / `pull` は従来どおり
+  - 既存の生 API 呼び出し（`hubctl GET|POST|PUT|DELETE|PATCH /api/... [JSON] [If-Match]`）と `upload` / `download` / `push` / `pull` は従来どおり（`pair` は英数字 8 文字コードの登録、`register` は `pair` の非推奨別名）
 - **端末の完全抹消 API**: `DELETE /api/admin/principals/{id}`（トークン・権限・表札・ペアリング情報もまとめて削除。管理者は 403。履歴の監査/メール/呼び出し/ジョブは残す）。`hubctl device rm` / `hubctl ai rm` と TUI の `x`/`Delete` から使えます
 - **`mcphub-agent-setup.exe` のメンテナンス画面**: すでにインストール済みの PC で起動すると「更新 / 修復（おすすめ）」「設定を変更（再構成 / 再ペアリング）」「アンインストール」を選べます。更新は既存のインストール先と config.json・token.dat・ACL を残したまま入れ替え、タスクを再起動します（新しい PC では従来どおりの新規インストール）
 - Hub の管理ツールを `scripts/hub.sh` 1本に統合（未導入ならインストール／導入済みなら安全な番号メニュー。SHA-256 照合・バックアップ・自動ロールバック付き）。旧 `hub-install.sh`・`hub-update.sh`・`hub-uninstall.sh` は互換ラッパー
