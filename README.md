@@ -6,23 +6,28 @@ MCP Hub(サーバー) + hubctl(操作クライアント) + Windows エージェ�
 
 ビルドは GitHub Actions がすべて行い、Release に一式を添付します → https://github.com/DTT-JP/mcphub/releases/latest
 
-**① Hub (サーバー / VPS)** — **1行だけ**。未導入ならインストール、導入済みなら自動でメニュー［更新・設定・状態・登録コード・削除］が出ます！:
+**① Hub (サーバー / VPS)** — root で実行します。ふだんは単体スクリプト `install.sh` / `update.sh` / `remove.sh` を使います:
+
+```bash
+# 新規インストール (未導入のときだけ。導入済みなら何も書き換えず update.sh / remove.sh を案内)
+curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/install.sh | sudo bash
+# 更新
+curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/update.sh | sudo bash
+# 削除 (設定とデータも消すなら --purge)
+curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/remove.sh | sudo bash
+```
+
+- 未導入なら `install.sh`、導入済みなら `update.sh` / `remove.sh` です。導入済みで `install.sh` を実行しても何も書き換えず、「更新は `sudo bash update.sh`、削除は `sudo bash remove.sh`」と案内して終わります (上書き再インストールは `install.sh --force`)。
+- `update.sh` は両バイナリ (mcphub / hubctl) の取得 → SHA-256 検証 → バックアップ → 置換 → ユニット再生成 → `systemctl restart mcphub` → 起動確認 (失敗時は自動で元に戻す) → VERSION 更新。`update --check` で確認だけ、`--version v0.1.3` (または `--version 0.1.3`) で版指定、`--force` で同じ版の入れ直し。未導入なら「導入は `sudo bash install.sh` です。」で exit 1。
+- `remove.sh` はサービス停止・無効化、ユニットとバイナリを削除。既定では設定 (`/etc/mcphub`) とデータ置き場を残し (消すか確認します)、`--purge` で両方と `mcphub` ユーザーも削除。未導入なら何も変更せず exit 0。
+- 壊れたときの緊急修復は `hub.sh` のレスキューメニューです (導入済みなら自動でメニュー: `1` 状態診断 / `2` サービス再起動 / `3` バイナリ再配置 / `4` 権限・所有者の修復 / `5` 設定の作り直し / `6` systemd ユニット再生成 / `7` インストール / `8` 最新へ更新 / `9` アンインストール / `0`・`q` 終了)。直接コマンドも指定できます: `… | sudo bash -s -- status` / `configure` / `update` / `remove` / `install`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh | sudo bash
 ```
 
-- これ1本で OK。インストール・更新・設定変更・状態・登録コード・アンインストールは全部 `scripts/hub.sh` の中です。
-- すでに導入済みのときに間違えて `install` を付けても、設定やデータは上書きしません（メニューが出ます）。
-  上書き再インストールは `… install --force`。
-- メニュー: `1` 最新版へアップデート（バックアップ＋自動ロールバック付き）/ `2` 設定を変更（URL・待受・Geminiキー等）/
-  `3` 状態・設定を確認（キーは非表示）/ `4` クライアント登録コードを発行（bootstrap）/
-  `5` アンインストール（設定・データを残す／完全削除も確認）/ `0` 何もしない。
-- 直接コマンドを指定するとき（同じ1行の末尾に付ける）: `… | sudo bash -s -- update`（別名 `upgrade`）/
-  `configure` / `status` / `bootstrap` / `uninstall`（設定とデータも消すなら `uninstall --purge`）。
-  `update --check` で確認だけ、`update --version v0.1.3` で版指定、`update --force` で同じ版の入れ直し。
-- 表示された登録コードで、自分のPCから `hubctl register https://hub.example.com <登録コード> my-pc`。
-- 旧 `hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh` は互換用ラッパーとして残しています（中身は `hub.sh` へ取り次ぐだけ）。
+- インストール完了メッセージに、端末を英数字 8 文字コードで登録する手順を表示します (端末の WebUI の「登録」か `hubctl pair <URL> <名前>` でコードを表示 → サーバーで `sudo -u mcphub mcphub -config /etc/mcphub/hub.toml pair XXXX-XXXX`)。
+- 旧 `hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh` は `install.sh` / `update.sh` / `remove.sh` へ取り次ぐ互換用ラッパーとして残しています。
 
 **② Windows エージェント (PC)** — Release の **`mcphub-agent-setup.exe`** をダウンロードしてダブルクリックするだけ:
 
@@ -49,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh |
 - `cmd/mcphub-agent` … Windows エージェント(windows/amd64。OS 固有部分は `*_windows.go`、共通ロジックは Linux でもテスト)
 - `internal/hub` … Hub の実装(認証・権限・呼び出し・メール・共有ファイル・承認・ジョブ・MCP・OAuth/CIMD・購読)
 - `deploy/` … systemd / Windows の install.ps1・uninstall.ps1・pair.ps1・Inno Setup (mcphub-agent.iss)
-- `scripts/` … Hub の管理ツール `hub.sh`（インストール・更新・設定・状態・登録コード・アンインストールの全部入り）＋ 旧 `hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh`（互換用ラッパー）
+- `scripts/` … 単体ライフサイクルスクリプト `install.sh` / `update.sh` / `remove.sh` ＋ 緊急修復・レスキューメニューの `hub.sh`（install/update/remove/configure/status の共通関数もここ）＋ 旧 `hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh`（新しいスクリプトへ取り次ぐ互換用ラッパー）
 - `dist/` … ビルド済みバイナリと SHA256SUMS.txt
 - `.github/workflows/ci.yml` … テスト → 4バイナリのビルド → `mcphub-agent-setup.exe` を windows-latest でビルド → v* タグで Release 公開
 

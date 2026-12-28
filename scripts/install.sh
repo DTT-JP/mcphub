@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# =============================================================================
+# MCP Hub インストールスクリプト (Linux / Ubuntu などの VPS) — root 必須
+#
+# 使い方:
+#   sudo bash install.sh
+#   curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/install.sh | sudo bash
+#
+# まだ入っていないサーバーに MCP Hub を入れて起動します (未導入→導入)。
+# すでに入っているときは何も書き換えず、「MCP Hub はもう入っています。
+# 更新は `sudo bash update.sh`、削除は `sudo bash remove.sh` です。」
+# と案内して exit 1 で終わります (--force を明示したときだけ上書き)。
+#
+# 主なオプション (詳しくは hub.sh --help):
+#   --version vX.Y.Z    使うリリースを指定 (既定: latest / v は省略可)
+#   --repo owner/name   リポジトリを指定 (既定: DTT-JP/mcphub)
+#   --force             導入済みでも上書き再インストール
+#   --non-interactive   質問せず環境変数と既定値で進める
+#   -y, --yes           確認を省く
+#
+# 中身の処理は hub.sh の共通関数 (install) に集約されています。
+# =============================================================================
+set -euo pipefail
+
+MODE="install"
+REPO="${MCPHUB_REPO:-DTT-JP/mcphub}"
+
+# --repo owner/name が渡されていれば hub.sh の取得先にも使う
+want_repo=0
+for a in "$@"; do
+  if [[ "$want_repo" -eq 1 ]]; then
+    REPO="$a"
+    want_repo=0
+    continue
+  fi
+  case "$a" in
+    --repo)   want_repo=1 ;;
+    --repo=*) REPO="${a#*=}" ;;
+  esac
+done
+
+if [[ ! "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  echo "無効な MCPHUB_REPO です: $REPO" >&2
+  exit 1
+fi
+
+self="${BASH_SOURCE[0]:-}"
+dir=""
+if [[ -n "$self" && "$self" != "bash" && -f "$self" ]]; then
+  dir="$(cd "$(dirname "$self")" && pwd)"
+fi
+
+# 同じ場所に hub.sh があればそれを使う (リポジトリやリリース一式を展開したとき)
+if [[ -n "$dir" && -f "$dir/hub.sh" ]]; then
+  exec bash "$dir/hub.sh" "$MODE" "$@"
+fi
+
+# 無ければリポジトリの hub.sh を取ってきて実行する (実装は hub.sh に集約)
+HUB_URL="https://raw.githubusercontent.com/$REPO/main/scripts/hub.sh"
+tmp="$(mktemp)"
+cleanup() { rm -f "$tmp"; }
+trap cleanup EXIT
+curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 "$HUB_URL" -o "$tmp"
+bash "$tmp" "$MODE" "$@"

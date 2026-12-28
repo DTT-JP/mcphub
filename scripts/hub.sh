@@ -1,28 +1,33 @@
 #!/usr/bin/env bash
 # =============================================================================
-# MCP Hub 管理ツール (Linux / Ubuntu などの VPS) — これ1本でOK
+# MCP Hub 緊急修復・レスキューツール (Linux / Ubuntu などの VPS)
+#
+# ふだんの導入・更新・削除は単体スクリプトを使ってください:
+#   sudo bash install.sh   # 新規インストール (未導入のときだけ)
+#   sudo bash update.sh    # 更新
+#   sudo bash remove.sh    # 削除
+#
+# この hub.sh は、mcphub / hubctl が壊れたときや設定・権限・ユニットを直したいときの
+# 便利メニューです (状態診断 / サービス再起動 / バイナリ再配置 / 権限・所有者修復 /
+# 設定作り直し / ユニット再生成 / インストール / 更新 / アンインストール)。
 #
 # 使い方:
 #   curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh | sudo bash
-#     → 未導入ならインストール / 導入済みなら自動でメニュー [更新・設定・状態・登録コード・削除] が出ます。
-#       (導入済みのときに install を付けても、設定やデータは上書きしません)
-#
-#   sudo bash hub.sh install       # インストール (未導入で無指定ならこれ)
-#   sudo bash hub.sh update        # 最新リリース(または --version の版)へ更新 (別名: upgrade)
-#   sudo bash hub.sh configure     # URL・待受・データ置き場・Gemini キーの変更
-#   sudo bash hub.sh status        # 状態・設定の表示 (キーは非表示)
-#   sudo bash hub.sh bootstrap     # 最初のクライアント登録コードを発行
-#   sudo bash hub.sh uninstall     # アンインストール (--purge で設定とデータも消す)
+#     → 未導入ならインストール / 導入済みなら緊急修復・レスキューメニューが出ます。
+#   sudo bash hub.sh              # メニュー (未導入ならインストール)
+#   sudo bash hub.sh install      # インストール (install.sh と同じ)
+#   sudo bash hub.sh update       # 更新 (update.sh と同じ。別名: upgrade)
+#   sudo bash hub.sh remove       # 削除 (remove.sh と同じ。別名: uninstall)
+#   sudo bash hub.sh configure    # URL・待受・データ置き場・Gemini キーの変更
+#   sudo bash hub.sh status       # 状態・設定の表示 (root 不要・キーは非表示)
 #
 # 主なオプション:
-#   --version vX.Y.Z    使うリリースを指定 (既定: latest)
+#   --version vX.Y.Z    使うリリースを指定 (既定: latest / v は省略可)
 #   --repo owner/name   リポジトリを指定 (既定: DTT-JP/mcphub)
 #   --check             update の確認だけして終わる
 #   --force             update: 同じ版でも入れ直す / install: 導入済みでも上書き再インストール
 #   --non-interactive   質問せず、環境変数と既定値で進める
-#   --bootstrap         インストール後に登録コードまで発行する
-#   --no-bootstrap      インストール後に登録コードを発行しない
-#   --purge             uninstall で /etc/mcphub・データ・mcphub ユーザーも消す
+#   --purge             remove/uninstall で /etc/mcphub・データ・mcphub ユーザーも消す
 #   -y, --yes           確認を省く
 #
 # 非対話 (--non-interactive) で使う環境変数:
@@ -37,7 +42,6 @@ VERSION="${MCPHUB_VERSION:-latest}"
 MODE=""
 NON_INTERACTIVE=0
 INTERACTIVE=1
-DO_BOOTSTRAP="ask"   # ask | yes | no
 PURGE=0
 ASSUME_YES=0
 FORCE=0
@@ -86,31 +90,36 @@ trap cleanup EXIT
 
 usage() {
   cat <<'USAGE'
-MCP Hub 管理ツール (Linux) — インストールも更新も設定変更もこの1本でOK
+MCP Hub 緊急修復・レスキューツール (Linux)
+ふだんの導入・更新・削除は install.sh / update.sh / remove.sh を使ってください。
+この hub.sh は、壊れたときの修復や設定・権限・ユニットの直しに使う便利メニューです。
 
 使い方:
   curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh | sudo bash
-    → 未導入ならインストール / 導入済みならメニューが出ます (設定やデータは上書きしません)
+    → 未導入ならインストール / 導入済みなら緊急修復・レスキューメニューが出ます
   sudo bash hub.sh [コマンド] [オプション]
 
 コマンド:
-  install       Hub をインストールして起動する (未導入で無指定ならこれ)
-  update        最新リリース(または --version の版)に更新して再起動 (別名: upgrade)
+  (なし)        未導入ならインストール / 導入済みなら緊急修復・レスキューメニュー
+  install       Hub をインストールして起動する (install.sh と同じ)
+  update        最新リリース(または --version の版)に更新して再起動 (update.sh と同じ、別名: upgrade)
+  remove        停止・サービス削除・バイナリ削除 (remove.sh と同じ、別名: uninstall)
   configure     URL・待受・データ置き場・Gemini API キーを変更して再起動
-  status        サービスの状態・設定の要約(キーは非表示)・待受ポートを表示
-  bootstrap     最初のクライアント登録用コードを発行
-  uninstall     停止・サービス削除・バイナリ削除 (設定とデータは残す)
+  status        サービスの状態・設定の要約(キーは非表示)・待受ポートを表示 (root 不要)
   help, -h      このヘルプ
 
+メニュー (導入済みで無指定のとき):
+  1) 状態診断  2) サービス再起動  3) バイナリ再配置  4) 権限・所有者の修復
+  5) 設定の作り直し  6) systemd ユニット再生成  7) インストール  8) 最新へ更新
+  9) アンインストール  0) 終了 (q でも終了)
+
 オプション:
-  --version vX.Y.Z   使うリリース (既定: latest)
+  --version vX.Y.Z   使うリリース (既定: latest / v は省略可。0.2.1 のように v なしでも可)
   --repo owner/name  リポジトリ (既定: DTT-JP/mcphub)
   --check            update の確認だけして終わる
   --force            update: 同じ版でも入れ直す / install: 導入済みでも上書き再インストール
   --non-interactive  質問せず環境変数と既定値で進める
-  --bootstrap        install 後に登録コードも発行する
-  --no-bootstrap     install 後に登録コードを発行しない
-  --purge            uninstall で /etc/mcphub・データ・mcphub ユーザーも消す
+  --purge            remove/uninstall で /etc/mcphub・データ・mcphub ユーザーも消す
   -y, --yes          確認を省く
 
 非対話時の環境変数:
@@ -120,16 +129,30 @@ USAGE
 }
 
 # ---------- 引数 ----------
+# --version に v が無ければ補う (例: 0.2.1 -> v0.2.1)。latest はそのまま。
+normalize_version() {
+  local v="$1"
+  v="${v#v}"
+  if [[ -z "$v" || "$v" == "latest" ]]; then
+    printf 'latest'
+    return 0
+  fi
+  printf 'v%s' "$v"
+}
+
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      install|update|upgrade|configure|status|bootstrap|uninstall)
+      install|update|upgrade|configure|status|remove|uninstall)
         [[ -z "$MODE" ]] || die "コマンドが2つ指定されました: $MODE / $1"
-        if [[ "$1" == "upgrade" ]]; then
-          MODE="update"
-        else
-          MODE="$1"
-        fi
+        case "$1" in
+          upgrade) MODE="update" ;;
+          remove)  MODE="uninstall" ;;
+          *)       MODE="$1" ;;
+        esac
+        ;;
+      bootstrap)
+        die "bootstrap は廃止されました。端末の登録は英数字 8 文字コードで行います (端末でコードを表示し、サーバーで 'sudo -u mcphub mcphub -config $CONF_FILE pair XXXX-XXXX' を実行)。"
         ;;
       help|-h|--help)
         usage
@@ -154,11 +177,8 @@ parse_args() {
       --non-interactive)
         NON_INTERACTIVE=1
         ;;
-      --bootstrap)
-        DO_BOOTSTRAP="yes"
-        ;;
-      --no-bootstrap)
-        DO_BOOTSTRAP="no"
+      --bootstrap|--no-bootstrap)
+        die "--bootstrap / --no-bootstrap は廃止されました。端末の登録は英数字 8 文字コードで行います (sudo bash install.sh の完了メッセージを参照)。"
         ;;
       --purge)
         PURGE=1
@@ -180,6 +200,7 @@ parse_args() {
   done
   [[ -n "$REPO" ]] || die "--repo が空です"
   [[ -n "$VERSION" ]] || die "--version が空です"
+  VERSION=$(normalize_version "$VERSION")
   if [[ "$CHECK_ONLY" -eq 1 && -n "$MODE" && "$MODE" != "update" ]]; then
     die "--check は update と一緒に使ってください (例: hub.sh update --check)"
   fi
@@ -668,75 +689,27 @@ start_service() {
   return 1
 }
 
-# ---------- bootstrap ----------
-print_register_steps() {  # print_register_steps <public_url> <code>
-  local public_url="$1" code="$2"
+# ---------- 端末の登録案内 (英数字 8 文字コード) ----------
+print_register_guide() {  # print_register_guide <public_url>
+  local public_url="$1"
   cat <<EOF
 
-  ${C_BOLD}登録コード: $code${C_RESET}   (10分間有効・1回限り)
-
-  次に、Hub に登録する端末(自分のPCなど)で次を実行してください:
-      hubctl register $public_url $code my-pc
-  (初回は PIN を2回聞かれます。6文字以上)
-
-  2台目以降の端末は、登録済みの端末から:
-      hubctl pair $public_url phone
-  と実行し、表示された承認コマンドを登録済み端末で実行します。
+  ${C_BOLD}== 端末の登録（英数字 8 文字コード） ==${C_RESET}
+    1) 登録する端末で、WebUI の「登録」を押すか、次のコマンドを実行します:
+           hubctl pair $public_url 端末名
+       端末の画面に英数字 8 文字のコード（例: ABCD-2345 / 10分間有効・1回限り）が表示されます。
+    2) このサーバーで次のコマンドを実行して承認します:
+           sudo -u $SERVICE_USER mcphub -config $CONF_FILE pair XXXX-XXXX
+       2台目以降は、既存の WebUI か「hubctl approve XXXX-XXXX」でも承認できます。
 EOF
-}
-
-# print_bootstrap_help は bootstrap が失敗したときの説明を出す。
-# 失敗時のログ行 (2026/12/26 09:06:58 ...) を登録コードとして表示しない。
-print_bootstrap_help() {  # print_bootstrap_help <raw_output> <last_line> <exit_code>
-  local raw="$1" last="$2" rc="$3"
-  if [[ -n "$last" ]]; then
-    err "登録コードを発行できませんでした (bootstrap 終了コード $rc): $last"
-  else
-    err "登録コードを発行できませんでした (bootstrap 終了コード $rc・出力なし)"
-  fi
-  if [[ -n "$raw" && "$raw" != "$last" ]]; then
-    printf '  bootstrap の出力:\n%s\n' "$raw" | sed 's/^/    /' >&2
-  fi
-  cat >&2 <<EOF
-
-  ・bootstrap（登録コードの発行）は「まだ1台もクライアントが無い」初回専用です。
-    すでに端末が登録済みのときは失敗します。2台目以降の端末 (WebUI や Windows など) は、
-    端末のインストーラー / WebUI からペアリングして、持ち主が承認します:
-        hubctl approve <8文字のコード>
-    (端末側は POST /api/v1/pairing でコードを発行します。インストーラーが自動で行います)
-  ・全部の端末を無効にして登録コードを出し直したい場合:
-        sudo -u $SERVICE_USER mcphub -config $CONF_FILE recover
-EOF
-}
-
-do_bootstrap() {
-  local public_url="$1" raw rc out code
-  echo
-  info "最初のクライアント登録用コードを発行します..."
-  rc=0
-  # パイプラインに通すと終了コードが消えるため、まず出力と終了コードをそのまま受け取る
-  raw=$(run_as_service_user mcphub -config "$CONF_FILE" bootstrap 2>&1) || rc=$?
-  out=$(printf '%s\n' "$raw" | sed '/^[[:space:]]*$/d' | tail -n 1)
-  # 登録コードは英数字だけの 1 行 (base64url)。時刻付きのログ行などはコードではない。
-  if [[ "$rc" -ne 0 ]] || [[ ! "$out" =~ ^[A-Za-z0-9_-]{8,32}$ ]]; then
-    print_bootstrap_help "$raw" "$out" "$rc"
-    return 1
-  fi
-  code="$out"
-  print_register_steps "$public_url" "$code"
-}
-
-do_bootstrap_cmd() {
-  if [[ ! -f "$CONF_FILE" ]]; then
-    die "$CONF_FILE がありません。先に 'sudo bash hub.sh install' を実行してください。"
-  fi
-  local pu
-  pu=$(toml_get "$CONF_FILE" public_url)
-  do_bootstrap "$pu"
 }
 
 # ---------- インストール ----------
 do_install() {
+  if is_installed && [[ "$FORCE" -eq 0 ]]; then
+    die "MCP Hub はもう入っています。更新は \`sudo bash update.sh\`、削除は \`sudo bash remove.sh\` です。"
+  fi
+
   echo
   echo "${C_BOLD}== MCP Hub セットアップ ==${C_RESET}"
   echo
@@ -790,41 +763,15 @@ ${C_BOLD}== インストール完了 ==${C_RESET}
   サービス     : systemctl status mcphub
 EOF
 
-  local want_boot=0
-  case "$DO_BOOTSTRAP" in
-    yes) want_boot=1 ;;
-    no)  want_boot=0 ;;
-    ask)
-      if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
-        warn "非対話モードのため登録コードは発行しません (発行するには --bootstrap を付けてください)"
-        want_boot=0
-      elif confirm "今すぐ最初のクライアント登録用コードを発行しますか?" y; then
-        want_boot=1
-      fi
-      ;;
-  esac
-  if [[ "$want_boot" -eq 1 ]]; then
-    do_bootstrap "$public_url" || true
-  else
-    cat <<EOF
-
-  あとで登録コードを出すには:
-      sudo bash hub.sh bootstrap
-  または:
-      sudo -u $SERVICE_USER mcphub -config $CONF_FILE bootstrap
-EOF
-  fi
+  print_register_guide "$public_url"
 
   cat <<EOF
 
-  次回からは同じ1行コマンドだけでメニューが出ます:
-      curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh | sudo bash
-
   役立つコマンド:
-      sudo bash hub.sh update       # 更新
-      sudo bash hub.sh configure    # 設定の変更
-      sudo bash hub.sh status       # 状態表示
-      sudo bash hub.sh uninstall    # アンインストール
+      sudo bash update.sh      # 更新
+      sudo bash remove.sh      # 削除 (設定とデータも消すなら --purge)
+      sudo bash hub.sh         # 緊急修復・レスキューメニュー
+      sudo bash hub.sh status  # 状態表示 (キーは非表示)
 EOF
 }
 
@@ -881,11 +828,7 @@ do_configure() {
 # ---------- 更新 ----------
 do_update() {
   if ! is_installed; then
-    if [[ "$CHECK_ONLY" -eq 1 ]]; then
-      info "MCP Hub はまだインストールされていません (アップデートの必要はありません)。"
-      return 0
-    fi
-    die "MCP Hub はまだインストールされていません。先に 'sudo bash hub.sh install' を実行してください。"
+    die "まだ入っていません。導入は \`sudo bash install.sh\` です。"
   fi
 
   local cur
@@ -918,7 +861,7 @@ do_update() {
   fi
 
   if [[ ! -x "$BIN_DIR/mcphub" ]]; then
-    die "$BIN_DIR/mcphub がありません。先に 'sudo bash hub.sh install' を実行してください。"
+    die "$BIN_DIR/mcphub がありません。導入は \`sudo bash install.sh\` です。"
   fi
 
   if ! confirm "いまの版 (${cur:-未記録}) を $VERSION に更新して mcphub を再起動しますか?" y; then
@@ -1055,7 +998,7 @@ do_uninstall() {
   echo
   echo "${C_BOLD}== MCP Hub アンインストール ==${C_RESET}"
   if ! is_installed; then
-    info "MCP Hub はインストールされていません。何もしません。"
+    info "まだ入っていません。導入は \`sudo bash install.sh\` です。"
     return 0
   fi
   local data_dir="/var/lib/mcphub"
@@ -1117,10 +1060,170 @@ do_uninstall() {
     echo "設定とデータは残しました:"
     echo "  $ETC_DIR"
     echo "  $data_dir"
-    echo "  消す場合は: sudo bash hub.sh uninstall --purge"
+    echo "  消す場合は: sudo bash remove.sh --purge"
   fi
   echo
   ok "アンインストールが完了しました。"
+}
+
+# ---------- 緊急修復・レスキュー ----------
+do_diagnose() {
+  echo
+  echo "${C_BOLD}== 状態診断 ==${C_RESET}"
+  do_status
+  echo
+  echo "権限・所有者のチェック:"
+  local p owner
+  for p in "$BIN_DIR/mcphub" "$BIN_DIR/hubctl" "$CONF_FILE" "$ENV_FILE" "$UNIT_FILE" "$VERSION_FILE"; do
+    if [[ -e "$p" ]]; then
+      owner=$(stat -c '%U:%G %a' "$p" 2>/dev/null || true)
+      echo "  $p : ${owner:-不明}"
+    else
+      echo "  $p : ありません"
+    fi
+  done
+  local dd
+  dd=$(toml_get "$CONF_FILE" data_dir 2>/dev/null || true)
+  [[ -n "$dd" ]] || dd="$DEFAULT_DATA_DIR"
+  if [[ -e "$dd" ]]; then
+    owner=$(stat -c '%U:%G %a' "$dd" 2>/dev/null || true)
+    echo "  $dd : ${owner:-不明}"
+  else
+    echo "  $dd : ありません"
+  fi
+  echo
+  echo "直すには: メニューの 4) 権限・所有者の修復 / 6) systemd ユニット再生成"
+}
+
+do_restart_service() {
+  echo
+  echo "${C_BOLD}== サービス再起動 ==${C_RESET}"
+  if ! is_installed; then
+    info "まだ入っていません。導入は \`sudo bash install.sh\` です。"
+    return 0
+  fi
+  if ! systemd_available; then
+    warn "systemd が見つかりません。手動で起動してください: mcphub -config $CONF_FILE"
+    return 1
+  fi
+  start_service
+}
+
+# いちばん新しいバックアップ (/var/backups/mcphub/<日時>) のパスを返す
+latest_backup_dir() {
+  local d=""
+  if [[ -d "$BACKUP_ROOT" ]]; then
+    d=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -r | head -n 1 || true)
+  fi
+  [[ -n "$d" ]] || return 1
+  printf '%s' "$d"
+}
+
+do_redeploy_binaries() {
+  echo
+  echo "${C_BOLD}== バイナリ再配置 ==${C_RESET}"
+  if ! is_installed; then
+    info "まだ入っていません。導入は \`sudo bash install.sh\` です。"
+    return 0
+  fi
+  local choice=""
+  choice=$(ask "どこから戻しますか? 1=最新リリースから取り直す 2=バックアップから戻す" "1")
+  case "$choice" in
+    2)
+      local bdir name
+      if ! bdir=$(latest_backup_dir); then
+        warn "バックアップがありません: $BACKUP_ROOT"
+        return 1
+      fi
+      info "バックアップから戻します: $bdir"
+      for name in mcphub hubctl; do
+        if [[ -f "$bdir/$name" ]]; then
+          install -m 755 "$bdir/$name" "$BIN_DIR/.$name.new"
+          mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name"
+          ok "$BIN_DIR/$name を戻しました"
+        else
+          warn "バックアップに $name がありません: $bdir"
+        fi
+      done
+      if start_service; then
+        ok "バックアップのバイナリで起動しました ($bdir)。VERSION は変更していません。"
+        return 0
+      fi
+      err "戻したバイナリで起動しませんでした。ログ: journalctl -u mcphub -n 80 --no-pager"
+      return 1
+      ;;
+    *)
+      # 最新リリースから取り直す (do_update の --force と同じ流れ)
+      local saved_force="$FORCE" rc=0
+      FORCE=1
+      do_update || rc=$?
+      FORCE="$saved_force"
+      return "$rc"
+      ;;
+  esac
+}
+
+do_fix_permissions() {
+  echo
+  echo "${C_BOLD}== 権限・所有者の修復 ==${C_RESET}"
+  if ! is_installed; then
+    info "まだ入っていません。導入は \`sudo bash install.sh\` です。"
+    return 0
+  fi
+  ensure_user
+  install -d -m 755 "$ETC_DIR"
+  chown root:root "$ETC_DIR" 2>/dev/null || true
+  chmod 755 "$ETC_DIR" 2>/dev/null || true
+  local f
+  for f in "$CONF_FILE" "$VERSION_FILE"; do
+    if [[ -f "$f" ]]; then
+      chown root:root "$f" 2>/dev/null || true
+      chmod 644 "$f" 2>/dev/null || true
+      ok "直しました: $f (root:root 644)"
+    fi
+  done
+  if [[ -f "$ENV_FILE" ]]; then
+    chown root:root "$ENV_FILE" 2>/dev/null || true
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
+    ok "直しました: $ENV_FILE (root:root 600)"
+  fi
+  if [[ -f "$UNIT_FILE" ]]; then
+    chown root:root "$UNIT_FILE" 2>/dev/null || true
+    chmod 644 "$UNIT_FILE" 2>/dev/null || true
+    ok "直しました: $UNIT_FILE (root:root 644)"
+  fi
+  local b
+  for b in "$BIN_DIR/mcphub" "$BIN_DIR/hubctl"; do
+    if [[ -f "$b" ]]; then
+      chown root:root "$b" 2>/dev/null || true
+      chmod 755 "$b" 2>/dev/null || true
+      ok "直しました: $b (root:root 755)"
+    fi
+  done
+  local dd
+  dd=$(toml_get "$CONF_FILE" data_dir 2>/dev/null || true)
+  [[ -n "$dd" ]] || dd="$DEFAULT_DATA_DIR"
+  if valid_data_dir "$dd"; then
+    ensure_data_dir "$dd"
+    ok "直しました: $dd ($SERVICE_USER:$SERVICE_USER 700)"
+  else
+    warn "データ置き場のパスが不正なので触りませんでした: $dd"
+  fi
+  echo
+  info "権限を直したあと、サービスを再起動するときはメニューの 2) を選んでください。"
+}
+
+do_regen_unit() {
+  echo
+  echo "${C_BOLD}== systemd ユニット再生成 ==${C_RESET}"
+  write_unit
+  if systemd_available; then
+    systemctl daemon-reload || true
+    systemctl enable mcphub >/dev/null 2>&1 || true
+    ok "systemd に反映しました (変更を反映するにはメニューの 2) サービス再起動)"
+  else
+    warn "systemd が見つからないため反映はスキップしました"
+  fi
 }
 
 # ---------- メニュー (導入済みのとき) ----------
@@ -1128,7 +1231,7 @@ show_overview() {
   local ver service_state
   ver=$(read_version_file)
   echo
-  echo "${C_BOLD}== MCP Hub 管理メニュー ==${C_RESET}"
+  echo "${C_BOLD}== MCP Hub 緊急修復・レスキューメニュー ==${C_RESET}"
   echo "  いまの版 : ${ver:-未記録}"
   if [[ -n "$VERSION" && "$VERSION" != "latest" ]]; then
     echo "  指定の版 : $VERSION"
@@ -1144,18 +1247,22 @@ show_overview() {
 run_menu() {
   show_overview
   if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
-    info "すでにインストール済みです。非対話モードのため何もせずに終了します (上書きしません)。"
-    echo "  更新: sudo bash hub.sh update / 状態: sudo bash hub.sh status / 削除: sudo bash hub.sh uninstall"
+    info "非対話モードのため何もせずに終了します。"
+    echo "  状態診断: sudo bash hub.sh status / 更新: sudo bash update.sh / 削除: sudo bash remove.sh"
     return 0
   fi
   while true; do
     echo
     echo "  やることを番号で選んでください:"
-    echo "    1) 最新版へアップデート（バックアップ＋自動ロールバック付き）"
-    echo "    2) 設定を変更する（URL・待受・Gemini キー等、再起動付き）"
-    echo "    3) 状態・設定を確認する（キーは非表示）"
-    echo "    4) クライアント登録コードを発行する（bootstrap）"
-    echo "    5) アンインストールする（設定・データを残す／完全削除も確認）"
+    echo "    1) 状態診断（設定・サービス・権限・所有者のチェック）"
+    echo "    2) サービス再起動"
+    echo "    3) バイナリ再配置（最新リリースから取り直す / バックアップから戻す）"
+    echo "    4) 権限・所有者の修復（/etc/mcphub, データ置き場, /usr/local/bin）"
+    echo "    5) 設定の作り直し（URL・待受・データ置き場・Gemini キー）"
+    echo "    6) systemd ユニット再生成"
+    echo "    7) インストール（install.sh と同じ）"
+    echo "    8) 最新へ更新（update.sh と同じ）"
+    echo "    9) アンインストール（remove.sh と同じ）"
     echo "    0) 何もしない（終了）  ※ q でも終了できます"
     echo ""
     echo "  管理コマンド案内:"
@@ -1165,7 +1272,7 @@ run_menu() {
     echo "    sudo -u $SERVICE_USER mcphub -config $CONF_FILE recover"
     echo "      ※注意: recover は全クライアント・全端末・全セッションを無効化し登録コードを再発行します"
     local choice=""
-    if ! read -r -u "${TTY_FD:-0}" -p "番号 [0-5] (q で終了): " choice; then
+    if ! read -r -u "${TTY_FD:-0}" -p "番号 [0-9] (q で終了): " choice; then
       echo
       return 0
     fi
@@ -1173,32 +1280,34 @@ run_menu() {
     choice="${choice//[[:space:]]/}"
     # 全角数字・英字 (IME 入力) を半角に寄せる
     choice="${choice//０/0}"
+    choice="${choice//１/1}"
+    choice="${choice//２/2}"
+    choice="${choice//３/3}"
+    choice="${choice//４/4}"
+    choice="${choice//５/5}"
+    choice="${choice//６/6}"
+    choice="${choice//７/7}"
+    choice="${choice//８/8}"
+    choice="${choice//９/9}"
     choice="${choice//ｑ/q}"
     choice="${choice//Ｑ/Q}"
     echo
     case "${choice,,}" in
-      1)
-        do_update
-        ;;
-      2)
-        do_configure
-        ;;
-      3)
-        do_status
-        ;;
-      4)
-        do_bootstrap_cmd || true
-        ;;
-      5)
-        do_uninstall
-        return 0
-        ;;
+      1) ( do_diagnose ) || true ;;
+      2) ( do_restart_service ) || true ;;
+      3) ( do_redeploy_binaries ) || true ;;
+      4) ( do_fix_permissions ) || true ;;
+      5) ( do_configure ) || true ;;
+      6) ( do_regen_unit ) || true ;;
+      7) ( do_install ) || true ;;
+      8) ( do_update ) || true ;;
+      9) ( do_uninstall ) || true; return 0 ;;
       0|q|exit|quit|"")
         info "何もせずに終了します。"
         return 0
         ;;
       *)
-        warn "0〜5 の番号 (または q) を入れてください。"
+        warn "0〜9 の番号 (または q) を入れてください。"
         continue
         ;;
     esac
@@ -1225,10 +1334,6 @@ resolve_mode() {
       MODE="install"
     fi
   fi
-  if [[ "$MODE" == "install" && "$FORCE" -eq 0 ]] && is_installed; then
-    warn "すでに MCP Hub がインストールされています。設定やデータを上書きしないため、インストールは実行しません。"
-    MODE="menu"
-  fi
 }
 
 main() {
@@ -1244,7 +1349,6 @@ main() {
     update)    do_update ;;
     configure) do_configure ;;
     status)    do_status ;;
-    bootstrap) do_bootstrap_cmd ;;
     uninstall) do_uninstall ;;
     *) usage; exit 1 ;;
   esac
