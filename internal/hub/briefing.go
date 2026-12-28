@@ -2,8 +2,8 @@
 package hub
 
 import (
-	"encoding/json"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strings"
@@ -104,10 +104,11 @@ func (h *Hub) briefing(_ *http.Request, s *session) (int, any, *apiError) {
 			"kind":     s.Kind,
 			"board_id": h.ensureAndGetBoardID(s.ID, s.Kind),
 		},
-		"unread_calls": unreadCalls,
-		"unread_mail":  unreadMail,
-		"devices":      devices,
-		"active_stops": activeStops,
+		"unread_calls":   unreadCalls,
+		"unread_mail":    unreadMail,
+		"unread_threads": h.countUnreadBoardThreads(s.ID),
+		"devices":        devices,
+		"active_stops":   activeStops,
 		"permissions_summary": map[string]any{
 			"allow":   allowList,
 			"approve": approveList,

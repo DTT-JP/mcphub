@@ -453,11 +453,16 @@ func (h *Hub) badgeCounts(adminID string) map[string]any {
 	}
 	_ = h.db.QueryRow(`SELECT count(*) FROM activity WHERE flagged=1 AND reviewed=0`).Scan(&flaggedActivity)
 	_ = h.db.QueryRow(`SELECT count(*) FROM stops`).Scan(&activeStops)
+	var unreadThreads int64
+	if adminID != "" {
+		unreadThreads = h.countUnreadBoardThreads(adminID)
+	}
 	return map[string]any{
 		"pending_approvals": pendingApprovals,
 		"pending_pairings":  pendingPairings,
 		"pending_oauth":     pendingOAuth,
 		"unread_calls":      unreadCalls,
+		"unread_threads":    unreadThreads,
 		"flagged_activity":  flaggedActivity,
 		"active_stops":      activeStops,
 	}
