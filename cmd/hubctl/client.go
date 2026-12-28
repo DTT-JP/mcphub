@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -293,22 +294,26 @@ func (s *state) addStop(scope, target, reason string) (Stop, error) {
 }
 
 func (s *state) deleteStop(id string) error {
-	_, _, err := s.api("DELETE", "/api/admin/stops/"+id, nil)
+	_, _, err := s.api("DELETE", "/api/admin/stops/"+url.PathEscape(id), nil)
 	return err
 }
 
 // listAudit は監査ログを新しい順に全部取る (サーバーは1ページ200件まで)。
 func (s *state) listAudit() ([]AuditEntry, error) {
 	all := []AuditEntry{}
-	after := int64(0)
+	after := ""
 	for page := 0; page < 25; page++ {
-		b, _, err := s.api("GET", fmt.Sprintf("/api/admin/audit?after=%d", after), nil)
+		uri := "/api/admin/audit?order=desc"
+		if after != "" {
+			uri += "&after=" + url.QueryEscape(after)
+		}
+		b, _, err := s.api("GET", uri, nil)
 		if err != nil {
 			return nil, err
 		}
 		var out struct {
 			Items []AuditEntry `json:"items"`
-			Next  int64        `json:"next_after"`
+			Next  string       `json:"next_after"`
 		}
 		if json.Unmarshal(b, &out) != nil {
 			return nil, fmt.Errorf("監査ログの応答を読めません")
@@ -317,7 +322,7 @@ func (s *state) listAudit() ([]AuditEntry, error) {
 			break
 		}
 		all = append(all, out.Items...)
-		if out.Next == after {
+		if out.Next == "" || out.Next == after {
 			break
 		}
 		after = out.Next

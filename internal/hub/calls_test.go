@@ -64,16 +64,16 @@ func TestCalls(t *testing.T) {
 	e.clock = e.clock.Add(time.Duration(e.h.setting("call_expire_normal_sec")+60) * time.Second) // 期限切れ
 	e.want(409, "POST", "/api/v1/calls/"+id+"/claim", bTok, `{}`)
 
-	e.h.BoardID = "board"
+	bid := e.want(200, "GET", "/api/v1/whoami", bTok, "")["board_id"].(string)
 	e.want(404, "GET", "/board/wrong", "", "")
-	out := e.want(200, "GET", "/board/board", "", "")
+	out := e.want(200, "GET", "/board/"+bid, "", "")
 	item := out["items"].([]any)[0].(map[string]any)
 	if item["creator_id"] != nil || item["kind"] == nil || item["state"] == nil {
 		t.Fatalf("公開ボードの項目: %v", item)
 	}
 	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest("GET", "/board/board", nil))
-	r := httptest.NewRequest("GET", "/board/board", nil)
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/board/"+bid, nil))
+	r := httptest.NewRequest("GET", "/board/"+bid, nil)
 	r.Header.Set("If-None-Match", w.Header().Get("ETag"))
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, r)

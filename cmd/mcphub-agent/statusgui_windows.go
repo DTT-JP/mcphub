@@ -11,30 +11,45 @@ import (
 )
 
 // 常駐 (トレイ) の状態ウィンドウ。
-// トレイアイコンの左クリック / ダブルクリック、または右クリックメニューの「状態を開く」で開く。
+// モダンなモノクロ (#FAFAFA / #F0F1F3 / #1A1B1D / #5A5E66) を基調とし、
+// 色差で面を区切って囲み線・絵文字・不要な装飾を排した設計。
 // × で閉じても通知領域に隠れるだけで、常駐は続ける。
 
 const (
-	idStatusDot      = 201
-	idStatusLabel    = 202
-	idStatusHub      = 203
-	idStatusPC       = 204
-	idStatusVersion  = 205
-	idStatusContact  = 206
-	idStatusHint     = 207
-	idBtnToggle      = 210
-	idBtnUpdate      = 211
-	idBtnLog         = 212
-	idBtnQuit        = 213
-	statusTimerID    = 1
+	idStatusDot       = 201
+	idStatusLabel     = 202
+	idStatusSubtitle  = 203
+	idLblHubKey       = 204
+	idLblHubVal       = 205
+	idLblPCKey        = 206
+	idLblPCVal        = 207
+	idLblVerKey       = 208
+	idLblVerVal       = 209
+	idLblContactKey   = 210
+	idLblContactVal   = 211
+	idLblUpdateTitle  = 212
+	idLblUpdateStatus = 213
+	idBtnCheckUpdate  = 214
+	idBtnApplyUpdate  = 215
+	idBtnToggle       = 216
+	idBtnLog          = 217
+	idBtnQuit         = 218
+	idStatusHint      = 219
+	statusTimerID     = 1
+
+	wmEraseBkgnd    = 0x0014
+	mbYesNo         = 0x00000004
+	mbIconQuestion  = 0x00000020
+	idYes           = 6
 )
 
+// winDRAWITEMSTRUCT matches Win32 tagDRAWITEMSTRUCT field order on x64.
 type winDRAWITEMSTRUCT struct {
 	CtlType    uint32
 	CtlID      uint32
 	ItemID     uint32
-	ItemState  uint32
 	ItemAction uint32
+	ItemState  uint32
 	_          uint32
 	HwndItem   uintptr
 	HDC        uintptr
@@ -42,36 +57,69 @@ type winDRAWITEMSTRUCT struct {
 	ItemData   uintptr
 }
 
-type statusWindow struct {
-	hwnd       uintptr
-	agent      *Agent
-	dir        string
-	hubURL     string
-	pcName     string
-	quit       func()
-
-	dot        uintptr
-	lblStatus  uintptr
-	lblHub     uintptr
-	lblPC      uintptr
-	lblVer     uintptr
-	lblContact uintptr
-	lblHint    uintptr
-	btnToggle  uintptr
-	btnUpdate  uintptr
-	btnLog     uintptr
-	btnQuit    uintptr
-
-	fontUI   uintptr
-	fontBold uintptr
-	bgBrush  uintptr
-	dotColor uint32
+type paintStruct struct {
+	HDC        uintptr
+	FErase     int32
+	RcPaint    wRECT
+	FRestore   int32
+	FIncUpdate int32
+	RGBReserved [32]byte
 }
 
 var (
+	pStatusFillRect   = modUser32.NewProc("FillRect")
+	pStatusBeginPaint = modUser32.NewProc("BeginPaint")
+	pStatusEndPaint   = modUser32.NewProc("EndPaint")
+
 	statusWin     statusWindow
 	statusWndProc = syscall.NewCallback(statusWndProcFn)
 )
+
+type statusWindow struct {
+	hwnd   uintptr
+	agent  *Agent
+	dir    string
+	hubURL string
+	pcName string
+	quit   func()
+
+	dot            uintptr
+	lblStatus      uintptr
+	lblSubtitle    uintptr
+	lblHubKey      uintptr
+	lblHubVal      uintptr
+	lblPCKey       uintptr
+	lblPCVal       uintptr
+	lblVerKey      uintptr
+	lblVerVal      uintptr
+	lblContactKey  uintptr
+	lblContactVal  uintptr
+	lblUpdTitle    uintptr
+	lblUpdStatus   uintptr
+	btnCheckUpdate uintptr
+	btnApplyUpdate uintptr
+	btnToggle      uintptr
+	btnLog         uintptr
+	btnQuit        uintptr
+	lblHint        uintptr
+
+	fontUI       uintptr
+	fontSmall    uintptr
+	fontSemibold uintptr
+	fontTitle    uintptr
+
+	brushBg      uintptr // #FAFAFA
+	brushSurface uintptr // #F0F1F3
+
+	colText    uint32 // #1A1B1D
+	colMuted   uint32 // #5A5E66
+	colAccent  uint32 // #2563EB (update available only)
+	dotColor   uint32
+	updIsAvail bool
+
+	infoRect wRECT
+	updRect  wRECT
+}
 
 func statusWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 	s := &statusWin
@@ -80,8 +128,11 @@ func statusWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 		switch int(wparam & 0xffff) {
 		case idBtnToggle:
 			toggleLocalStop()
-		case idBtnUpdate:
-			openUpdater(s.dir)
+		case idBtnCheckUpdate:
+			checkUpdateAsync(true)
+			refreshStatusWindow()
+		case idBtnApplyUpdate:
+			confirmAndApplyUpdate(hwnd)
 		case idBtnLog:
 			openLogFile(s.dir)
 		case idBtnQuit:
@@ -94,10 +145,25 @@ func statusWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 	case wmTimer:
 		refreshStatusWindow()
 		return 0
+	case wmEraseBkgnd:
+		return 1
+	case wmPaint:
+		var ps paintStruct
+		hdc, _, _ := pStatusBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		if hdc != 0 {
+			var cr wRECT
+			pGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&cr)))
+			pStatusFillRect.Call(hdc, uintptr(unsafe.Pointer(&cr)), s.brushBg)
+			pStatusFillRect.Call(hdc, uintptr(unsafe.Pointer(&s.infoRect)), s.brushSurface)
+			pStatusFillRect.Call(hdc, uintptr(unsafe.Pointer(&s.updRect)), s.brushSurface)
+			pStatusEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		}
+		return 0
 	case wmDrawItem:
 		if lparam != 0 {
 			dis := ptrAs[winDRAWITEMSTRUCT](lparam)
-			if dis != nil {
+			if dis != nil && dis.CtlID == idStatusDot {
+				pStatusFillRect.Call(dis.HDC, uintptr(unsafe.Pointer(&dis.RcItem)), s.brushBg)
 				drawColorDot(dis.HDC, dis.RcItem, s.dotColor)
 			}
 		}
@@ -105,24 +171,32 @@ func statusWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 	case wmCtlColorStatic:
 		hdc := wparam
 		pSetBkMode.Call(hdc, transparent)
-		if lparam == s.lblHint {
-			pSetTextColor.Call(hdc, uintptr(getSysColor(colorGrayText)))
+		switch lparam {
+		case s.lblSubtitle, s.lblHubKey, s.lblPCKey, s.lblVerKey, s.lblContactKey, s.lblHint:
+			pSetTextColor.Call(hdc, uintptr(s.colMuted))
+		case s.lblUpdStatus:
+			if s.updIsAvail {
+				pSetTextColor.Call(hdc, uintptr(s.colAccent))
+			} else {
+				pSetTextColor.Call(hdc, uintptr(s.colMuted))
+			}
+		default:
+			pSetTextColor.Call(hdc, uintptr(s.colText))
 		}
-		return s.bgBrush
+		switch lparam {
+		case s.lblHubKey, s.lblHubVal, s.lblPCKey, s.lblPCVal, s.lblVerKey, s.lblVerVal,
+			s.lblContactKey, s.lblContactVal, s.lblUpdTitle, s.lblUpdStatus:
+			return s.brushSurface
+		default:
+			return s.brushBg
+		}
 	case wmClose:
 		// × では終了しない。通知領域へ隠すだけ。
 		pShowWindow.Call(hwnd, swHide)
 		return 0
 	case wmDestroy:
 		pKillTimer.Call(hwnd, statusTimerID)
-		if s.fontUI != 0 {
-			pDeleteObject.Call(s.fontUI)
-			s.fontUI = 0
-		}
-		if s.fontBold != 0 {
-			pDeleteObject.Call(s.fontBold)
-			s.fontBold = 0
-		}
+		s.cleanupGDI()
 		s.hwnd = 0
 		return 0
 	}
@@ -130,8 +204,32 @@ func statusWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 	return r
 }
 
+func (s *statusWindow) cleanupGDI() {
+	for _, h := range []*uintptr{&s.fontUI, &s.fontSmall, &s.fontSemibold, &s.fontTitle, &s.brushBg, &s.brushSurface} {
+		if *h != 0 {
+			pDeleteObject.Call(*h)
+			*h = 0
+		}
+	}
+}
+
+func confirmAndApplyUpdate(hwnd uintptr) {
+	ver := availableUpdateVersion()
+	if ver == "" {
+		return
+	}
+	msg := fmt.Sprintf("MCP Hub Agent を %s に更新します。\nDTT-JP/mcphub Releases からダウンロードし、ハッシュ検証のうえ置き換えます。\n\n適用しますか？", ver)
+	r, _, _ := pMessageBoxW.Call(hwnd,
+		uintptr(unsafe.Pointer(utf16Ptr(msg))),
+		uintptr(unsafe.Pointer(utf16Ptr("アップデートの確認"))),
+		mbYesNo|mbIconQuestion)
+	if r == idYes {
+		applyUpdateAsync()
+		refreshStatusWindow()
+	}
+}
+
 // openStatusWindow は状態ウィンドウを開く (既に開いていれば前面へ)。
-// UI スレッド (トレイのメッセージループ) から呼ばれる。
 func openStatusWindow() {
 	if statusWin.hwnd != 0 {
 		pShowWindow.Call(statusWin.hwnd, swShow)
@@ -167,16 +265,18 @@ func createStatusWindow(a *Agent, meta trayInfo, quit func()) uintptr {
 		HInstance:     hinst,
 		HIcon:         stateHICON(statusKeyOnline, 48),
 		HCursor:       arrow,
-		HBrBackground: colorWindow + 1, // COLOR_WINDOW + 1
 		LpszClassName: className,
 	}
-	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
-	const w96, h96 = 470, 322
-	style := uint32(wsOverlapped | wsCaption | wsSysMenu | wsVisible)
+	if atom, _, err := pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 && err != syscall.Errno(1410) {
+		return 0
+	}
+
+	const w96, h96 = 504, 412
+	style := uint32(wsOverlapped | wsCaption | wsSysMenu)
 	hwnd, _, _ := pCreateWindowExW.Call(wsExDlgModal,
 		uintptr(unsafe.Pointer(className)),
-		uintptr(unsafe.Pointer(utf16Ptr("MCP Hub Agent — 状態"))),
-		uintptr(style), 0, 0, 470, 322, 0, 0, hinst, 0)
+		uintptr(unsafe.Pointer(utf16Ptr("MCP Hub Agent"))),
+		uintptr(style), 0, 0, w96, h96, 0, 0, hinst, 0)
 	if hwnd == 0 {
 		return 0
 	}
@@ -197,26 +297,59 @@ func (s *statusWindow) buildControls() {
 	hwnd := s.hwnd
 	dpi := windowDPI(hwnd)
 	x := func(v int) int { return dp(v, dpi) }
-	s.bgBrush = getSysColorBrush(colorWindow)
+
+	// Modern monochrome palette (#FAFAFA base, #F0F1F3 surface, #1A1B1D text, #5A5E66 muted)
+	s.colText = rgbColor(0x1A, 0x1B, 0x1D)
+	s.colMuted = rgbColor(0x5A, 0x5E, 0x66)
+	s.colAccent = rgbColor(0x25, 0x63, 0xEB)
+	s.brushBg, _, _ = pCreateSolidBrush.Call(uintptr(rgbColor(0xFA, 0xFA, 0xFA)))
+	s.brushSurface, _, _ = pCreateSolidBrush.Call(uintptr(rgbColor(0xF0, 0xF1, 0xF3)))
+
+	s.fontTitle = createUIFont(dpi, 15, true, "Yu Gothic UI")
+	s.fontSemibold = createUIFont(dpi, 10, true, "Yu Gothic UI")
 	s.fontUI = createUIFont(dpi, 10, false, "Yu Gothic UI")
-	s.fontBold = createUIFont(dpi, 15, true, "Yu Gothic UI")
+	s.fontSmall = createUIFont(dpi, 9, false, "Yu Gothic UI")
+
+	// Surface bands separated by color difference (no outer box borders).
+	s.infoRect = wRECT{Left: int32(x(20)), Top: int32(x(82)), Right: int32(x(468)), Bottom: int32(x(202))}
+	s.updRect = wRECT{Left: int32(x(20)), Top: int32(x(216)), Right: int32(x(468)), Bottom: int32(x(308))}
 
 	child := uint32(wsChild | wsVisible)
-	s.dot = createControl(hwnd, "STATIC", "", child|ssOwnerDraw, x(20), x(20), x(26), x(26), idStatusDot, 0)
-	s.lblStatus = createControl(hwnd, "STATIC", "", child|ssLeft|ssNoPrefix, x(56), x(20), x(380), x(30), idStatusLabel, s.fontBold)
-	hub, pc, ver := statusInfoLines(s.hubURL, s.pcName)
-	s.lblHub = createControl(hwnd, "STATIC", hub, child|ssLeft|ssNoPrefix, x(22), x(62), x(430), x(22), idStatusHub, s.fontUI)
-	s.lblPC = createControl(hwnd, "STATIC", pc, child|ssLeft|ssNoPrefix, x(22), x(88), x(430), x(22), idStatusPC, s.fontUI)
-	s.lblVer = createControl(hwnd, "STATIC", ver, child|ssLeft|ssNoPrefix, x(22), x(114), x(430), x(22), idStatusVersion, s.fontUI)
-	s.lblContact = createControl(hwnd, "STATIC", "", child|ssLeft|ssNoPrefix, x(22), x(140), x(430), x(22), idStatusContact, s.fontUI)
-
 	btn := child | wsTabStop | bsPushButton
-	s.btnToggle = createControl(hwnd, "BUTTON", "一時停止する", btn, x(20), x(190), x(118), x(34), idBtnToggle, s.fontUI)
-	s.btnUpdate = createControl(hwnd, "BUTTON", "更新を確認", btn, x(146), x(190), x(100), x(34), idBtnUpdate, s.fontUI)
-	s.btnLog = createControl(hwnd, "BUTTON", "ログを開く", btn, x(254), x(190), x(92), x(34), idBtnLog, s.fontUI)
-	s.btnQuit = createControl(hwnd, "BUTTON", "終了", btn, x(354), x(190), x(72), x(34), idBtnQuit, s.fontUI)
-	s.lblHint = createControl(hwnd, "STATIC", "× で閉じても通知領域に常駐します（右クリックで停止・終了）。",
-		child|ssLeft|ssNoPrefix, x(22), x(240), x(430), x(20), idStatusHint, s.fontUI)
+
+	// Header band
+	s.dot = createControl(hwnd, "STATIC", "", child|ssOwnerDraw, x(22), x(24), x(16), x(16), idStatusDot, 0)
+	s.lblStatus = createControl(hwnd, "STATIC", "", child|ssLeft|ssNoPrefix, x(46), x(18), x(416), x(28), idStatusLabel, s.fontTitle)
+	s.lblSubtitle = createControl(hwnd, "STATIC", s.pcName+"  |  MCP Hub Windows Agent", child|ssLeft|ssNoPrefix, x(46), x(48), x(416), x(20), idStatusSubtitle, s.fontSmall)
+
+	// Connection info band (aligned 2-column label/value rows)
+	rowY := func(i int) int { return x(96 + i*24) }
+	s.lblHubKey = createControl(hwnd, "STATIC", "Hub URL", child|ssLeft|ssNoPrefix, x(36), rowY(0), x(92), x(20), idLblHubKey, s.fontSmall)
+	s.lblHubVal = createControl(hwnd, "STATIC", s.hubURL, child|ssLeft|ssNoPrefix, x(132), rowY(0), x(320), x(20), idLblHubVal, s.fontUI)
+
+	s.lblPCKey = createControl(hwnd, "STATIC", "端末名", child|ssLeft|ssNoPrefix, x(36), rowY(1), x(92), x(20), idLblPCKey, s.fontSmall)
+	s.lblPCVal = createControl(hwnd, "STATIC", s.pcName, child|ssLeft|ssNoPrefix, x(132), rowY(1), x(320), x(20), idLblPCVal, s.fontUI)
+
+	s.lblVerKey = createControl(hwnd, "STATIC", "バージョン", child|ssLeft|ssNoPrefix, x(36), rowY(2), x(92), x(20), idLblVerKey, s.fontSmall)
+	s.lblVerVal = createControl(hwnd, "STATIC", agentVersion, child|ssLeft|ssNoPrefix, x(132), rowY(2), x(320), x(20), idLblVerVal, s.fontUI)
+
+	s.lblContactKey = createControl(hwnd, "STATIC", "最終連絡", child|ssLeft|ssNoPrefix, x(36), rowY(3), x(92), x(20), idLblContactKey, s.fontSmall)
+	s.lblContactVal = createControl(hwnd, "STATIC", "-", child|ssLeft|ssNoPrefix, x(132), rowY(3), x(320), x(20), idLblContactVal, s.fontUI)
+
+	// Update band (periodic check status + direct GUI controls)
+	s.lblUpdTitle = createControl(hwnd, "STATIC", "アップデート", child|ssLeft|ssNoPrefix, x(36), x(228), x(140), x(20), idLblUpdateTitle, s.fontSemibold)
+	s.lblUpdStatus = createControl(hwnd, "STATIC", "", child|ssLeft|ssNoPrefix, x(36), x(250), x(416), x(20), idLblUpdateStatus, s.fontSmall)
+	s.btnCheckUpdate = createControl(hwnd, "BUTTON", "今すぐ確認", btn, x(36), x(274), x(108), x(26), idBtnCheckUpdate, s.fontSmall)
+	s.btnApplyUpdate = createControl(hwnd, "BUTTON", "アップデート適用", btn, x(152), x(274), x(136), x(26), idBtnApplyUpdate, s.fontSmall)
+
+	// Primary action bar
+	s.btnToggle = createControl(hwnd, "BUTTON", "一時停止する", btn, x(20), x(324), x(132), x(32), idBtnToggle, s.fontUI)
+	s.btnLog = createControl(hwnd, "BUTTON", "ログを開く", btn, x(160), x(324), x(106), x(32), idBtnLog, s.fontUI)
+	s.btnQuit = createControl(hwnd, "BUTTON", "終了", btn, x(372), x(324), x(96), x(32), idBtnQuit, s.fontUI)
+
+	s.lblHint = createControl(hwnd, "STATIC", "× で閉じても通知領域に常駐します（更新確認は6時間ごと・DTT-JP/mcphub）。",
+		child|ssLeft|ssNoPrefix, x(20), x(364), x(452), x(18), idStatusHint, s.fontSmall)
+
 	pSetTimer.Call(hwnd, statusTimerID, 1000, 0)
 }
 
@@ -227,20 +360,39 @@ func refreshStatusWindow() {
 	}
 	key, label, last := s.agent.agentStatusKey()
 	setControlText(s.lblStatus, label)
-	setControlText(s.lblContact, formatContactTime(last, s.agent.now()))
+	setControlText(s.lblContactVal, formatContactTime(last, s.agent.now()))
 	setControlText(s.btnToggle, statusToggleLabel(key == statusKeyPaused))
 	switch key {
 	case statusKeyOnline:
-		s.dotColor = rgbColor(0x10, 0xB9, 0x81) // #10B981
+		s.dotColor = rgbColor(0x16, 0xA3, 0x4A) // #16A34A
 	case statusKeyPaused:
-		s.dotColor = rgbColor(0xF5, 0x9E, 0x0B) // #F59E0B
+		s.dotColor = rgbColor(0xD9, 0x77, 0x06) // #D97706
 	default:
 		s.dotColor = rgbColor(0x64, 0x74, 0x8B) // #64748B
 	}
 	pInvalidateRect.Call(s.dot, 0, 1)
+
+	updSummary, canApply, isBusy, isAvail := updateStatusSnapshot()
+	prevAvail := s.updIsAvail
+	s.updIsAvail = isAvail
+	setControlText(s.lblUpdStatus, updSummary)
+	if isBusy {
+		pEnableWindow.Call(s.btnCheckUpdate, 0)
+		pEnableWindow.Call(s.btnApplyUpdate, 0)
+	} else {
+		pEnableWindow.Call(s.btnCheckUpdate, 1)
+		if canApply {
+			pEnableWindow.Call(s.btnApplyUpdate, 1)
+		} else {
+			pEnableWindow.Call(s.btnApplyUpdate, 0)
+		}
+	}
+	if prevAvail != isAvail {
+		pInvalidateRect.Call(s.lblUpdStatus, 0, 1)
+	}
 }
 
-// shellExecute は既定のアプリや PowerShell を開く。
+// shellExecute は既定のアプリを開く。
 func shellExecute(verb, file, args, dir string, show int) error {
 	ptr := func(s string) uintptr {
 		if s == "" {
@@ -253,19 +405,6 @@ func shellExecute(verb, file, args, dir string, show int) error {
 		return fmt.Errorf("ShellExecuteW に失敗しました (%d)", r)
 	}
 	return nil
-}
-
-// openUpdater は「更新を確認」ボタン。update.ps1 があれば実行し (最新か確認して必要なら更新)、
-// 無ければ最新リリースのページを開く。
-func openUpdater(dir string) {
-	script := filepath.Join(dir, "update.ps1")
-	if _, err := os.Stat(script); err == nil {
-		args := `-NoProfile -ExecutionPolicy Bypass -File "` + script + `" -NoPause`
-		if err := shellExecute("open", "powershell.exe", args, dir, swShowNormal); err == nil {
-			return
-		}
-	}
-	_ = shellExecute("open", "https://github.com/DTT-JP/mcphub/releases/latest", "", dir, swShowNormal)
 }
 
 // openLogFile は agent.log を既定のテキストエディタで開く。

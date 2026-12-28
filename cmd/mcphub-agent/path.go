@@ -34,9 +34,10 @@ func reservedWindowsName(seg string) bool {
 	if len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && base[3] >= '1' && base[3] <= '9' {
 		return true
 	}
-	// COM¹ などの上付き数字は Windows では COM1 と同じ扱い
-	if len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) {
-		switch base[3] {
+	// COM¹ などの上付き数字は Windows では COM1 と同じ扱い (UTF-8 では2バイトなので rune で判定)
+	runes := []rune(base)
+	if len(runes) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) {
+		switch runes[3] {
 		case '¹', '²', '³':
 			return true
 		}

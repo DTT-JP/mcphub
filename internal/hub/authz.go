@@ -194,6 +194,21 @@ func under(p, prefix string, fold bool) bool {
 	return p == prefix || strings.HasPrefix(p, strings.TrimSuffix(prefix, "/")+"/")
 }
 
+// isStopped は主体・端末・権限のいずれかが緊急停止中かを確認する。
+func (h *Hub) isStopped(p Principal, a Access) bool {
+	var n int
+	if a.DeviceID != "" {
+		err := h.db.QueryRow(`SELECT count(*) FROM stops WHERE scope='all'
+			OR (scope='principal' AND target=?) OR (scope='device' AND target=?) OR (scope='permission' AND target IN(?,?))`,
+			p.ID, a.DeviceID, a.Permission, stopAlias(a.Permission)).Scan(&n)
+		return err == nil && n > 0
+	}
+	err := h.db.QueryRow(`SELECT count(*) FROM stops WHERE scope='all'
+		OR (scope='principal' AND target=?) OR (scope='permission' AND target IN(?,?))`,
+		p.ID, a.Permission, stopAlias(a.Permission)).Scan(&n)
+	return err == nil && n > 0
+}
+
 // Active は権限名のない操作(自分宛の呼び出しの取得や状態変更)用。無効化と緊急停止を確認する。
 func (h *Hub) Active(p Principal) bool {
 	var n int

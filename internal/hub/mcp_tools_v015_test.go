@@ -41,12 +41,12 @@ func TestWindowInputToolSchemaIncludesPasteAndTypeKeys(t *testing.T) {
 		t.Errorf("restore_clipboard の型 = %v, want boolean", props["restore_clipboard"])
 	}
 	req, _ := sc["required"].([]string)
-	for _, k := range []string{"device_id", "window_id", "capture_id", "action"} {
+	for _, k := range []string{"device_id", "window_id"} {
 		if !slices.Contains(req, k) {
 			t.Errorf("required に %s が無い: %v", k, req)
 		}
 	}
-	for _, k := range []string{"text", "delay_ms", "restore_clipboard"} {
+	for _, k := range []string{"capture_id", "action", "text", "delay_ms", "restore_clipboard"} {
 		if slices.Contains(req, k) {
 			t.Errorf("%s は必須にしてはいけない", k)
 		}

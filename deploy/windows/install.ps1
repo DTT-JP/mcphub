@@ -65,9 +65,12 @@ if (-not $NoAcl) {
     $Admins = '*S-1-5-32-544'   # BUILTIN\Administrators
     $System = '*S-1-5-18'       # NT AUTHORITY\SYSTEM
     icacls $Dir /inheritance:r /grant:r "${Admins}:(OI)(CI)F" "${System}:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls でフォルダの権限設定に失敗しました: $Dir" }
     icacls $Exe /inheritance:r /grant:r "${Admins}:(RX)" "${System}:(RX)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls で実行ファイルの権限設定に失敗しました: $Exe" }
     Get-ChildItem $Dir -File | ForEach-Object {
         icacls $_.FullName /inheritance:r /grant:r "${Admins}:F" "${System}:F" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls でファイルの権限設定に失敗しました: $($_.FullName)" }
     }
     Write-Host 'アクセス権を管理者と SYSTEM だけにしました:' $Dir
 }

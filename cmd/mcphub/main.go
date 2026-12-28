@@ -17,6 +17,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"mcphub/internal/hub"
+	"mcphub/internal/selfupdate"
 )
 
 type config struct {
@@ -24,7 +25,6 @@ type config struct {
 	PublicURL            string   `toml:"public_url"`
 	DataDir              string   `toml:"data_dir"`
 	WebClientURL         string   `toml:"web_client_url"`
-	BoardID              string   `toml:"board_id"`
 	GeminiModel          string   `toml:"gemini_model"`
 	GeminiFallbackModels []string `toml:"gemini_fallback_models"`
 	NotifyDriver         string   `toml:"notify_driver"`
@@ -35,6 +35,16 @@ type config struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		fmt.Println("mcphub v" + hubVersion)
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "update" {
+		if err := runSelfUpdate(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	path := flag.String("config", "/etc/mcphub/hub.toml", "hub.toml のパス")
 	flag.Parse()
 	var c config
@@ -61,7 +71,7 @@ func main() {
 		case "recover":
 			code, err = h.Recover()
 		default:
-			log.Fatal("使い方: mcphub [-config hub.toml] [bootstrap|recover]")
+			log.Fatal("使い方: mcphub [-config hub.toml] [bootstrap|recover|version|update]")
 		}
 		if err != nil {
 			log.Fatal(err)
@@ -83,9 +93,6 @@ func main() {
 	}
 	h.SMTPUser = c.SMTPUser
 	h.SMTPPass = os.Getenv("SMTP_PASS")
-	if h.BoardID, err = boardID(c); err != nil {
-		log.Fatal(err)
-	}
 	go func() {
 		for {
 			h.Cleanup()
@@ -110,11 +117,55 @@ func main() {
 		srv.Shutdown(ctx)
 	}()
 	log.Printf("listening on %s", c.Listen)
-	log.Fatal(srv.ListenAndServe())
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
 }
 
-// boardID は hub.toml で明示された場合のみグローバル公開ボードを有効化する。
-// 空の場合は無効とし、各主体ごとの個別 board_id を使用する。
-func boardID(c config) (string, error) {
-	return strings.TrimSpace(c.BoardID), nil
+
+const hubVersion = "0.2.0"
+
+func runSelfUpdate(args []string) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	manifestURL := fs.String("manifest", os.Getenv("MCPHUB_UPDATE_MANIFEST"), "更新マニフェストの HTTPS URL (省略時は DTT-JP/mcphub Releases)")
+	checkOnly := fs.Bool("check", false, "確認のみ（更新は適用しない）")
+	yes := fs.Bool("yes", false, "確認を省略して適用")
+	pubKey := fs.String("pubkey", os.Getenv("MCPHUB_UPDATE_PUBKEY"), "Ed25519 公開鍵 (hex、任意)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	effectivePub := strings.TrimSpace(*pubKey)
+	if effectivePub == "" {
+		effectivePub = selfupdate.DefaultPubKey
+	}
+	opts := selfupdate.Options{ExpectedPubKey: effectivePub}
+	res, m, err := selfupdate.CheckAuto(*manifestURL, "mcphub", hubVersion, opts)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("現在: v%s / 最新: %s (%s)\n取得元: %s\n", res.CurrentVersion, res.LatestVersion, res.Platform, res.Source)
+	if !res.UpdateAvailable {
+		fmt.Println("すでに最新版です。")
+		return nil
+	}
+	if res.Notes != "" {
+		fmt.Printf("リリースノート: %s\n", res.Notes)
+	}
+	if res.AssetURL == "" {
+		return fmt.Errorf("この環境 (%s) 向けのリリースファイルが見つかりません", res.Platform)
+	}
+	if *checkOnly {
+		return nil
+	}
+	if !*yes {
+		return fmt.Errorf("適用するには --yes を付けて再実行してください")
+	}
+	if effectivePub == "" {
+		fmt.Fprintln(os.Stderr, "警告: Ed25519 公開鍵 (--pubkey / MCPHUB_UPDATE_PUBKEY) が未指定のため、HTTPS と SHA-256 のみで検証します。")
+	}
+	if err := selfupdate.ApplyManifest(m, hubVersion, effectivePub, opts); err != nil {
+		return err
+	}
+	fmt.Printf("%s に更新しました。サービスを再起動してください。\n", res.LatestVersion)
+	return nil
 }

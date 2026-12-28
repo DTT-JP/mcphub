@@ -30,7 +30,6 @@ type Hub struct {
 	db      *sql.DB
 	defs    map[string]bound
 	now     func() time.Time
-	BoardID string
 
 	challenges map[string]challenge
 	mu         sync.Mutex
@@ -61,7 +60,7 @@ type Hub struct {
 
 	// 管理者向け SSE (/api/admin/events) の購読者
 	adminSubMu sync.Mutex
-	adminSubs  map[chan adminEvent]struct{}
+	adminSubs  map[chan adminEvent]string
 
 	// 外部AI のモデルキャッシュと実行中タスクのキャンセル関数
 	aiMu           sync.Mutex
@@ -90,7 +89,7 @@ func Open(dbPath string) (*Hub, error) {
 		agents:     map[string]*agentState{},
 		geminiBase: geminiURL,
 		subs:       map[*subscriber]struct{}{},
-		adminSubs:  map[chan adminEvent]struct{}{},
+		adminSubs:  map[chan adminEvent]string{},
 		aiCancels:  map[string]context.CancelFunc{},
 		cimdCache:  map[string]cimdEntry{},
 	}
@@ -175,6 +174,16 @@ func Open(dbPath string) (*Hub, error) {
 		{"files", "logical_id", "TEXT"},
 		{"files", "version", "INTEGER NOT NULL DEFAULT 1"},
 		{"files", "is_latest", "INTEGER NOT NULL DEFAULT 1"},
+		{"mail", "thread_id", "TEXT"},
+		{"mail", "priority", "TEXT NOT NULL DEFAULT 'normal'"},
+		{"mail", "status_tag", "TEXT NOT NULL DEFAULT ''"},
+		{"mail_recipients", "role", "TEXT NOT NULL DEFAULT 'to'"},
+		{"mail", "refs", "TEXT NOT NULL DEFAULT '[]'"},
+		{"principals", "os", "TEXT NOT NULL DEFAULT ''"},
+		{"principals", "display", "TEXT NOT NULL DEFAULT ''"},
+		{"principals", "capabilities", "TEXT NOT NULL DEFAULT '[]'"},
+		{"approvals", "reason", "TEXT NOT NULL DEFAULT ''"},
+		{"approvals", "risk", "TEXT NOT NULL DEFAULT 'medium'"},
 	} {
 		if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, c[0], c[1]).Scan(&n); err != nil {
 			return nil, err
@@ -189,7 +198,24 @@ func Open(dbPath string) (*Hub, error) {
 		CREATE INDEX IF NOT EXISTS calls_remind ON calls(state,reminded_at,expires_at);
 		CREATE INDEX IF NOT EXISTS files_name_latest ON files(name,is_latest);
 		CREATE INDEX IF NOT EXISTS files_logical ON files(logical_id,version);
-		UPDATE files SET logical_id=id WHERE logical_id IS NULL OR logical_id='';`); err != nil {
+		UPDATE files SET logical_id=id WHERE logical_id IS NULL OR logical_id='';
+		UPDATE mail SET thread_id=id WHERE thread_id IS NULL OR thread_id='';
+		CREATE INDEX IF NOT EXISTS mail_thread ON mail(thread_id,seq);
+		CREATE TABLE IF NOT EXISTS activity(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+			kind TEXT NOT NULL CHECK(kind IN('mail','call','board','file','cmd','input','approval','stop')),
+			at INTEGER NOT NULL, actor_id TEXT NOT NULL DEFAULT '', target_id TEXT NOT NULL DEFAULT '',
+			ai_to_ai INTEGER NOT NULL DEFAULT 0, flagged INTEGER NOT NULL DEFAULT 0, flag_reason TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL DEFAULT '', ref_type TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '',
+			reviewed INTEGER NOT NULL DEFAULT 0, review_status TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '',
+			reviewed_by TEXT NOT NULL DEFAULT '', reviewed_at INTEGER);
+		CREATE INDEX IF NOT EXISTS activity_at ON activity(at,seq);
+		CREATE INDEX IF NOT EXISTS activity_kind ON activity(kind,seq);
+		CREATE INDEX IF NOT EXISTS activity_ai ON activity(ai_to_ai,seq);
+		CREATE INDEX IF NOT EXISTS activity_flagged ON activity(flagged,reviewed,seq);
+		CREATE TABLE IF NOT EXISTS screen_logs(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL, actor_id TEXT NOT NULL DEFAULT '', actor_kind TEXT NOT NULL DEFAULT '', device_id TEXT NOT NULL DEFAULT '', window_id TEXT NOT NULL DEFAULT '', capture_id TEXT NOT NULL DEFAULT '', action TEXT NOT NULL DEFAULT '', mime TEXT NOT NULL DEFAULT '', width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, image_file TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0);
+		CREATE INDEX IF NOT EXISTS screen_logs_at ON screen_logs(at);
+		CREATE INDEX IF NOT EXISTS screen_logs_device ON screen_logs(device_id,seq);
+		CREATE INDEX IF NOT EXISTS screen_logs_capture ON screen_logs(capture_id);`); err != nil {
 		return nil, fmt.Errorf("schema index: %w", err)
 	}
 	// device 以外の主体に個別ボードIDが無ければ割り当てる
@@ -314,6 +340,9 @@ func (h *Hub) Recover() (string, error) {
 func (h *Hub) Cleanup() {
 	days := h.setting("audit_retention_days")
 	h.db.Exec(`DELETE FROM audit WHERE at<?`, h.now().AddDate(0, 0, -int(days)).Unix())
+	actDays := h.setting("activity_retention_days")
+	h.db.Exec(`DELETE FROM activity WHERE at<?`, h.now().AddDate(0, 0, -int(actDays)).Unix())
+	h.cleanupScreenLogs()
 	h.db.Exec(`DELETE FROM codes WHERE expires_at<?`, h.now().Unix())
 	h.db.Exec(`DELETE FROM calls WHERE state NOT IN('pending','claimed') AND updated_at<?`,
 		h.now().Add(-time.Duration(h.setting("history_retention_hours"))*time.Hour).Unix())

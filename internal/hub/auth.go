@@ -291,6 +291,7 @@ func (h *Hub) listClients(_ *http.Request, s *session) (int, any, *apiError) {
 		}
 		items = append(items, map[string]any{"id": id, "name": name, "created_at": rfc(at)})
 	}
+	rows.Close()
 	h.audit(s.ID, "admin.clients.list", "", true, "")
 	return 200, map[string]any{"items": items}, nil
 }

@@ -24,6 +24,14 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+    throw ('無効なリポジトリ名です: ' + $Repo)
+}
+if ($Version -ne '' -and $Version -notmatch '^v?[0-9A-Za-z._-]+$') {
+    throw ('無効なバージョン指定です: ' + $Version)
+}
 
 function Test-Admin {
     $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -34,8 +42,8 @@ function Test-Admin {
 if (-not (Test-Admin)) {
     Write-Host '管理者権限が必要です。UAC の確認が出たら「はい」を押してください...'
     $hostExe = (Get-Process -Id $PID).Path
-    $fwd = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Repo', $Repo)
-    if ($Version -ne '') { $fwd += @('-Version', $Version) }
+    $fwd = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Repo', ('"' + $Repo + '"'))
+    if ($Version -ne '') { $fwd += @('-Version', ('"' + $Version + '"')) }
     if ($Check) { $fwd += '-Check' }
     if ($Force) { $fwd += '-Force' }
     if ($NoPause) { $fwd += '-NoPause' }
@@ -55,7 +63,8 @@ function Get-ExpectedHash {
         $t = $line.Trim() -split '\s+'
         if ($t.Length -ge 2) {
             $n = $t[1].TrimStart('*')
-            if ($n -eq $Name) { return $t[0].ToLower() }
+            $h = $t[0].ToLower()
+            if ($n -eq $Name -and $h -match '^[0-9a-f]{64}$') { return $h }
         }
     }
     return ''
@@ -107,10 +116,11 @@ function Install-Replace {
             [System.IO.File]::Replace($tmp, $Dst, $null)
             return
         } catch {
+            Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
+            throw ('ファイルを原子的に入れ替えできませんでした: ' + $Dst + ' (' + $_.Exception.Message + ')')
         }
     }
-    [System.IO.File]::Copy($tmp, $Dst, $true)
-    Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
+    [System.IO.File]::Move($tmp, $Dst)
 }
 
 $exitCode = 0
@@ -169,7 +179,8 @@ try {
     }
 
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $tmpDir = Join-Path $env:TEMP ('mcphub-update-' + $stamp)
+    $rand = [guid]::NewGuid().ToString('N')
+    $tmpDir = Join-Path $env:TEMP ('mcphub-update-' + $stamp + '-' + $rand)
     New-Item -ItemType Directory -Force $tmpDir | Out-Null
     $base = 'https://github.com/' + $Repo + '/releases/download/' + $target
     $ProgressPreference = 'SilentlyContinue'
@@ -221,10 +232,16 @@ try {
         }
     }
 
-    # 入れ替え
-    Install-Replace -Src (Join-Path $tmpDir 'mcphub-agent.exe') -Dst $Exe
-    if ($hasHubctl) {
-        Install-Replace -Src (Join-Path $tmpDir 'hubctl.exe') -Dst $Hubctl
+    # 入れ替え (失敗時は必ずバックアップから戻す)
+    try {
+        Install-Replace -Src (Join-Path $tmpDir 'mcphub-agent.exe') -Dst $Exe
+        if ($hasHubctl) {
+            Install-Replace -Src (Join-Path $tmpDir 'hubctl.exe') -Dst $Hubctl
+        }
+    } catch {
+        Write-Host ('[エラー] ファイルの入れ替えに失敗しました。前のバイナリに戻します: ' + $_.Exception.Message)
+        Restore-Backup
+        throw
     }
 
     # 新しい exe が動くか確かめる

@@ -1,0 +1,180 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"mcphub/internal/selfupdate"
+)
+
+const updateCheckInterval = 6 * time.Hour
+
+type updateState struct {
+	mu              sync.Mutex
+	checking        bool
+	applying        bool
+	lastChecked     time.Time
+	latestVersion   string
+	updateAvailable bool
+	notes           string
+	lastErr         string
+	manifest        *selfupdate.Manifest
+	notifiedVersion string
+}
+
+var updState updateState
+
+func startPeriodicUpdateCheck(ctx context.Context) {
+	go func() {
+		// Short initial delay so startup UI and pairing/heartbeat settle first.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(15 * time.Second):
+		}
+		checkUpdateAsync(false)
+
+		t := time.NewTicker(updateCheckInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				checkUpdateAsync(false)
+			}
+		}
+	}()
+}
+
+func updateOptions() (string, string, selfupdate.Options) {
+	manifestURL := strings.TrimSpace(os.Getenv("MCPHUB_UPDATE_MANIFEST"))
+	pubKey := strings.TrimSpace(os.Getenv("MCPHUB_UPDATE_PUBKEY"))
+	if pubKey == "" {
+		pubKey = selfupdate.DefaultPubKey
+	}
+	return manifestURL, pubKey, selfupdate.Options{ExpectedPubKey: pubKey}
+}
+
+func checkUpdateAsync(userInitiated bool) {
+	updState.mu.Lock()
+	if updState.checking || updState.applying {
+		updState.mu.Unlock()
+		return
+	}
+	updState.checking = true
+	updState.lastErr = ""
+	updState.mu.Unlock()
+
+	go func() {
+		manifestURL, _, opts := updateOptions()
+		res, m, err := selfupdate.CheckAuto(manifestURL, "mcphub-agent", agentVersion, opts)
+		updState.mu.Lock()
+		updState.checking = false
+		updState.lastChecked = time.Now()
+		var notifyVer string
+		if err != nil {
+			updState.lastErr = err.Error()
+		} else {
+			updState.lastErr = ""
+			updState.latestVersion = res.LatestVersion
+			updState.updateAvailable = res.UpdateAvailable && res.AssetURL != ""
+			updState.notes = res.Notes
+			updState.manifest = m
+			if updState.updateAvailable && updState.notifiedVersion != res.LatestVersion {
+				updState.notifiedVersion = res.LatestVersion
+				notifyVer = res.LatestVersion
+			}
+		}
+		updState.mu.Unlock()
+
+		if notifyVer != "" {
+			showBalloon("MCP Hub Agent 更新", fmt.Sprintf("新しいバージョン %s があります。状態画面から更新できます。", notifyVer))
+		} else if userInitiated && err == nil && res != nil && res.UpdateAvailable && res.AssetURL == "" {
+			showBalloon("MCP Hub Agent 更新確認", fmt.Sprintf("新しいバージョン %s がありますが、この環境向けのファイルが見つかりませんでした。", res.LatestVersion))
+		} else if userInitiated && err == nil && res != nil && !res.UpdateAvailable {
+			showBalloon("MCP Hub Agent", fmt.Sprintf("最新バージョン (%s) を使用しています。", agentVersion))
+		} else if userInitiated && err != nil {
+			showBalloon("MCP Hub Agent 更新確認エラー", "更新の確認に失敗しました。状態画面で詳細を確認してください。")
+		}
+	}()
+}
+
+func applyUpdateAsync() {
+	updState.mu.Lock()
+	if updState.checking || updState.applying || !updState.updateAvailable || updState.manifest == nil {
+		updState.mu.Unlock()
+		return
+	}
+	m := updState.manifest
+	targetVer := updState.latestVersion
+	updState.applying = true
+	updState.lastErr = ""
+	updState.mu.Unlock()
+
+	go func() {
+		_, pubKey, opts := updateOptions()
+		err := selfupdate.ApplyManifest(m, agentVersion, pubKey, opts)
+		updState.mu.Lock()
+		updState.applying = false
+		if err != nil {
+			updState.lastErr = err.Error()
+		} else {
+			updState.updateAvailable = false
+			updState.lastErr = ""
+		}
+		updState.mu.Unlock()
+
+		if err != nil {
+			showBalloon("MCP Hub Agent 更新エラー", "更新の適用に失敗しました: "+err.Error())
+			return
+		}
+		showBalloon("MCP Hub Agent 更新完了", fmt.Sprintf("%s に更新しました。エージェントを再起動すると反映されます。", targetVer))
+	}()
+}
+
+func updateStatusSnapshot() (summary string, canApply bool, isBusy bool, isAvail bool) {
+	updState.mu.Lock()
+	defer updState.mu.Unlock()
+
+	if updState.applying {
+		return "アップデートを適用中...", false, true, false
+	}
+	if updState.checking {
+		return "更新を確認中 (DTT-JP/mcphub Releases)...", false, true, false
+	}
+	if updState.lastErr != "" {
+		return "確認エラー: " + truncateOneLine(updState.lastErr, 54), false, false, false
+	}
+	if updState.updateAvailable {
+		return fmt.Sprintf("新しいバージョン %s が利用可能です", updState.latestVersion), true, false, true
+	}
+	if !updState.lastChecked.IsZero() {
+		return fmt.Sprintf("最新版です（最終確認 %s）", updState.lastChecked.Format("15:04")), false, false, false
+	}
+	return "定期確認待機中（6時間ごと）", false, false, false
+}
+
+func truncateOneLine(s string, maxRunes int) string {
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+func availableUpdateVersion() string {
+	updState.mu.Lock()
+	defer updState.mu.Unlock()
+	if updState.updateAvailable {
+		return updState.latestVersion
+	}
+	return ""
+}

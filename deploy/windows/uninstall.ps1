@@ -49,7 +49,11 @@ if (-not $SkipExeRemoval) {
 }
 
 if ($RemoveAll) {
-    Remove-Item $Dir -Recurse -Force -ErrorAction SilentlyContinue
+    $resolved = (Resolve-Path -Path $Dir -ErrorAction SilentlyContinue).Path
+    if (-not $resolved -or $resolved -match '^[A-Za-z]:\?$' -or $resolved -eq $env:SystemRoot -or $resolved -eq $env:ProgramFiles) {
+        throw "危険なパスのため -RemoveAll を中止しました: $Dir"
+    }
+    Remove-Item $resolved -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host 'MCP Hub Agent をアンインストールしました。'

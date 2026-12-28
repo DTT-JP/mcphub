@@ -3,6 +3,7 @@
 package main
 
 import (
+	"sync"
 	"bytes"
 	_ "embed"
 	"encoding/binary"
@@ -24,7 +25,10 @@ var icoPaused []byte
 //go:embed icons/mcphub-offline.ico
 var icoOffline []byte
 
-var hiconCache = map[string]uintptr{}
+var (
+	hiconCacheMu sync.Mutex
+	hiconCache   = map[string]uintptr{}
+)
 
 func iconDataFor(state string) []byte {
 	switch state {
@@ -184,6 +188,8 @@ func hiconFromNRGBA(img *image.NRGBA) uintptr {
 
 // stateHICON は状態 (online/paused/offline) と大きさの HICON を返す (キャッシュ)。
 func stateHICON(state string, size int) uintptr {
+	hiconCacheMu.Lock()
+	defer hiconCacheMu.Unlock()
 	key := fmt.Sprintf("%s@%d", state, size)
 	if h, ok := hiconCache[key]; ok {
 		return h

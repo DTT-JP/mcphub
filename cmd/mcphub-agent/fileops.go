@@ -270,13 +270,19 @@ func (fs fileOps) Delete(rawPath string) error {
 		if len(entries) > 0 {
 			return jobErr("conflict", "空でないフォルダは削除しません")
 		}
-		if os.Remove(osP) != nil {
+		if err := deleteFileByVerifiedPath(osP); err != nil {
+			if _, ok := err.(*jobError); ok {
+				return err
+			}
 			return jobErr("io_error", "削除できません")
 		}
 		return nil
 	}
 	f.Close()
-	if os.Remove(osP) != nil {
+	if err := deleteFileByVerifiedPath(osP); err != nil {
+		if _, ok := err.(*jobError); ok {
+			return err
+		}
 		return jobErr("io_error", "削除できません")
 	}
 	return nil

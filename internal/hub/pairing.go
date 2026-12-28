@@ -3,6 +3,7 @@ package hub
 import (
 	"crypto/rand"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -59,43 +60,84 @@ func (h *Hub) startPairing(r *http.Request, _ *session) (int, any, *apiError) {
 	return 201, map[string]any{"id": id, "code": code, "poll_secret": secret}, nil
 }
 
+// normalizePairingCode は前後空白とハイフン・空白を除去して大文字化し、8桁英数字か検証する。
+func normalizePairingCode(raw string) (string, bool) {
+	cleaned := strings.TrimSpace(raw)
+	cleaned = strings.ReplaceAll(cleaned, "-", "")
+	cleaned = strings.ReplaceAll(cleaned, " ", "")
+	cleaned = strings.ReplaceAll(cleaned, "	", "")
+	cleaned = strings.ToUpper(cleaned)
+	if len(cleaned) != 8 {
+		return "", false
+	}
+	for i := 0; i < len(cleaned); i++ {
+		c := cleaned[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return "", false
+		}
+	}
+	return cleaned, true
+}
+
 // 同じ名前の主体があるときは拒否する(既存の人になりすませないように)。
 func (h *Hub) approvePairing(r *http.Request, s *session) (int, any, *apiError) {
 	var in struct{ Code string }
 	if e := decode(r, &in); e != nil {
 		return 0, nil, e
 	}
+	code, ok := normalizePairingCode(in.Code)
+	if !ok {
+		return 0, nil, failEx(400, "PAIRING_INVALID_CODE", "ペアリングキーは8桁の英数字で入力してください", false, false, "ハイフンを除いた8桁の英数字を確認してください")
+	}
 	var id, data string
-	if h.db.QueryRow(`SELECT id,data FROM codes WHERE type='pairing' AND hash=? AND expires_at>?`,
-		hashToken(strings.ToUpper(in.Code)), h.now().Unix()).Scan(&id, &data) != nil {
-		return 0, nil, errNotFound
+	var expiresAt int64
+	var usedAt sql.NullInt64
+	err := h.db.QueryRow(`SELECT id,data,expires_at,used_at FROM codes WHERE type='pairing' AND hash=?`,
+		hashToken(code)).Scan(&id, &data, &expiresAt, &usedAt)
+	if err == sql.ErrNoRows {
+		return 0, nil, failEx(404, "PAIRING_INVALID_CODE", "該当するペアリングキーが見つかりません", false, false, "端末に表示されている8桁キーを再確認してください")
+	}
+	if err != nil {
+		return 0, nil, errInternal
 	}
 	var p pairing
 	if json.Unmarshal([]byte(data), &p) != nil {
 		return 0, nil, errInternal
 	}
-	if p.PrincipalID != "" {
-		return 0, nil, fail(409, "conflict", "承認済みです")
+	if p.PrincipalID != "" || usedAt.Valid {
+		return 0, nil, failEx(409, "PAIRING_ALREADY_USED", "このペアリングキーはすでに使用されています", false, false, "新しいキーを発行してください")
 	}
+	if expiresAt <= h.now().Unix() {
+		return 0, nil, failEx(410, "PAIRING_EXPIRED", "このペアリングキーは有効期限切れです", false, false, "端末側で新しいキーを再発行してください")
+	}
+	tx, err := h.db.Begin()
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer tx.Rollback()
 	if p.Kind == "client" { // 持ち主のクライアントを追加する
-		id, err := h.addClient(s.ID, p.Name, p.Keys)
-		if err != nil {
+		cid := randString(12)
+		if _, err := tx.Exec(`INSERT INTO clients(id,principal_id,name,client_key,user_key,created_at) VALUES(?,?,?,?,?,?)`,
+			cid, s.ID, p.Name, p.Keys.ClientKey, p.Keys.UserKey, h.now().Unix()); err != nil {
 			return 0, nil, errInternal
 		}
-		p.PrincipalID = id
+		p.PrincipalID = cid
 	} else {
 		p.PrincipalID = randString(12)
-		if _, err := h.db.Exec(`INSERT INTO principals(id,name,kind,created_at) VALUES(?,?,?,?)`,
+		if _, err := tx.Exec(`INSERT INTO principals(id,name,kind,created_at) VALUES(?,?,?,?)`,
 			p.PrincipalID, p.Name, p.Kind, h.now().Unix()); err != nil {
 			return 0, nil, fail(409, "conflict", "同じ名前があります")
 		}
 	}
 	updated, _ := json.Marshal(p)
-	res, err := h.db.Exec(`UPDATE codes SET data=? WHERE id=? AND data=?`, string(updated), id, data)
+	res, err := tx.Exec(`UPDATE codes SET data=? WHERE id=? AND data=? AND used_at IS NULL AND expires_at>?`, string(updated), id, data, h.now().Unix())
 	if err != nil {
 		return 0, nil, errInternal
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
+		return 0, nil, failEx(409, "PAIRING_ALREADY_USED", "このペアリングキーはすでに使用されています", false, false, "新しいキーを発行してください")
+	}
+	if tx.Commit() != nil {
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "pairing.approve", p.PrincipalID, true, p.Kind)

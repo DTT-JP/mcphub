@@ -2,12 +2,12 @@ package hub
 
 import (
 	"crypto/sha256"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -21,8 +21,10 @@ var errConflict = fail(409, "conflict", "claim済みか、leaseが切れてい�
 type Call struct {
 	Seq       int64  `json:"seq"`
 	ID        string `json:"id"`
-	CreatorID string `json:"creator_id,omitempty"`
-	TargetID  string `json:"target_id"`
+	CreatorID   string `json:"creator_id,omitempty"`
+	CreatorName string `json:"creator_name,omitempty"`
+	TargetID    string `json:"target_id"`
+	TargetName  string `json:"target_name,omitempty"`
 	Kind      string `json:"kind,omitempty"`
 	Urgency   string `json:"urgency"`
 	State     string `json:"state"`
@@ -207,8 +209,13 @@ func (h *Hub) SweepReminders() {
 }
 
 func (h *Hub) queryCalls(where string, args ...any) ([]Call, error) {
+	args = append(args, 200)
+	return h.queryCallsLimit(where, "seq ASC", args...)
+}
+
+func (h *Hub) queryCallsLimit(where, orderBy string, args ...any) ([]Call, error) {
 	rows, err := h.db.Query(`SELECT seq,id,creator_id,target_id,kind,urgency,state,coalesce(claim_id,''),not_before,expires_at,
-		coalesce(detail_ref,''),coalesce(result_ref,''),updated_at FROM calls `+where+` ORDER BY seq LIMIT 200`, args...)
+		coalesce(detail_ref,''),coalesce(result_ref,''),updated_at FROM calls `+where+` ORDER BY `+orderBy+` LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +239,7 @@ func (h *Hub) queryCalls(where string, args ...any) ([]Call, error) {
 }
 
 func (h *Hub) listCalls(r *http.Request, s *session) (int, any, *apiError) {
-	from, e := after(r)
+	p, e := h.parseListParams(r, "asc")
 	if e != nil {
 		return 0, nil, e
 	}
@@ -242,14 +249,47 @@ func (h *Hub) listCalls(r *http.Request, s *session) (int, any, *apiError) {
 	if h.sweep() != nil {
 		return 0, nil, errInternal
 	}
-	items, err := h.queryCalls(`WHERE target_id=? AND seq>?`, s.ID, from)
+	q := r.URL.Query()
+	where := []string{"target_id=?"}
+	args := []any{s.ID}
+	p.applyCursorWhere("seq", "updated_at", &where, &args)
+	if v := strings.TrimSpace(q.Get("status")); v != "" {
+		if !slices.Contains([]string{"pending", "claimed", "done", "failed", "cancelled", "expired"}, v) {
+			return 0, nil, failEx(400, "bad_request", "不明な status です: "+v, false, false, "")
+		}
+		where = append(where, "state=?")
+		args = append(args, v)
+	}
+	if v, present, ok := parseOptionalBool(q.Get("unread_only")); !ok {
+		return 0, nil, errBad
+	} else if present && v {
+		where = append(where, "state='pending'")
+	}
+	if p.Q != "" {
+		like := likeContains(p.Q)
+		where = append(where, `(coalesce(detail_ref,'') LIKE ? ESCAPE '\' OR coalesce(result_ref,'') LIKE ? ESCAPE '\' OR kind LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like)
+	}
+	args = append(args, p.Limit+1)
+	items, err := h.queryCallsLimit(`WHERE `+strings.Join(where, " AND "), p.orderSQL("seq"), args...)
 	if err != nil {
 		return 0, nil, errInternal
 	}
-	if len(items) > 0 {
-		from = items[len(items)-1].Seq
+	h.enrichCallNames(items)
+	hasMore := len(items) > p.Limit
+	if hasMore {
+		items = items[:p.Limit]
 	}
-	return 200, map[string]any{"items": items, "next_after": from}, nil
+	var minSeq, maxSeq int64
+	for _, it := range items {
+		if minSeq == 0 || it.Seq < minSeq {
+			minSeq = it.Seq
+		}
+		if it.Seq > maxSeq {
+			maxSeq = it.Seq
+		}
+	}
+	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 }
 
 // parseTime は省略なら def を返す。
@@ -274,6 +314,9 @@ func (h *Hub) createCall(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, e
 	}
 	if h.Authorize(Access{Permission: "call.create"}, s.Principal) != Allow {
+		if h.isStopped(s.Principal, Access{Permission: "call.create"}) {
+			return 0, nil, permissionStoppedError("call.create")
+		}
 		return 0, nil, errForbid
 	}
 	if in.Urgency == "" {
@@ -298,13 +341,18 @@ func (h *Hub) createCall(r *http.Request, s *session) (int, any, *apiError) {
 	if ce != nil {
 		return 0, nil, ce
 	}
+	ev, err := h.recordActivityTx(tx, "call", s.ID, in.TargetID, "呼び出し("+in.Kind+"/"+cc.Urgency+"): "+in.DetailRef, "call", cc.ID, false, "")
+	if err != nil {
+		return 0, nil, errInternal
+	}
 	if tx.Commit() != nil {
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
+	h.emitActivityEvents([]activityPendingEvent{ev})
 	h.emit(resCalls, in.TargetID)
 	h.notifyCallTrigger(cc.Seq, cc.ID, in.TargetID)
-	out := map[string]any{"id": cc.ID, "urgency": cc.Urgency, "expires_at": cc.ExpiresAt}
+	out := map[string]any{"id": cc.ID, "call_id": cc.ID, "urgency": cc.Urgency, "expires_at": cc.ExpiresAt}
 	if cc.DowngradedReason != "" {
 		out["requested_urgency"] = cc.RequestedUrgency
 		out["downgraded_reason"] = cc.DowngradedReason
@@ -401,12 +449,10 @@ func (h *Hub) board(w http.ResponseWriter, r *http.Request) {
 	}
 	bid := r.PathValue("board_id")
 	var targetFilter string
-	isGlobal := h.BoardID != "" && subtle.ConstantTimeCompare([]byte(bid), []byte(h.BoardID)) == 1
-	if !isGlobal {
-		if bid == "" || h.db.QueryRow(`SELECT id FROM principals WHERE board_id=? AND kind<>'device' AND disabled=0`, bid).Scan(&targetFilter) != nil {
-			write(w, 404, errNotFound)
-			return
-		}
+	// v0.2.0: グローバル公開ボード廃止。AI単位の個別 board_id のみ許可。
+	if bid == "" || h.db.QueryRow(`SELECT id FROM principals WHERE board_id=? AND kind<>'device' AND disabled=0`, bid).Scan(&targetFilter) != nil {
+		write(w, 404, errNotFound)
+		return
 	}
 	var items []Call
 	err := h.sweep()
@@ -447,4 +493,30 @@ func (h *Hub) board(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Write(body)
+}
+
+func (h *Hub) enrichCallNames(items []Call) {
+	if len(items) == 0 {
+		return
+	}
+	cache := map[string]string{}
+	lookup := func(id string) string {
+		if id == "" {
+			return ""
+		}
+		if n, ok := cache[id]; ok {
+			return n
+		}
+		var n string
+		if h.db.QueryRow(`SELECT coalesce(name,'') FROM principals WHERE id=?`, id).Scan(&n) == nil {
+			cache[id] = n
+		} else {
+			cache[id] = ""
+		}
+		return cache[id]
+	}
+	for i := range items {
+		items[i].CreatorName = lookup(items[i].CreatorID)
+		items[i].TargetName = lookup(items[i].TargetID)
+	}
 }

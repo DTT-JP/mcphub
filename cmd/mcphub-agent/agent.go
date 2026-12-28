@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const agentVersion = "v0.1.7"
+const agentVersion = "v0.2.0"
 
 // exitError はコマンドが 0 以外で終わったことを表す。
 type exitError struct{ code int }
@@ -415,7 +415,35 @@ func (a *Agent) execute(ctx context.Context, j job, em *emitter) (*execResult, e
 		}
 		b, _ := json.Marshal(c)
 		return &execResult{stdout: b}, nil
+	case "clipboard_get":
+		res, err := a.clipboardGet()
+		if err != nil {
+			return nil, err
+		}
+		b, _ := json.Marshal(res)
+		return &execResult{stdout: b}, nil
+	case "clipboard_set":
+		if err := a.clipboardSet(strArg(j.Args, "text")); err != nil {
+			return nil, err
+		}
+		return &execResult{stdout: []byte("{}")}, nil
+	case "window_elements":
+		els, err := a.windowElements(strArg(j.Args, "window_id"))
+		if err != nil {
+			return nil, err
+		}
+		if els == nil {
+			els = []UIElement{}
+		}
+		b, err := json.Marshal(els)
+		return &execResult{stdout: b}, err
 	case "input":
+		if hasBatchInput(j.Args) {
+			if err := a.inputBatchOp(ctx, j.Args); err != nil {
+				return nil, err
+			}
+			return &execResult{stdout: []byte("{}")}, nil
+		}
 		op, err := parseInputOp(j.Args)
 		if err != nil {
 			return nil, err
@@ -473,9 +501,11 @@ func (a *Agent) runCommandJob(ctx context.Context, j job, em *emitter) (*execRes
 		return nil, jobErr("bad_args", "command か cwd が不正です")
 	}
 	if req.Cwd != "" {
-		if _, err := ValidatePath(req.Cwd); err != nil {
+		norm, err := ValidatePath(req.Cwd)
+		if err != nil {
 			return nil, err
 		}
+		req.Cwd = norm
 	}
 	var mu sync.Mutex
 	emit := func(stream string, data []byte) {
@@ -504,7 +534,7 @@ func (a *Agent) pushJob(ctx context.Context, j job) (*execResult, error) {
 	}
 	defer f.Close()
 	h := sha256.New()
-	r := io.TeeReader(f, h)
+	r := io.TeeReader(io.LimitReader(f, size), h)
 	if err := a.c.upload(ctx, j.ID, r, size); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

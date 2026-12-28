@@ -15,7 +15,9 @@ const (
 	trayCallbackMsg = 0x8001 // WM_APP+1
 	trayCmdOpen     = 1
 	trayCmdToggle   = 2
-	trayCmdQuit     = 3
+	trayCmdQuit        = 3
+	trayCmdCheckUpdate = 4
+	trayCmdApplyUpdate = 5
 
 	nimAdd    = 0
 	nimDelete = 2
@@ -131,7 +133,9 @@ func createTrayWindow(a *Agent, info trayInfo, quit func()) uintptr {
 		HIcon:         stateHICON(statusKeyOnline, 32),
 		LpszClassName: className,
 	}
-	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	if atom, _, err := pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 && err != syscall.Errno(1410) {
+		return 0
+	}
 	hwnd, _, _ := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(utf16Ptr("MCP Hub Agent"))),
 		0, 0, 0, 0, 0, 0, 0, hinst, 0)
 	if hwnd == 0 {
@@ -277,6 +281,11 @@ func showTrayMenu(hwnd uintptr) {
 	menu, _, _ := pCreatePopupMenu.Call()
 	pAppendMenuW.Call(menu, mfString, trayCmdOpen, uintptr(unsafe.Pointer(utf16Ptr("状態を開く"))))
 	pAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	pAppendMenuW.Call(menu, mfString, trayCmdCheckUpdate, uintptr(unsafe.Pointer(utf16Ptr("更新を確認"))))
+	if updVer := availableUpdateVersion(); updVer != "" {
+		pAppendMenuW.Call(menu, mfString, trayCmdApplyUpdate, uintptr(unsafe.Pointer(utf16Ptr("アップデートを適用 ("+updVer+")"))))
+	}
+	pAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	pAppendMenuW.Call(menu, mfString, trayCmdToggle, uintptr(unsafe.Pointer(utf16Ptr(label))))
 	pAppendMenuW.Call(menu, mfString, trayCmdQuit, uintptr(unsafe.Pointer(utf16Ptr("終了 (エージェントを閉じる)"))))
 	var pt wPOINT
@@ -287,6 +296,11 @@ func showTrayMenu(hwnd uintptr) {
 	switch cmd {
 	case trayCmdOpen:
 		openStatusWindow()
+	case trayCmdCheckUpdate:
+		checkUpdateAsync(true)
+	case trayCmdApplyUpdate:
+		openStatusWindow()
+		confirmAndApplyUpdate(statusWin.hwnd)
 	case trayCmdToggle:
 		toggleLocalStop()
 	case trayCmdQuit:

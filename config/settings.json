@@ -343,5 +343,30 @@
     "default": 8192,
     "min": 256,
     "max": 65536
+  },
+  "list_limit_default": {
+    "default": 50,
+    "min": 1,
+    "max": 200
+  },
+  "list_limit_max": {
+    "default": 200,
+    "min": 1,
+    "max": 500
+  },
+  "activity_retention_days": {
+    "default": 90,
+    "min": 7,
+    "max": 365
+  },
+  "screen_log_retention_days": {
+    "default": 7,
+    "min": 1,
+    "max": 90
+  },
+  "screen_log_max_count": {
+    "default": 200,
+    "min": 10,
+    "max": 2000
   }
 }

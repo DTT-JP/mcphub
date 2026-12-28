@@ -150,7 +150,7 @@ func (h *Hub) authorizeRequest(w http.ResponseWriter, r *http.Request) {
 	res := q.Get("resource")
 	if q.Get("response_type") != "code" || q.Get("code_challenge_method") != "S256" || !validPKCE(q.Get("code_challenge")) ||
 		(res != "" && res != h.resourceURL() && res != h.PublicURL) || h.WebClientURL == "" ||
-		len(q.Get("state")) > 512 {
+		len(q.Get("state")) > 4096 {
 		h.oauthError(w, 400, "invalid_request")
 		return
 	}
@@ -232,31 +232,48 @@ func displayName(s string) string {
 // clientPrincipal は OAuth クライアントごとのAIを返す。権限は持ち主があとで付ける。
 // CIMD のクライアントは初めて許可されたときに oauth_clients にも記録する。
 func (h *Hub) clientPrincipal(client, name, redirect string) (string, error) {
+	tx, err := h.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
 	var id string
-	if h.db.QueryRow(`SELECT coalesce(principal_id,'') FROM oauth_clients WHERE id=?`, client).Scan(&id) == nil && id != "" {
+	if tx.QueryRow(`SELECT coalesce(principal_id,'') FROM oauth_clients WHERE id=?`, client).Scan(&id) == nil && id != "" {
 		return id, nil
 	}
 	var exists int
-	if h.db.QueryRow(`SELECT count(*) FROM oauth_clients WHERE id=?`, client).Scan(&exists) == nil && exists == 0 {
+	if tx.QueryRow(`SELECT count(*) FROM oauth_clients WHERE id=?`, client).Scan(&exists) == nil && exists == 0 {
 		var total int
-		h.db.QueryRow(`SELECT count(*) FROM oauth_clients`).Scan(&total)
-		if total >= int(h.setting("oauth_client_max")) {
+		tx.QueryRow(`SELECT count(*) FROM oauth_clients`).Scan(&total)
+		if total >= int(h.settingQ(tx, "oauth_client_max")) {
 			return "", errTooManyClients
 		}
 		list, _ := json.Marshal([]string{redirect})
-		if _, err := h.db.Exec(`INSERT OR IGNORE INTO oauth_clients(id,name,redirect_uris,created_at) VALUES(?,?,?,?)`,
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO oauth_clients(id,name,redirect_uris,created_at) VALUES(?,?,?,?)`,
 			client, displayName(name), string(list), h.now().Unix()); err != nil {
 			return "", err
 		}
 	}
 	id = randString(12)
 	sum := sha256.Sum256([]byte(client))
-	if _, err := h.db.Exec(`INSERT INTO principals(id,name,kind,created_at) VALUES(?,?,'ai',?)`,
+	if _, err := tx.Exec(`INSERT INTO principals(id,name,kind,created_at) VALUES(?,?,'ai',?)`,
 		id, "oauth:"+displayName(name)+" "+hex.EncodeToString(sum[:4]), h.now().Unix()); err != nil {
 		return "", err
 	}
-	_, err := h.db.Exec(`UPDATE oauth_clients SET principal_id=? WHERE id=?`, id, client)
-	return id, err
+	res, err := tx.Exec(`UPDATE oauth_clients SET principal_id=? WHERE id=? AND (principal_id IS NULL OR principal_id='')`, id, client)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var existing string
+		if err := tx.QueryRow(`SELECT coalesce(principal_id,'') FROM oauth_clients WHERE id=?`, client).Scan(&existing); err == nil && existing != "" {
+			return existing, nil
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 func (h *Hub) decideOAuth(r *http.Request, s *session) (int, any, *apiError) {
@@ -269,21 +286,12 @@ func (h *Hub) decideOAuth(r *http.Request, s *session) (int, any, *apiError) {
 	if e != nil {
 		return 0, nil, e
 	}
-	res, err := h.db.Exec(`UPDATE codes SET used_at=? WHERE id=? AND used_at IS NULL`, h.now().Unix(), id)
-	if err != nil {
-		return 0, nil, errInternal
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return 0, nil, errNotFound
-	}
 	u, err := url.Parse(q.Redirect)
 	if err != nil {
 		return 0, nil, errInternal
 	}
 	v := u.Query()
-	if in.Decision == "deny" {
-		v.Set("error", "access_denied")
-	} else {
+	if in.Decision == "allow" {
 		q.Principal, err = h.clientPrincipal(q.Client, name, q.Redirect)
 		if errors.Is(err, errTooManyClients) {
 			return 0, nil, fail(429, "too_many_clients", "OAuthクライアントの上限です")
@@ -291,6 +299,17 @@ func (h *Hub) decideOAuth(r *http.Request, s *session) (int, any, *apiError) {
 		if err != nil {
 			return 0, nil, errInternal
 		}
+	}
+	res, err := h.db.Exec(`UPDATE codes SET used_at=? WHERE id=? AND used_at IS NULL`, h.now().Unix(), id)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return 0, nil, errNotFound
+	}
+	if in.Decision == "deny" {
+		v.Set("error", "access_denied")
+	} else {
 		code := randString(32)
 		data, _ := json.Marshal(q)
 		if _, err := h.db.Exec(`INSERT INTO codes(id,type,hash,data,expires_at) VALUES(?,'oauth_code',?,?,?)`,
@@ -409,7 +428,7 @@ func origin(raw string) string {
 func (h *Hub) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		o := r.Header.Get("Origin")
-		if o != "" && o == origin(h.WebClientURL) {
+		if o != "" && strings.ToLower(o) == origin(h.WebClientURL) {
 			head := w.Header()
 			head.Set("Access-Control-Allow-Origin", o)
 			head.Set("Vary", "Origin")

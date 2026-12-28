@@ -10,22 +10,45 @@ import (
 )
 
 func (h *Hub) listBoardThreads(r *http.Request, s *session) (int, any, *apiError) {
-	from, e := after(r)
+	p, e := h.parseListParams(r, "desc")
 	if e != nil {
 		return 0, nil, e
 	}
 	if !h.Active(s.Principal) {
 		return 0, nil, errForbid
 	}
+	q := r.URL.Query()
+	where := []string{"1=1"}
+	args := []any{}
+	p.applyCursorWhere("t.seq", "t.updated_at", &where, &args)
+	if v, present, ok := parseOptionalBool(q.Get("pinned")); !ok {
+		return 0, nil, errBad
+	} else if present {
+		if v {
+			where = append(where, "t.pinned=1")
+		} else {
+			where = append(where, "t.pinned=0")
+		}
+	}
+	if v := strings.TrimSpace(q.Get("author")); v != "" {
+		where = append(where, "t.creator_id=?")
+		args = append(args, v)
+	}
+	if p.Q != "" {
+		like := likeContains(p.Q)
+		where = append(where, `(t.title LIKE ? ESCAPE '\' OR EXISTS(SELECT 1 FROM board_posts bp WHERE bp.thread_id=t.id AND bp.body LIKE ? ESCAPE '\'))`)
+		args = append(args, like, like)
+	}
+	args = append(args, p.Limit+1)
+	orderClause := p.orderSQL("t.seq")
 	rows, err := h.db.Query(`SELECT t.seq,t.id,t.title,t.creator_id,t.pinned,t.locked,t.created_at,t.updated_at,
-		(SELECT count(*) FROM board_posts p WHERE p.thread_id=t.id)
-		FROM board_threads t WHERE t.seq>? ORDER BY t.pinned DESC, t.updated_at DESC, t.seq DESC LIMIT 200`, from)
+		(SELECT count(*) FROM board_posts bp WHERE bp.thread_id=t.id)
+		FROM board_threads t WHERE `+strings.Join(where, " AND ")+` ORDER BY `+orderClause+` LIMIT ?`, args...)
 	if err != nil {
 		return 0, nil, errInternal
 	}
 	defer rows.Close()
 	items := []map[string]any{}
-	var next int64 = from
 	for rows.Next() {
 		var seq, createdAt, updatedAt, postCount int64
 		var id, title, creator string
@@ -33,11 +56,8 @@ func (h *Hub) listBoardThreads(r *http.Request, s *session) (int, any, *apiError
 		if rows.Scan(&seq, &id, &title, &creator, &pinned, &locked, &createdAt, &updatedAt, &postCount) != nil {
 			return 0, nil, errInternal
 		}
-		if seq > next {
-			next = seq
-		}
 		items = append(items, map[string]any{
-			"seq": seq, "id": id, "title": title, "creator_id": creator,
+			"seq": seq, "cursor": encodeCursor(seq), "id": id, "title": title, "creator_id": creator,
 			"pinned": pinned, "locked": locked, "post_count": postCount,
 			"created_at": rfc(createdAt), "updated_at": rfc(updatedAt),
 		})
@@ -45,7 +65,21 @@ func (h *Hub) listBoardThreads(r *http.Request, s *session) (int, any, *apiError
 	if rows.Err() != nil {
 		return 0, nil, errInternal
 	}
-	return 200, map[string]any{"items": items, "next_after": next}, nil
+	hasMore := len(items) > p.Limit
+	if hasMore {
+		items = items[:p.Limit]
+	}
+	var minSeq, maxSeq int64
+	for _, it := range items {
+		sq := it["seq"].(int64)
+		if minSeq == 0 || sq < minSeq {
+			minSeq = sq
+		}
+		if sq > maxSeq {
+			maxSeq = sq
+		}
+	}
+	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 }
 
 func (h *Hub) getBoardThread(r *http.Request, s *session) (int, any, *apiError) {
@@ -185,6 +219,7 @@ func (h *Hub) createBoardThread(r *http.Request, s *session) (int, any, *apiErro
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "board.thread.create", threadID, true, "")
+	h.recordActivity("board", s.ID, "", "掲示板スレッド作成: "+excerptText(in.Title, 80), "board_thread", threadID, false, "")
 	h.emit(resBoard)
 	for _, cc := range createdCalls {
 		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
@@ -267,6 +302,7 @@ func (h *Hub) createBoardPost(r *http.Request, s *session) (int, any, *apiError)
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "board.post.create", postID, true, threadID)
+	h.recordActivity("board", s.ID, "", "掲示板返信: "+excerptText(in.Body, 80), "board_post", postID, false, "")
 	h.emit(resBoard)
 	for _, cc := range createdCalls {
 		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)

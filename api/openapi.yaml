@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: MCP Hub API
-  version: 0.1.0
+  version: 0.2.0
   description: |
     画面を持たないHubのAPI初版。
     x-permission は必要な権限。admin は管理者セッション専用。

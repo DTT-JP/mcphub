@@ -71,9 +71,15 @@ func TestFiles(t *testing.T) {
 	}
 	bad := bytes.Clone(part(2))
 	bad[0] ^= 1
-	put(1, part(1))
-	put(2, bad)
-	put(3, part(3))
+	if c := put(1, part(1)); c != 204 {
+		t.Fatalf("part 1 = %d, want 204", c)
+	}
+	if c := put(2, bad); c != 204 {
+		t.Fatalf("part 2 (bad) = %d, want 204", c)
+	}
+	if c := put(3, part(3)); c != 204 {
+		t.Fatalf("part 3 = %d, want 204", c)
+	}
 	e.want(422, "POST", url+"/complete", aTok, complete)
 	e.want(404, "GET", "/api/v1/files/"+id, aTok, "") // 確定前は読めない
 	put(2, part(2))

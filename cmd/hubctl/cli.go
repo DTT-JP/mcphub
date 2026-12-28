@@ -115,7 +115,10 @@ func cliDevice(s *state, args []string) error {
 	if len(args) == 0 {
 		return cliDevices(s)
 	}
-	usage := fmt.Errorf("使い方: hubctl device <disable|enable|rm> <ID|名前>")
+	if args[0] == "caps" {
+		return cliDeviceCaps(s, args[1:])
+	}
+	usage := fmt.Errorf("使い方: hubctl device <disable|enable|rm|caps> <ID|名前>")
 	if len(args) < 2 {
 		return usage
 	}

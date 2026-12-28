@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"io"
 	"net/http"
 	"net/url"
@@ -25,46 +26,59 @@ type tool struct {
 }
 
 var tools = []tool{
-	{"ai_result", "外部AIの依頼の結果を取得", "GET", "/api/v1/ai/tasks/{id}", "id:s!"},
-	{"ai_models_list", "利用可能な外部AI(Gemini)モデル一覧", "GET", "/api/v1/ai/models", ""},
-	{"ai_task", "外部AI(Gemini)に依頼", "POST", "/api/v1/ai/tasks", "prompt:s! file_ids:a model:s purpose:s thinking_level:s thinking_budget:i"},
-	{"board_post_create", "掲示板スレッドに返信投稿(notify_targetsで呼び出し通知可)", "POST", "/api/v1/board/threads/{id}/posts", "id:s! body:s! reply_to:s notify_targets:a urgency:s"},
-	{"board_thread_create", "掲示板スレッドを作成(notify_targetsで呼び出し通知可)", "POST", "/api/v1/board/threads", "title:s! body:s! notify_targets:a urgency:s"},
-	{"board_thread_get", "掲示板スレッドと投稿一覧を取得", "GET", "/api/v1/board/threads/{id}", "id:s! after:i"},
-	{"board_threads_list", "掲示板スレッド一覧", "GET", "/api/v1/board/threads", "after:i"},
-	{"call_action", "呼び出しの状態を変更(claim,renew,done,failed,snooze,cancel)", "POST", "/api/v1/calls/{id}/{action}", "id:s! action:s! claim_id:s not_before:s result_ref:s"},
-	{"call_create", "呼び出しを作成。持ち主宛は target_id=owner", "POST", "/api/v1/calls", "target_id:s! kind:s! urgency:s not_before:s expires_at:s detail_ref:s"},
-	{"calls_list", "自分宛の呼び出し", "GET", "/api/v1/calls", "after:i"},
-	{"command_run", "PCでコマンドを実行", "POST", "/api/v1/devices/{device_id}/jobs", "device_id:s! command:s! cwd:s elevated:b timeout_sec:i"},
-	{"device_file_delete", "PCのファイルを削除", "DELETE", "/api/v1/devices/{device_id}/files", "device_id:s! path:s!"},
-	{"device_file_push", "PCのファイルを共有ファイルへ直接送る(ストリーム転送)。結果はjob_getで確認", "POST", "/api/v1/devices/{device_id}/file-push", "device_id:s! path:s! name:s"},
-	{"device_file_pull", "共有ファイルをPCへ直接保存する(ストリーム転送)。結果はjob_getで確認", "POST", "/api/v1/devices/{device_id}/file-pull", "device_id:s! file_id:s! path:s! if_match:s"},
-	{"device_file_read", "PCのフォルダ一覧かファイル内容", "GET", "/api/v1/devices/{device_id}/files", "device_id:s! path:s!"},
-	{"device_file_write", "PCにテキストを書く。上書きは今のsha256をif_matchに指定", "PUT", "/api/v1/devices/{device_id}/files", "device_id:s! path:s! content:s! if_match:s"},
-	{"devices_list", "PC一覧", "GET", "/api/v1/devices", ""},
-	{"directory_list", "AI・オーナーの名前・種別・ID・最終接続・起き方一覧", "GET", "/api/v1/directory", ""},
-	{"file_delete", "共有ファイルを削除", "DELETE", "/api/v1/files/{id}", "id:s!"},
-	{"file_read", "共有ファイルを読む(offsetから最大length)", "GET", "/api/v1/files/{id}", "id:s! offset:i length:i"},
-	{"file_text_write", "共有テキストファイルを直接作成・上書き・追記(mode: create|overwrite|append)", "POST", "/api/v1/files/text", "name:s! content:s! mode:s if_match:s"},
-	{"file_versions_list", "共有ファイルの版履歴一覧", "GET", "/api/v1/files/{id}/versions", "id:s!"},
-	{"files_list", "共有ファイル一覧(include_historyで旧版も含める)", "GET", "/api/v1/files", "after:i include_history:b"},
-	{"job_cancel", "仕事を中止", "DELETE", "/api/v1/jobs/{id}", "id:s!"},
-	{"job_get", "仕事の状態と出力(dataはbase64)", "GET", "/api/v1/jobs/{id}", "id:s! after:i"},
-	{"mail_list", "受信メール", "GET", "/api/v1/mail", "after:i"},
-	{"mail_send", "メール送信。持ち主宛は owner", "POST", "/api/v1/mail", "to:a! subject:s body:s attachment_ids:a reply_to:s urgency:s"},
-	{"mail_send_and_call", "メール送信と呼び出し作成を1回で原子的に実行", "POST", "/api/v1/mail-and-call", "to:a! subject:s body:s attachment_ids:a reply_to:s urgency:s not_before:s expires_at:s detail_ref:s"},
-	{"screenshot", "ウィンドウを撮影。window_id はウィンドウID、または画面全体の screen(主モニタ) / screen:all(全モニタ) / monitor:0(番号でモニタ指定)", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/screenshot", "device_id:s! window_id:s!"},
-	{"sign_get", "PCの表札を確認", "GET", "/api/v1/devices/{device_id}/sign", "device_id:s!"},
-	{"sign_set", "PCの表札を設定(free,in_use,forbidden)", "PUT", "/api/v1/devices/{device_id}/sign", "device_id:s! state:s! reason:s ttl_sec:i"},
-	{"window_input", "撮影したウィンドウをマウスとキーで操作。at,toは{x,y}。action: move/click/double_click/drag/scroll/keys/text/paste/type_keys。paste=クリップボード経由で貼り付け(IME/Electron向け, restore_clipboardで元に戻す, 既定true)、type_keys=ASCII文字を仮想キーで1文字ずつ送る(delay_ms: 0..200, 既定15)", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/input", "device_id:s! window_id:s! capture_id:s! action:s! button:s at:o to:o delta_x:i delta_y:i keys:a text:s delay_ms:i restore_clipboard:b"},
-	{"window_state", "前面化・最小化・移動などの操作", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/state", "device_id:s! window_id:s! action:s! x:i y:i width:i height:i"},
-	{"whoami", "自分自身のprincipal ID・名前・種別・個別ボードID・起き方を取得", "GET", "/api/v1/whoami", ""},
-	{"windows_list", "PCのウィンドウ一覧", "GET", "/api/v1/devices/{device_id}/windows", "device_id:s!"},
+	// ガイド (Skills / 必要なときだけ本文取得)
+	{"guides_list", "使い方ガイド一覧(軽量)", "GET", "/api/v1/guides", ""},
+	{"guide_get", "指定ガイドの本文を取得", "GET", "/api/v1/guides/{id}", "id:s!"},
+	// 状況・事前確認
+	{"briefing", "自分・未読・端末(OS/能力/札)・停止・権限を一括取得", "GET", "/api/v1/briefing", ""},
+	{"check_access", "実行前の権限・承認要否・停止を判定", "POST", "/api/v1/access/check", "permission:s! device_id:s path:s"},
+	{"directory_list", "メンバー一覧(owner/ai/device)", "GET", "/api/v1/directory", ""},
+	// メール (sendに通知制御・create_callを統合、urgencyに1本化)
+	{"mail_list", "メール一覧", "GET", "/api/v1/mail", "order:s limit:i before:s after:s q:s since:s until:s box:s thread_id:s unread_only:b"},
+	{"mail_get", "メール1件取得(自動既読・既読確認)", "GET", "/api/v1/mail/{id}", "id:s!"},
+	{"mail_send", "メール送信・返信(To/CC/BCC/添付/refs/create_call)", "POST", "/api/v1/mail", "to:a cc:a bcc:a subject:s body:s attachment_ids:a refs:ao reply_to:s thread_id:s urgency:s status_tag:s notify_to:b notify_cc:b notify_bcc:b create_call:b not_before:s expires_at:s detail_ref:s"},
+	// 呼び出し (ベル)
+	{"calls_list", "自分宛の呼び出し一覧", "GET", "/api/v1/calls", "order:s limit:i before:s after:s q:s since:s until:s status:s unread_only:b"},
+	{"call_create", "呼び出しを作成", "POST", "/api/v1/calls", "target_id:s! kind:s! urgency:s not_before:s expires_at:s detail_ref:s"},
+	{"call_action", "呼び出し状態変更", "POST", "/api/v1/calls/{id}/{action}", "id:s! action:s! claim_id:s not_before:s result_ref:s"},
+	// 掲示板 (全体共有スレッド)
+	{"board_threads_list", "掲示板スレッド一覧", "GET", "/api/v1/board/threads", "order:s limit:i before:s after:s q:s since:s until:s pinned:b author:s"},
+	{"board_thread_get", "掲示板スレッド詳細と投稿", "GET", "/api/v1/board/threads/{id}", "id:s! after:s"},
+	{"board_thread_create", "掲示板スレッド作成", "POST", "/api/v1/board/threads", "title:s! body:s! notify_targets:a urgency:s"},
+	{"board_post_create", "掲示板スレッドへ返信", "POST", "/api/v1/board/threads/{id}/posts", "id:s! body:s! reply_to:s notify_targets:a urgency:s"},
+	// 共有ファイル (版履歴は files_list?include_history=true に統合)
+	{"files_list", "共有ファイル一覧(include_historyで旧版も取得)", "GET", "/api/v1/files", "order:s limit:i before:s after:s q:s since:s until:s include_history:b tag:s owner:s"},
+	{"file_read", "共有ファイル読取", "GET", "/api/v1/files/{id}", "id:s! offset:i length:i"},
+	{"file_write", "共有テキスト書込(create|overwrite|append)", "POST", "/api/v1/files/text", "name:s! content:s! mode:s if_match:s"},
+	{"file_delete", "共有ファイル削除", "DELETE", "/api/v1/files/{id}", "id:s!"},
+	// 端末・操作 (デスクトップ/マルチモニタ/モバイル/ゲーム対応)
+	{"command_run", "端末でコマンド実行", "POST", "/api/v1/devices/{device_id}/jobs", "device_id:s! command:s! cwd:s elevated:b timeout_sec:i wait_sec:i summary:s reason:s"},
+	{"job_get", "ジョブ状態・出力取得", "GET", "/api/v1/jobs/{id}", "id:s! after:s"},
+	{"job_cancel", "ジョブ中止", "DELETE", "/api/v1/jobs/{id}", "id:s!"},
+	{"clipboard_get", "端末クリップボード取得", "GET", "/api/v1/devices/{device_id}/clipboard", "device_id:s!"},
+	{"clipboard_set", "端末クリップボード設定", "PUT", "/api/v1/devices/{device_id}/clipboard", "device_id:s! text:s!"},
+	{"device_sign_set", "使用中札を設定(free|in_use|forbidden)", "PUT", "/api/v1/devices/{device_id}/sign", "device_id:s! state:s! reason:s ttl_sec:i"},
+	{"windows_list", "ウィンドウ一覧", "GET", "/api/v1/devices/{device_id}/windows", "device_id:s!"},
+	{"window_elements", "UI要素ツリー取得", "GET", "/api/v1/devices/{device_id}/windows/{window_id}/elements", "device_id:s! window_id:s!"},
+	{"screenshot", "画面/ウィンドウ撮影(screen|screen:all|monitor:N)", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/screenshot", "device_id:s! window_id:s!"},
+	{"window_input", "入力操作(pixel|normalized, actions配列対応: click|drag|paste|type_keys等)", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/input", "device_id:s! window_id:s! capture_id:s coord_mode:s action:s actions:ao button:s at:o to:o dx:i dy:i delta_x:i delta_y:i keys:a text:s delay_ms:i duration_ms:i restore_clipboard:b summary:s reason:s"},
+	{"window_state", "ウィンドウ前面化・移動・リサイズ", "POST", "/api/v1/devices/{device_id}/windows/{window_id}/state", "device_id:s! window_id:s! action:s! x:i y:i width:i height:i summary:s reason:s"},
+	// PCファイル (方向を名前で明示)
+	{"device_file_read", "端末のフォルダ・ファイル読取", "GET", "/api/v1/devices/{device_id}/files", "device_id:s! path:s!"},
+	{"device_file_write", "端末へテキスト書込", "PUT", "/api/v1/devices/{device_id}/files", "device_id:s! path:s! content:s! if_match:s"},
+	{"device_file_delete", "端末のファイル削除", "DELETE", "/api/v1/devices/{device_id}/files", "device_id:s! path:s!"},
+	{"device_file_to_hub", "PC→共有ファイルへ転送", "POST", "/api/v1/devices/{device_id}/to-hub", "device_id:s! path:s! name:s wait_sec:i"},
+	{"device_file_from_hub", "共有ファイル→PCへ転送", "POST", "/api/v1/devices/{device_id}/from-hub", "device_id:s! file_id:s! path:s! if_match:s wait_sec:i"},
+	// 外部AI
+	{"ai_models_list", "外部AIモデル一覧", "GET", "/api/v1/ai/models", ""},
+	{"ai_task", "外部AI(Gemini)に依頼", "POST", "/api/v1/ai/tasks", "prompt:s! file_ids:a model:s purpose:s thinking_level:s thinking_budget:i wait_sec:i"},
+	{"ai_tasks_list", "外部AI依頼一覧", "GET", "/api/v1/ai/tasks", "order:s limit:i before:s after:s q:s since:s until:s status:s model:s"},
+	{"ai_result", "外部AI依頼の結果取得", "GET", "/api/v1/ai/tasks/{id}", "id:s!"},
 }
 
 func schema(args string) map[string]any {
 	types := map[string]map[string]any{"s": {"type": "string"}, "i": {"type": "integer"}, "b": {"type": "boolean"},
-		"a": {"type": "array", "items": map[string]any{"type": "string"}}, "o": {"type": "object"}}
+		"a": {"type": "array", "items": map[string]any{"type": "string"}}, "ao": {"type": "array", "items": map[string]any{"type": "object"}}, "o": {"type": "object"}}
 	props, required := map[string]any{}, []string{}
 	for _, f := range strings.Fields(args) {
 		name, kind, _ := strings.Cut(f, ":")
@@ -123,12 +137,12 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 		b, _ := json.Marshal(v)
 		return string(b)
 	}
-	if t.name == "device_file_push" || t.name == "device_file_pull" {
+	if t.name == "device_file_to_hub" || t.name == "device_file_from_hub" || t.name == "device_file_push" || t.name == "device_file_pull" {
 		// 直接転送は path なども本文(JSON)で渡す
 		body, _ = json.Marshal(rest)
 		rest = map[string]any{}
 	}
-	for _, k := range []string{"after", "path", "include_history"} {
+	for _, k := range []string{"order", "limit", "before", "after", "q", "since", "until", "path", "include_history", "box", "thread_id", "unread_only", "status", "pinned", "author", "tag", "owner", "model"} {
 		if v := take(k); v != "" {
 			query.Set(k, v)
 		}
@@ -137,10 +151,10 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 	case "file_read":
 		offset, ok1 := rest["offset"].(float64)
 		length, ok2 := rest["length"].(float64)
-		if max := float64(h.setting("device_file_max_bytes")); !ok2 || length <= 0 || length > max {
+		if max := float64(h.setting("device_file_max_bytes")); !ok2 || math.IsNaN(length) || math.IsInf(length, 0) || length <= 0 || length > max {
 			length = max
 		}
-		if !ok1 || offset < 0 {
+		if !ok1 || math.IsNaN(offset) || math.IsInf(offset, 0) || offset < 0 {
 			offset = 0
 		}
 		if offset > 1<<40 {
@@ -267,7 +281,7 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 				return
 			}
 		}
-		info := map[string]any{"name": "mcphub", "version": "0.1.0"}
+		info := map[string]any{"name": "mcphub", "version": "0.2.0"}
 		result := func(v map[string]any, cacheable bool) {
 			if modern {
 				v["resultType"] = "complete"

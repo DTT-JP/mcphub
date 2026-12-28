@@ -176,6 +176,8 @@ func (h *Hub) serveSubscription(w http.ResponseWriter, r *http.Request, s *sessi
 		wake: make(chan struct{}, 1), done: make(chan struct{})}
 	honored := len(ack) > 0
 	if honored {
+		maxTotal := int(h.setting("mcp_listen_max_total"))
+		maxPer := int(h.setting("mcp_listen_max_per_principal"))
 		h.subMu.Lock()
 		total, per := len(h.subs), 0
 		for x := range h.subs {
@@ -184,12 +186,12 @@ func (h *Hub) serveSubscription(w http.ResponseWriter, r *http.Request, s *sessi
 			}
 		}
 		switch {
-		case total >= int(h.setting("mcp_listen_max_total")):
+		case total >= maxTotal:
 			h.subMu.Unlock()
 			write(w, 429, map[string]any{"jsonrpc": "2.0", "id": id,
 				"error": map[string]any{"code": -32000, "message": "too many subscriptions"}})
 			return
-		case per >= int(h.setting("mcp_listen_max_per_principal")):
+		case per >= maxPer:
 			h.subMu.Unlock()
 			write(w, 429, map[string]any{"jsonrpc": "2.0", "id": id,
 				"error": map[string]any{"code": -32000, "message": "too many subscriptions for this principal"}})
@@ -197,6 +199,11 @@ func (h *Hub) serveSubscription(w http.ResponseWriter, r *http.Request, s *sessi
 		}
 		h.subs[sub] = struct{}{}
 		h.subMu.Unlock()
+		defer func() {
+			h.subMu.Lock()
+			delete(h.subs, sub)
+			h.subMu.Unlock()
+		}()
 	}
 
 	// SSE を始める。バッファリングするプロキシを通さない設定を付ける
@@ -241,12 +248,7 @@ func (h *Hub) serveSubscription(w http.ResponseWriter, r *http.Request, s *sessi
 		graceful("no_supported_notifications")
 		return
 	}
-	defer func() {
-		h.subMu.Lock()
-		delete(h.subs, sub)
-		h.subMu.Unlock()
-		h.audit(s.ID, "mcp.listen", "", true, "close")
-	}()
+	defer h.audit(s.ID, "mcp.listen", "", true, "close")
 	h.audit(s.ID, "mcp.listen", "", true, fmt.Sprintf("%d", len(subList)))
 
 	keepalive := time.NewTicker(h.seconds("mcp_listen_keepalive_sec"))

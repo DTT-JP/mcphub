@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -46,110 +47,169 @@ func excerptText(s string, maxRunes int) string {
 // ---- メール (一覧は抜粋のみ、詳細は全文＋既読状況) ----
 
 func (h *Hub) adminListMail(r *http.Request, s *session) (int, any, *apiError) {
-	from, e := after(r)
+	p, e := h.parseListParams(r, "desc")
 	if e != nil {
 		return 0, nil, e
 	}
+	q := r.URL.Query()
+	where := []string{"1=1"}
+	args := []any{}
+	p.applyCursorWhere("m.seq", "m.created_at", &where, &args)
+	if v := strings.TrimSpace(q.Get("from")); v != "" {
+		if !validateFilterText(v) {
+			return 0, nil, errBad
+		}
+		where = append(where, "m.sender_id=?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(q.Get("to")); v != "" {
+		if !validateFilterText(v) {
+			return 0, nil, errBad
+		}
+		where = append(where, "EXISTS(SELECT 1 FROM mail_recipients r WHERE r.mail_id=m.id AND r.principal_id=?)")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(q.Get("thread_id")); v != "" {
+		if !validateFilterText(v) {
+			return 0, nil, errBad
+		}
+		where = append(where, "coalesce(m.thread_id,m.id)=?")
+		args = append(args, v)
+	}
+	if v, present, ok := parseOptionalBool(q.Get("ai_to_ai")); !ok {
+		return 0, nil, errBad
+	} else if present {
+		cond := `EXISTS(SELECT 1 FROM principals sp WHERE sp.id=m.sender_id AND sp.kind='ai') AND EXISTS(SELECT 1 FROM mail_recipients r JOIN principals rp ON rp.id=r.principal_id WHERE r.mail_id=m.id AND rp.kind='ai')`
+		if v {
+			where = append(where, cond)
+		} else {
+			where = append(where, "NOT ("+cond+")")
+		}
+	}
+	if p.Q != "" {
+		like := likeContains(p.Q)
+		where = append(where, `(coalesce(m.subject,'') LIKE ? ESCAPE '\' OR coalesce(m.body,'') LIKE ? ESCAPE '\')`)
+		args = append(args, like, like)
+	}
+	args = append(args, p.Limit+1)
 	rows, err := h.db.Query(`SELECT m.seq,m.id,m.sender_id,coalesce(m.subject,''),coalesce(m.body,''),
-		coalesce(m.reply_to,''),coalesce(m.urgency,''),m.created_at,
-		coalesce((SELECT group_concat(r.principal_id) FROM mail_recipients r WHERE r.mail_id=m.id),'')
-		FROM mail m WHERE m.seq>? ORDER BY m.seq DESC LIMIT 200`, from)
+		coalesce(m.reply_to,''),coalesce(m.urgency,''),coalesce(m.thread_id,m.id),coalesce(m.priority,'normal'),coalesce(m.status_tag,''),coalesce(m.refs,'[]'),m.created_at,
+		coalesce((SELECT group_concat(r.principal_id) FROM mail_recipients r WHERE r.mail_id=m.id),''),
+		coalesce((SELECT group_concat(a.file_id) FROM mail_attachments a WHERE a.mail_id=m.id),'')
+		FROM mail m WHERE `+strings.Join(where, " AND ")+` ORDER BY `+p.orderSQL("m.seq")+` LIMIT ?`, args...)
 	if err != nil {
 		return 0, nil, errInternal
 	}
 	defer rows.Close()
 	items := []map[string]any{}
-	next := from
 	for rows.Next() {
 		var seq, at int64
-		var id, sender, subject, body, reply, urgency, recips string
-		if rows.Scan(&seq, &id, &sender, &subject, &body, &reply, &urgency, &at, &recips) != nil {
+		var id, sender, subject, body, reply, urgency, threadID, priority, statusTag, refsJSON, recips, files string
+		if rows.Scan(&seq, &id, &sender, &subject, &body, &reply, &urgency, &threadID, &priority, &statusTag, &refsJSON, &at, &recips, &files) != nil {
 			return 0, nil, errInternal
 		}
-		if seq > next {
-			next = seq
-		}
 		items = append(items, map[string]any{
-			"seq": seq, "id": id, "sender_id": sender, "subject": subject,
+			"seq": seq, "cursor": encodeCursor(seq), "id": id, "sender_id": sender, "subject": subject,
 			"excerpt": excerptText(body, 120), "reply_to": reply, "urgency": urgency,
+			"from_id": sender, "thread_id": threadID, "priority": priority, "status_tag": statusTag,
+			"refs": parseMailRefs(refsJSON), "sent_at": rfc(at),
 			"recipients": strings.FieldsFunc(recips, func(c rune) bool { return c == ',' }),
+			"attachment_ids": strings.FieldsFunc(files, func(c rune) bool { return c == ',' }),
 			"created_at": rfc(at),
 		})
 	}
+	if rows.Err() != nil {
+		return 0, nil, errInternal
+	}
+	hasMore := len(items) > p.Limit
+	if hasMore {
+		items = items[:p.Limit]
+	}
+	var minSeq, maxSeq int64
+	for _, it := range items {
+		sq := it["seq"].(int64)
+		if minSeq == 0 || sq < minSeq {
+			minSeq = sq
+		}
+		if sq > maxSeq {
+			maxSeq = sq
+		}
+	}
+	rows.Close()
+	h.enrichMailItems(items, s.ID, true)
 	h.audit(s.ID, "admin.mail.list", "", true, "")
-	return 200, map[string]any{"items": items, "next_after": next}, nil
+	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 }
 
 func (h *Hub) adminGetMail(r *http.Request, s *session) (int, any, *apiError) {
 	id := r.PathValue("id")
-	var seq, at int64
-	var sender, subject, body, reply, urgency string
-	err := h.db.QueryRow(`SELECT seq,sender_id,coalesce(subject,''),coalesce(body,''),coalesce(reply_to,''),coalesce(urgency,''),created_at
-		FROM mail WHERE id=?`, id).Scan(&seq, &sender, &subject, &body, &reply, &urgency, &at)
-	if err == sql.ErrNoRows {
-		h.audit(s.ID, "admin.mail.read", id, false, "not_found")
-		return 0, nil, errNotFound
-	}
-	if err != nil {
-		return 0, nil, errInternal
-	}
-	rRows, err := h.db.Query(`SELECT principal_id,coalesce(read_at,0) FROM mail_recipients WHERE mail_id=?`, id)
-	if err != nil {
-		return 0, nil, errInternal
-	}
-	defer rRows.Close()
-	recipients := []map[string]any{}
-	for rRows.Next() {
-		var pid string
-		var readAt int64
-		if rRows.Scan(&pid, &readAt) == nil {
-			m := map[string]any{"principal_id": pid, "read": readAt > 0}
-			if readAt > 0 {
-				m["read_at"] = rfc(readAt)
-			}
-			recipients = append(recipients, m)
+	item, e := h.getMailDetail(id, s.ID, true, false)
+	if e != nil {
+		if e == errNotFound {
+			h.audit(s.ID, "admin.mail.read", id, false, "not_found")
 		}
+		return 0, nil, e
 	}
-	rRows.Close()
-	aRows, err := h.db.Query(`SELECT file_id FROM mail_attachments WHERE mail_id=?`, id)
-	attachments := []string{}
-	if err == nil {
-		for aRows.Next() {
-			var fid string
-			if aRows.Scan(&fid) == nil {
-				attachments = append(attachments, fid)
-			}
-		}
-		aRows.Close()
+	// 後方互換のため従来の recipients 配列（read_status と同じ中身）も併記
+	if rs, ok := item["read_status"].([]map[string]any); ok {
+		item["recipients"] = rs
 	}
 	h.audit(s.ID, "admin.mail.read", id, true, "")
-	return 200, map[string]any{
-		"seq": seq, "id": id, "sender_id": sender, "subject": subject, "body": body,
-		"reply_to": reply, "urgency": urgency, "created_at": rfc(at),
-		"recipients": recipients, "attachment_ids": attachments,
-	}, nil
+	return 200, item, nil
 }
 
-// ---- 呼び出し ----
-
 func (h *Hub) adminListCalls(r *http.Request, s *session) (int, any, *apiError) {
-	from, e := after(r)
+	p, e := h.parseListParams(r, "desc")
 	if e != nil {
 		return 0, nil, e
 	}
 	_ = h.sweep()
-	items, err := h.queryCalls(`WHERE seq>?`, from)
+	q := r.URL.Query()
+	where := []string{"1=1"}
+	args := []any{}
+	p.applyCursorWhere("seq", "updated_at", &where, &args)
+	if v := strings.TrimSpace(q.Get("from")); v != "" {
+		where = append(where, "creator_id=?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(q.Get("to")); v != "" {
+		where = append(where, "target_id=?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(q.Get("status")); v != "" {
+		if !slices.Contains([]string{"pending", "claimed", "done", "failed", "cancelled", "expired"}, v) {
+			return 0, nil, failEx(400, "bad_request", "不明な status です: "+v, false, false, "")
+		}
+		where = append(where, "state=?")
+		args = append(args, v)
+	}
+	if p.Q != "" {
+		like := likeContains(p.Q)
+		where = append(where, `(coalesce(detail_ref,'') LIKE ? ESCAPE '\' OR coalesce(result_ref,'') LIKE ? ESCAPE '\' OR kind LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like)
+	}
+	args = append(args, p.Limit+1)
+	items, err := h.queryCallsLimit(`WHERE `+strings.Join(where, " AND "), p.orderSQL("seq"), args...)
 	if err != nil {
 		return 0, nil, errInternal
 	}
+	h.enrichCallNames(items)
+	hasMore := len(items) > p.Limit
+	if hasMore {
+		items = items[:p.Limit]
+	}
+	var minSeq, maxSeq int64
 	for i := range items {
 		items[i].ClaimID = ""
-	}
-	if len(items) > 0 {
-		from = items[len(items)-1].Seq
+		if minSeq == 0 || items[i].Seq < minSeq {
+			minSeq = items[i].Seq
+		}
+		if items[i].Seq > maxSeq {
+			maxSeq = items[i].Seq
+		}
 	}
 	h.audit(s.ID, "admin.calls.list", "", true, "")
-	return 200, map[string]any{"items": items, "next_after": from}, nil
+	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 }
 
 func (h *Hub) adminCancelCall(r *http.Request, s *session) (int, any, *apiError) {
@@ -199,6 +259,7 @@ func (h *Hub) adminListFiles(r *http.Request, s *session) (int, any, *apiError) 
 			"sha256": sha, "created_at": rfc(at), "logical_id": lid, "version": ver, "is_latest": isLatest,
 		})
 	}
+	rows.Close()
 	h.audit(s.ID, "admin.files.list", "", true, "")
 	return 200, map[string]any{"items": items}, nil
 }
@@ -255,6 +316,7 @@ func (h *Hub) adminListUploads(_ *http.Request, s *session) (int, any, *apiError
 			"part_size": partSize, "received_parts": parts, "created_at": rfc(at),
 		})
 	}
+	rows.Close()
 	h.audit(s.ID, "admin.uploads.list", "", true, "")
 	return 200, map[string]any{"items": items}, nil
 }
@@ -278,24 +340,52 @@ func (h *Hub) adminDeleteUpload(r *http.Request, s *session) (int, any, *apiErro
 
 // ---- ジョブ・表札・AIタスク・転送 ----
 
-func (h *Hub) adminListJobs(_ *http.Request, s *session) (int, any, *apiError) {
+func (h *Hub) adminListJobs(r *http.Request, s *session) (int, any, *apiError) {
+	p, e := h.parseListParams(r, "desc")
+	if e != nil {
+		return 0, nil, e
+	}
 	h.sweepJobs()
-	rows, err := h.db.Query(`SELECT id,device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at
-		FROM jobs ORDER BY updated_at DESC LIMIT 200`)
+	q := r.URL.Query()
+	where := []string{"1=1"}
+	args := []any{}
+	p.applyCursorWhere("rowid", "updated_at", &where, &args)
+	if v := strings.TrimSpace(q.Get("device_id")); v != "" {
+		where = append(where, "device_id=?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(q.Get("status")); v != "" {
+		if !slices.Contains([]string{"queued", "running", "awaiting_approval", "succeeded", "failed", "cancelled", "unknown"}, v) {
+			return 0, nil, failEx(400, "bad_request", "不明な status です: "+v, false, false, "")
+		}
+		where = append(where, "state=?")
+		args = append(args, v)
+	}
+	if p.Q != "" {
+		like := likeContains(p.Q)
+		where = append(where, `(id LIKE ? ESCAPE '\' OR kind LIKE ? ESCAPE '\' OR requester_id LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like)
+	}
+	args = append(args, p.Limit+1)
+	rows, err := h.db.Query(`SELECT rowid,id,device_id,requester_id,kind,state,exit_code,truncated,created_at,updated_at
+		FROM jobs WHERE `+strings.Join(where, " AND ")+` ORDER BY `+p.orderSQL("rowid")+` LIMIT ?`, args...)
 	if err != nil {
 		return 0, nil, errInternal
 	}
 	defer rows.Close()
 	items := []map[string]any{}
+	seqs := []int64{}
 	for rows.Next() {
+		var rid int64
 		var id, dev, req, kind, state string
 		var exit sql.NullInt64
 		var trunc bool
 		var created, updated int64
-		if rows.Scan(&id, &dev, &req, &kind, &state, &exit, &trunc, &created, &updated) != nil {
+		if rows.Scan(&rid, &id, &dev, &req, &kind, &state, &exit, &trunc, &created, &updated) != nil {
 			return 0, nil, errInternal
 		}
 		m := map[string]any{
+			"cursor": encodeCursor(rid),
 			"id": id, "device_id": dev, "requester_id": req, "kind": kind,
 			"state": state, "truncated": trunc, "created_at": rfc(created), "updated_at": rfc(updated),
 		}
@@ -303,9 +393,28 @@ func (h *Hub) adminListJobs(_ *http.Request, s *session) (int, any, *apiError) {
 			m["exit_code"] = exit.Int64
 		}
 		items = append(items, m)
+		seqs = append(seqs, rid)
 	}
+	if rows.Err() != nil {
+		return 0, nil, errInternal
+	}
+	hasMore := len(items) > p.Limit
+	if hasMore {
+		items = items[:p.Limit]
+		seqs = seqs[:p.Limit]
+	}
+	var minSeq, maxSeq int64
+	for _, sq := range seqs {
+		if minSeq == 0 || sq < minSeq {
+			minSeq = sq
+		}
+		if sq > maxSeq {
+			maxSeq = sq
+		}
+	}
+	rows.Close()
 	h.audit(s.ID, "admin.jobs.list", "", true, "")
-	return 200, map[string]any{"items": items}, nil
+	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 }
 
 func (h *Hub) adminCancelJob(r *http.Request, s *session) (int, any, *apiError) {
@@ -332,6 +441,7 @@ func (h *Hub) adminListSigns(_ *http.Request, s *session) (int, any, *apiError) 
 		}
 		items = append(items, m)
 	}
+	rows.Close()
 	h.audit(s.ID, "admin.signs.list", "", true, "")
 	return 200, map[string]any{"items": items}, nil
 }
@@ -350,23 +460,75 @@ func (h *Hub) adminDeleteSign(r *http.Request, s *session) (int, any, *apiError)
 	return 204, nil, nil
 }
 
-func (h *Hub) adminListAITasks(_ *http.Request, s *session) (int, any, *apiError) {
-	rows, err := h.db.Query(`SELECT id,requester_id,state,coalesce(request,''),created_at FROM ai_tasks ORDER BY created_at DESC LIMIT 200`)
+func (h *Hub) adminListAITasks(r *http.Request, s *session) (int, any, *apiError) {
+	p, e := h.parseListParams(r, "desc")
+	if e != nil {
+		return 0, nil, e
+	}
+	q := r.URL.Query()
+	where := []string{"1=1"}
+	args := []any{}
+	p.applyCursorWhere("rowid", "created_at", &where, &args)
+	if v := strings.TrimSpace(q.Get("principal")); v != "" {
+		where = append(where, "requester_id=?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(q.Get("status")); v != "" {
+		if !slices.Contains([]string{"running", "succeeded", "failed", "cancelled"}, v) {
+			return 0, nil, failEx(400, "bad_request", "不明な status です: "+v, false, false, "")
+		}
+		where = append(where, "state=?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(q.Get("model")); v != "" {
+		where = append(where, "request=?")
+		args = append(args, v)
+	}
+	if p.Q != "" {
+		like := likeContains(p.Q)
+		where = append(where, `(id LIKE ? ESCAPE '\' OR coalesce(request,'') LIKE ? ESCAPE '\' OR requester_id LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like)
+	}
+	args = append(args, p.Limit+1)
+	rows, err := h.db.Query(`SELECT rowid,id,requester_id,state,coalesce(request,''),created_at FROM ai_tasks WHERE `+
+		strings.Join(where, " AND ")+` ORDER BY `+p.orderSQL("rowid")+` LIMIT ?`, args...)
 	if err != nil {
 		return 0, nil, errInternal
 	}
 	defer rows.Close()
 	items := []map[string]any{}
+	seqs := []int64{}
 	for rows.Next() {
+		var rid, created int64
 		var id, req, state, model string
-		var created int64
-		if rows.Scan(&id, &req, &state, &model, &created) != nil {
+		if rows.Scan(&rid, &id, &req, &state, &model, &created) != nil {
 			return 0, nil, errInternal
 		}
-		items = append(items, map[string]any{"id": id, "requester_id": req, "state": state, "model": model, "created_at": rfc(created)})
+		items = append(items, map[string]any{
+			"cursor": encodeCursor(rid), "id": id, "requester_id": req, "state": state, "model": model, "created_at": rfc(created),
+		})
+		seqs = append(seqs, rid)
 	}
+	if rows.Err() != nil {
+		return 0, nil, errInternal
+	}
+	hasMore := len(items) > p.Limit
+	if hasMore {
+		items = items[:p.Limit]
+		seqs = seqs[:p.Limit]
+	}
+	var minSeq, maxSeq int64
+	for _, sq := range seqs {
+		if minSeq == 0 || sq < minSeq {
+			minSeq = sq
+		}
+		if sq > maxSeq {
+			maxSeq = sq
+		}
+	}
+	rows.Close()
 	h.audit(s.ID, "admin.ai.tasks.list", "", true, "")
-	return 200, map[string]any{"items": items}, nil
+	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 }
 
 func (h *Hub) adminCancelAITask(r *http.Request, s *session) (int, any, *apiError) {
@@ -406,6 +568,7 @@ func (h *Hub) adminDeviceTransfers(r *http.Request, s *session) (int, any, *apiE
 			"received": received, "created_at": rfc(at),
 		})
 	}
+	rows.Close()
 	h.audit(s.ID, "admin.transfers.list", dev, true, "")
 	return 200, map[string]any{"items": items}, nil
 }
@@ -485,6 +648,7 @@ func (h *Hub) adminListOAuthRequests(_ *http.Request, s *session) (int, any, *ap
 			"redirect_uri": q.Redirect, "expires_at": rfc(exp),
 		})
 	}
+	rows.Close()
 	h.audit(s.ID, "admin.oauth.requests.list", "", true, "")
 	return 200, map[string]any{"items": items}, nil
 }
@@ -508,6 +672,7 @@ func (h *Hub) adminListOAuthClients(_ *http.Request, s *session) (int, any, *api
 			"id": id, "name": name, "redirect_uris": uris, "principal_id": pid, "created_at": rfc(created),
 		})
 	}
+	rows.Close()
 	h.audit(s.ID, "admin.oauth.clients.list", "", true, "")
 	return 200, map[string]any{"items": items}, nil
 }
@@ -528,6 +693,7 @@ func (h *Hub) adminDeleteOAuthClient(r *http.Request, s *session) (int, any, *ap
 		return 0, nil, errInternal
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
+		_ = tx.Rollback()
 		h.audit(s.ID, "admin.oauth.clients.delete", id, false, "not_found")
 		return 0, nil, errNotFound
 	}
@@ -583,6 +749,7 @@ func (h *Hub) adminListPendingPairing(_ *http.Request, s *session) (int, any, *a
 			"id": id, "name": p.Name, "expires_at": rfc(exp),
 		})
 	}
+	rows.Close()
 	h.audit(s.ID, "admin.pairing.pending", "", true, "")
 	return 200, map[string]any{"items": items}, nil
 }
@@ -659,7 +826,18 @@ func (h *Hub) adminEvents(w http.ResponseWriter, r *http.Request) {
 		write(w, 429, fail(429, "rate_limited", "管理者イベント接続の上限に達しました"))
 		return
 	}
-	h.adminSubs[ch] = struct{}{}
+	perSess := 0
+	for _, tid := range h.adminSubs {
+		if tid == s.TokenID {
+			perSess++
+		}
+	}
+	if perSess >= 4 {
+		h.adminSubMu.Unlock()
+		write(w, 429, fail(429, "rate_limited", "同一セッションのイベント接続上限に達しました"))
+		return
+	}
+	h.adminSubs[ch] = s.TokenID
 	h.adminSubMu.Unlock()
 	h.audit(s.ID, "admin.events.open", "", true, strconv.FormatInt(lastID, 10))
 	defer func() {
@@ -725,9 +903,10 @@ func (h *Hub) adminEvents(w http.ResponseWriter, r *http.Request) {
 		case <-heartbeat.C:
 			// 接続中も管理者セッション有効性を再確認
 			var valid int
+			nowUnix := h.now().Unix()
 			_ = h.db.QueryRow(`SELECT count(*) FROM tokens t JOIN principals p ON p.id=t.principal_id
-				WHERE t.id=? AND t.revoked_at IS NULL AND p.disabled=0 AND (t.expires_at IS NULL OR t.expires_at>?)`,
-				s.TokenID, h.now().Unix()).Scan(&valid)
+				WHERE t.id=? AND t.revoked_at IS NULL AND p.disabled=0 AND (t.expires_at IS NULL OR t.expires_at>?) AND coalesce(t.reauth_until,0)>?`,
+				s.TokenID, nowUnix, nowUnix).Scan(&valid)
 			if valid != 1 {
 				return
 			}

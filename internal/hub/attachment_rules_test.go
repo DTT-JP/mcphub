@@ -173,14 +173,14 @@ func TestAttachmentPullAndMCPTransferTools(t *testing.T) {
 	e.putGrants(a.ID, 2, `[{"permission":"device.view","effect":"allow"},
 		{"permission":"file.read","effect":"allow"},{"permission":"file.write","effect":"allow"}]`)
 	d.beat()
-	failed, text := e.mcpTool(h, aTok, "device_file_push", map[string]any{"device_id": d.id, "path": "C:/drop/up.bin"})
+	failed, text := e.mcpTool(h, aTok, "device_file_to_hub", map[string]any{"device_id": d.id, "path": "C:/drop/up.bin"})
 	if failed || !strings.Contains(text, "job_id") {
 		t.Fatalf("MCP push: %v %s", failed, text)
 	}
-	if failed, _ := e.mcpTool(h, bTok, "device_file_push", map[string]any{"device_id": d.id, "path": "C:/drop/up.bin"}); !failed {
+	if failed, _ := e.mcpTool(h, bTok, "device_file_to_hub", map[string]any{"device_id": d.id, "path": "C:/drop/up.bin"}); !failed {
 		t.Fatal("MCP push: 権限なしで通った")
 	}
-	failed, text = e.mcpTool(h, bTok, "device_file_pull", map[string]any{"device_id": d.id, "file_id": id, "path": "C:/drop/doc2.bin"})
+	failed, text = e.mcpTool(h, bTok, "device_file_from_hub", map[string]any{"device_id": d.id, "file_id": id, "path": "C:/drop/doc2.bin"})
 	if failed || !strings.Contains(text, "job_id") {
 		t.Fatalf("MCP pull(受け取った添付): %v %s", failed, text)
 	}

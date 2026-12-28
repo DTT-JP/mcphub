@@ -282,6 +282,9 @@ ask_secret() {  # ask_secret "表示文" 既定値(環境変数) -> 標準出力
 # ---------- 検証 ----------
 valid_public_url() {
   local u="$1"
+  [[ "$u" == *'"'* || "$u" == *''* || "$u" == *$'
+'* || "$u" == *$'
+'* ]] && return 1
   [[ "$u" =~ ^https://[^[:space:]]+$ ]] && return 0
   [[ "$u" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]] && return 0
   return 1
@@ -452,7 +455,7 @@ write_version_marker() {
 
 download_file() {  # download_file <url> <保存先>
   local url="$1" dest="$2" code
-  if ! code=$(curl -sS -L --retry 2 --retry-delay 2 --connect-timeout 20 -o "$dest" -w '%{http_code}' "$url"); then
+  if ! code=$(curl -sS -L --proto '=https' --proto-redir '=https' --retry 2 --retry-delay 2 --connect-timeout 20 --max-time 300 -o "$dest" -w '%{http_code}' "$url"); then
     rm -f "$dest"
     die "ダウンロードに失敗しました(通信できません): $url"
   fi
@@ -499,9 +502,10 @@ fetch_release_binaries() {
   chmod 755 "$dest/mcphub" "$dest/hubctl"
   for name in mcphub hubctl; do
     expected=$(awk -v n="$name" '{f=$2; sub(/^\*/,"",f); if (f==n) {print $1; exit}}' "$dest/SHA256SUMS.txt")
-    if [[ -z "$expected" ]]; then
-      die "SHA256SUMS.txt に $name のハッシュがありません。リリースの内容を確認してください。"
+    if [[ ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
+      die "SHA256SUMS.txt の $name のハッシュ形式が不正です。リリースの内容を確認してください。"
     fi
+    expected="${expected,,}"
     # shellcheck disable=SC2086
     actual=$($sha "$dest/$name" | awk '{print $1}')
     if [[ "$actual" != "$expected" ]]; then

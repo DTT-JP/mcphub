@@ -153,12 +153,16 @@ func pairWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 			s.exitCode = 2
 		}
 		setControlText(s.lblStatus, pairStatusExpired())
+		enableControl(s.btnCopy, false)
+		enableControl(s.btnCopyCmd, false)
 		return 0
 	case wmPairFailed:
 		if !s.approved {
 			s.exitCode = 3
 		}
 		setControlText(s.lblStatus, pairStatusFailed(s.getFail()))
+		enableControl(s.btnCopy, false)
+		enableControl(s.btnCopyCmd, false)
 		return 0
 	case wmClose:
 		if !s.approved {
@@ -214,9 +218,11 @@ func createPairWindow(s *pairWindow) uintptr {
 		HBrBackground: colorWindow + 1,
 		LpszClassName: className,
 	}
-	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	if atom, _, err := pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 && err != syscall.Errno(1410) {
+		return 0
+	}
 	const w96, h96 = 560, 396
-	style := uint32(wsOverlapped | wsCaption | wsSysMenu | wsVisible)
+	style := uint32(wsOverlapped | wsCaption | wsSysMenu)
 	hwnd, _, _ := pCreateWindowExW.Call(wsExDlgModal|wsExAppWindow,
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(utf16Ptr("MCP Hub Agent — 端末のペアリング"))),

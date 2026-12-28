@@ -26,6 +26,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"mcphub/internal/selfupdate"
 )
 
 type config struct {
@@ -78,9 +80,36 @@ func main() {
 	unpair := flag.Bool("unpair", false, "保存した端末トークンを消す")
 	version := flag.Bool("version", false, "バージョンを表示")
 	consoleMode := flag.Bool("console", false, "コンソールで実行する (ペアリング画面などの GUI を使わない)")
+	doUpdate := flag.Bool("update", false, "DTT-JP/mcphub Releases から最新版へ自己更新する")
+	checkUpdate := flag.Bool("check-update", false, "DTT-JP/mcphub Releases で更新の有無だけ確認する")
+	manifestURL := flag.String("manifest", os.Getenv("MCPHUB_UPDATE_MANIFEST"), "更新マニフェストの HTTPS URL (省略時は DTT-JP/mcphub Releases)")
+	pubKey := flag.String("pubkey", os.Getenv("MCPHUB_UPDATE_PUBKEY"), "Ed25519 公開鍵 (hex、任意)")
 	flag.Parse()
 	if *version {
 		cliPrint("mcphub-agent "+agentVersion, *consoleMode)
+		return
+	}
+	if *checkUpdate || *doUpdate {
+		opts := selfupdate.Options{ExpectedPubKey: strings.TrimSpace(*pubKey)}
+		res, m, err := selfupdate.CheckAuto(*manifestURL, "mcphub-agent", agentVersion, opts)
+		if err != nil {
+			cliPrint("更新確認に失敗しました: "+err.Error(), *consoleMode)
+			os.Exit(1)
+		}
+		msg := fmt.Sprintf("現在: %s / 最新: %s (%s)\n取得元: %s", res.CurrentVersion, res.LatestVersion, res.Platform, res.Source)
+		if !res.UpdateAvailable {
+			cliPrint(msg+"\nすでに最新版です。", *consoleMode)
+			return
+		}
+		if *checkUpdate {
+			cliPrint(msg+"\n更新があります。`mcphub-agent.exe -update` で適用できます。", *consoleMode)
+			return
+		}
+		if err := selfupdate.ApplyManifest(m, agentVersion, strings.TrimSpace(*pubKey), opts); err != nil {
+			cliPrint("更新の適用に失敗しました: "+err.Error(), *consoleMode)
+			os.Exit(1)
+		}
+		cliPrint(fmt.Sprintf("%s へ更新しました。エージェントを再起動してください。", res.LatestVersion), *consoleMode)
 		return
 	}
 	cfgPath := filepath.Join(*dir, "config.json")
@@ -148,6 +177,7 @@ func main() {
 		pcName, _ = os.Hostname()
 	}
 	shutdownTray := startTray(agent, trayInfo{Dir: *dir, HubURL: cfg.URL, PCName: pcName}, quit)
+	startPeriodicUpdateCheck(ctx)
 	lg.Println("started", agentVersion)
 	if err := agent.Run(ctx); err != nil && ctx.Err() == nil {
 		lg.Println("stopped:", err)

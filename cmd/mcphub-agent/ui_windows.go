@@ -106,15 +106,27 @@ func systemDPI() int {
 func dp(v int, dpi int) int { return v * dpi / 96 }
 
 func createUIFont(dpi, pt int, bold bool, face string) uintptr {
-	weight := uintptr(400)
+	weight := uintptr(400) // FW_NORMAL
 	if bold {
-		weight = 700
+		weight = 600 // FW_SEMIBOLD (crisper on Yu Gothic UI than heavy 700)
 	}
+	if face == "Consolas" && bold {
+		weight = 700 // FW_BOLD for monospace pairing code
+	}
+	// Exact 14-parameter Win32 CreateFontW signature:
+	//   1: cHeight  2: cWidth  3: cEscapement  4: cOrientation  5: cWeight
+	//   6: bItalic  7: bUnderline  8: bStrikeOut
+	//   9: iCharSet (DEFAULT_CHARSET=1)
+	//  10: iOutPrecision (OUT_DEFAULT_PRECIS=0)
+	//  11: iClipPrecision (CLIP_DEFAULT_PRECIS=0)
+	//  12: iQuality (CLEARTYPE_QUALITY=5)
+	//  13: iPitchAndFamily (DEFAULT_PITCH|FF_DONTCARE=0)
+	//  14: pszFaceName
 	height, _, _ := pMulDiv.Call(uintptr(-pt), uintptr(dpi), 72)
 	r, _, _ := pCreateFontW.Call(
 		height, 0, 0, 0, weight,
-		0, 0, 0, // italic, underline, strikeout
-		1, 0, 0, 0, 5 /*CLEARTYPE_QUALITY*/, 0,
+		0, 0, 0,
+		1, 0, 0, 5 /*CLEARTYPE_QUALITY*/, 0,
 		uintptr(unsafe.Pointer(utf16Ptr(face))),
 	)
 	return r

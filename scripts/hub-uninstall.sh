@@ -10,6 +10,10 @@
 set -euo pipefail
 
 REPO="${MCPHUB_REPO:-DTT-JP/mcphub}"
+if [[ ! "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  echo "無効な MCPHUB_REPO です: $REPO" >&2
+  exit 1
+fi
 HUB_URL="https://raw.githubusercontent.com/$REPO/main/scripts/hub.sh"
 DEFAULT_MODE="uninstall"
 
@@ -37,5 +41,5 @@ fi
 tmp="$(mktemp)"
 cleanup() { rm -f "$tmp"; }
 trap cleanup EXIT
-curl -fsSL "$HUB_URL" -o "$tmp"
+curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 "$HUB_URL" -o "$tmp"
 bash "$tmp" "$@"

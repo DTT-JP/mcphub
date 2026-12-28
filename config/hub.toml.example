@@ -5,7 +5,6 @@ data_dir = "/var/lib/mcphub"
 web_client_url = "https://app.example.com"   # OAuth承認画面に必須(適合するWebクライアント)
 gemini_model = "gemini-3.8-flash"            # 依頼で指定がないときのモデル
 gemini_fallback_models = []                  # 既定モデル失敗時の代替モデル候補
-board_id = ""                                # 空ならグローバル公開ボードは無効(宛先個別のboard_idを利用)
 
 # AI起動用メール通知フック(任意: "resend" または "smtp"、空で無効)
 notify_driver = ""

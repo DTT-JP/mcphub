@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -146,6 +147,12 @@ func (h *Hub) createAITask(r *http.Request, s *session) (int, any, *apiError) {
 	if in.Prompt == "" || !modelName.MatchString(in.Model) {
 		return 0, nil, errBad
 	}
+	if utf8.RuneCountInString(in.Purpose) > 200 || strings.IndexFunc(in.Purpose, unicode.IsControl) >= 0 {
+		return 0, nil, errBad
+	}
+	if len(in.Files) > 20 {
+		return 0, nil, fail(400, "bad_request", "添付ファイルが多すぎます (最大20件)")
+	}
 	if in.ThinkingLevel != "" && !slices.Contains(thinkingLevels, strings.ToLower(in.ThinkingLevel)) {
 		return 0, nil, errBad
 	}
@@ -153,11 +160,14 @@ func (h *Hub) createAITask(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errBad
 	}
 	parts := []any{map[string]any{"text": in.Prompt}}
+	if len(in.Files) > 0 && !h.may(s, "file.read") {
+		return 0, nil, errNotFound
+	}
+	files := slices.Clone(in.Files)
+	slices.Sort(files)
+	files = slices.Compact(files)
 	var total int64
-	for _, id := range in.Files {
-		if !h.may(s, "file.read") {
-			return 0, nil, errNotFound
-		}
+	for _, id := range files {
 		u, e := h.readable(id, s)
 		if e != nil {
 			return 0, nil, e
@@ -384,4 +394,72 @@ func (h *Hub) getAITask(r *http.Request, s *session) (int, any, *apiError) {
 		out["error"] = result
 	}
 	return 200, out, nil
+}
+
+func (h *Hub) listAITasks(r *http.Request, s *session) (int, any, *apiError) {
+	p, e := h.parseListParams(r, "desc")
+	if e != nil {
+		return 0, nil, e
+	}
+	if !h.Active(s.Principal) {
+		return 0, nil, errForbid
+	}
+	q := r.URL.Query()
+	where := []string{"requester_id=?"}
+	args := []any{s.ID}
+	p.applyCursorWhere("rowid", "created_at", &where, &args)
+	if v := strings.TrimSpace(q.Get("status")); v != "" {
+		if !slices.Contains([]string{"running", "succeeded", "failed", "cancelled"}, v) {
+			return 0, nil, failEx(400, "bad_request", "不明な status です: "+v, false, false, "")
+		}
+		where = append(where, "state=?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(q.Get("model")); v != "" {
+		where = append(where, "request=?")
+		args = append(args, v)
+	}
+	if p.Q != "" {
+		like := likeContains(p.Q)
+		where = append(where, `(id LIKE ? ESCAPE '\' OR coalesce(request,'') LIKE ? ESCAPE '\' OR coalesce(result,'') LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like)
+	}
+	args = append(args, p.Limit+1)
+	rows, err := h.db.Query(`SELECT rowid,id,state,coalesce(request,''),created_at FROM ai_tasks WHERE `+
+		strings.Join(where, " AND ")+` ORDER BY `+p.orderSQL("rowid")+` LIMIT ?`, args...)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer rows.Close()
+	items := []map[string]any{}
+	seqs := []int64{}
+	for rows.Next() {
+		var rid, created int64
+		var id, state, model string
+		if rows.Scan(&rid, &id, &state, &model, &created) != nil {
+			return 0, nil, errInternal
+		}
+		items = append(items, map[string]any{
+			"cursor": encodeCursor(rid), "id": id, "task_id": id, "state": state, "model": model, "created_at": rfc(created),
+		})
+		seqs = append(seqs, rid)
+	}
+	if rows.Err() != nil {
+		return 0, nil, errInternal
+	}
+	hasMore := len(items) > p.Limit
+	if hasMore {
+		items = items[:p.Limit]
+		seqs = seqs[:p.Limit]
+	}
+	var minSeq, maxSeq int64
+	for _, sq := range seqs {
+		if minSeq == 0 || sq < minSeq {
+			minSeq = sq
+		}
+		if sq > maxSeq {
+			maxSeq = sq
+		}
+	}
+	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 }

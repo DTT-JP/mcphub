@@ -34,7 +34,12 @@ type upload struct {
 	Complete               bool
 }
 
-func (u upload) parts() int64 { return (u.Size + u.PartSize - 1) / u.PartSize }
+func (u upload) parts() int64 {
+	if u.PartSize <= 0 {
+		return 0
+	}
+	return (u.Size + u.PartSize - 1) / u.PartSize
+}
 
 func (h *Hub) filePath(id string) string { return filepath.Join(h.filesDir, id) }
 
@@ -45,6 +50,39 @@ func (h *Hub) lockFile(id string) func() {
 	m := &h.fileLocks[f.Sum32()%uint32(len(h.fileLocks))]
 	m.Lock()
 	return m.Unlock
+}
+
+// lockFiles は複数キーのストライプロックを重複排除・バケット番号昇順で取得する（自己/AB-BAデッドロック防止）。
+func (h *Hub) lockFiles(ids ...string) func() {
+	idxs := make([]uint32, 0, len(ids))
+	for _, id := range ids {
+		f := fnv.New32a()
+		f.Write([]byte(id))
+		idx := f.Sum32() % uint32(len(h.fileLocks))
+		dup := false
+		for _, prev := range idxs {
+			if prev == idx {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			idxs = append(idxs, idx)
+		}
+	}
+	for i := 1; i < len(idxs); i++ {
+		for j := i; j > 0 && idxs[j] < idxs[j-1]; j-- {
+			idxs[j], idxs[j-1] = idxs[j-1], idxs[j]
+		}
+	}
+	for _, idx := range idxs {
+		h.fileLocks[idx].Lock()
+	}
+	return func() {
+		for i := len(idxs) - 1; i >= 0; i-- {
+			h.fileLocks[idxs[i]].Unlock()
+		}
+	}
 }
 
 func (h *Hub) may(s *session, permission string) bool {
@@ -60,6 +98,9 @@ func (h *Hub) getUpload(id string) (u upload, err error) {
 // ownUpload は自分が始めたアップロードだけを返す。権限は毎回確認する(緊急停止を効かせる)。
 func (h *Hub) ownUpload(id string, s *session) (upload, *apiError) {
 	if !h.may(s, "file.write") {
+		if h.isStopped(s.Principal, Access{Permission: "file.write"}) {
+			return upload{}, permissionStoppedError("file.write")
+		}
 		return upload{}, errForbid
 	}
 	u, err := h.getUpload(id)
@@ -92,6 +133,9 @@ func (h *Hub) startUpload(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, e
 	}
 	if !h.may(s, "file.write") {
+		if h.isStopped(s.Principal, Access{Permission: "file.write"}) {
+			return 0, nil, permissionStoppedError("file.write")
+		}
 		return 0, nil, errForbid
 	}
 	in.SHA256 = strings.ToLower(in.SHA256)
@@ -149,12 +193,15 @@ func (h *Hub) putPart(r *http.Request, s *session) (int, any, *apiError) {
 	if e != nil {
 		return 0, nil, e
 	}
+	if u.Complete {
+		return 0, nil, fail(409, "conflict", "確定済みです")
+	}
+	if u.PartSize <= 0 {
+		return 0, nil, errBad
+	}
 	n, err := strconv.ParseInt(r.PathValue("n"), 10, 64)
 	if err != nil || n < 1 || n > u.parts() {
 		return 0, nil, errBad
-	}
-	if u.Complete {
-		return 0, nil, fail(409, "conflict", "確定済みです")
 	}
 	offset := (n - 1) * u.PartSize
 	want := min(u.PartSize, u.Size-offset)
@@ -202,10 +249,11 @@ func (h *Hub) completeUpload(r *http.Request, s *session) (int, any, *apiError) 
 		return 0, nil, e
 	}
 	id := r.PathValue("id")
-	if _, e := h.ownUpload(id, s); e != nil {
+	u0, e := h.ownUpload(id, s)
+	if e != nil {
 		return 0, nil, e
 	}
-	defer h.lockFile(id)()
+	defer h.lockFiles(id, "name:"+u0.Name)()
 	u, err := h.getUpload(id)
 	if err != nil {
 		return 0, nil, errNotFound
@@ -270,23 +318,49 @@ func (h *Hub) completeUpload(r *http.Request, s *session) (int, any, *apiError) 
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "file.upload", id, true, "")
+	h.recordActivity("file", s.ID, "", "共有ファイルアップロード: "+u.Name, "file", id, false, "")
 	h.emit(resFiles)
 	return 201, out, nil
 }
 
 func (h *Hub) listFiles(r *http.Request, s *session) (int, any, *apiError) {
-	from, e := after(r)
+	p, e := h.parseListParams(r, "desc")
 	if e != nil {
 		return 0, nil, e
 	}
-	includeHistory := r.URL.Query().Get("include_history") == "1" || r.URL.Query().Get("include_history") == "true"
-	latestClause := " AND f.is_latest=1"
-	if includeHistory {
-		latestClause = ""
+	rq := r.URL.Query()
+	includeHistory := rq.Get("include_history") == "1" || rq.Get("include_history") == "true"
+	baseWhere := []string{"1=1"}
+	baseArgs := []any{}
+	p.applyCursorWhere("q.seq", "f.created_at", &baseWhere, &baseArgs)
+	if v := strings.TrimSpace(rq.Get("owner")); v != "" {
+		if !validateFilterText(v) {
+			return 0, nil, errBad
+		}
+		baseWhere = append(baseWhere, "f.owner_id=?")
+		baseArgs = append(baseArgs, v)
+	}
+	if v := strings.TrimSpace(rq.Get("tag")); v != "" {
+		if !validateFilterText(v) {
+			return 0, nil, errBad
+		}
+		like := likeContains(v)
+		baseWhere = append(baseWhere, `f.name LIKE ? ESCAPE '\'`)
+		baseArgs = append(baseArgs, like)
+	}
+	if p.Q != "" {
+		like := likeContains(p.Q)
+		baseWhere = append(baseWhere, `(f.name LIKE ? ESCAPE '\' OR f.owner_id LIKE ? ESCAPE '\')`)
+		baseArgs = append(baseArgs, like, like)
 	}
 	if h.Authorize(Access{Permission: "file.read"}, s.Principal) == Allow {
+		where := append([]string{}, baseWhere...)
+		if !includeHistory {
+			where = append(where, "f.is_latest=1")
+		}
+		args := append(append([]any{}, baseArgs...), p.Limit+1)
 		rows, err := h.db.Query(`SELECT q.seq,f.id,f.owner_id,f.name,f.size,f.sha256,f.created_at,coalesce(f.logical_id,f.id),coalesce(f.version,1),coalesce(f.is_latest,1)
-			FROM file_seq q JOIN files f ON f.id=q.file_id WHERE q.seq>?`+latestClause+` ORDER BY q.seq LIMIT 200`, from)
+			FROM file_seq q JOIN files f ON f.id=q.file_id WHERE `+strings.Join(where, " AND ")+` ORDER BY `+p.orderSQL("q.seq")+` LIMIT ?`, args...)
 		if err != nil {
 			return 0, nil, errInternal
 		}
@@ -299,56 +373,100 @@ func (h *Hub) listFiles(r *http.Request, s *session) (int, any, *apiError) {
 			if rows.Scan(&seq, &id, &owner, &name, &size, &sha, &at, &logicalID, &ver, &isLatest) != nil {
 				return 0, nil, errInternal
 			}
-			from = seq
-			items = append(items, map[string]any{"seq": seq, "id": id, "owner_id": owner, "name": name,
+			items = append(items, map[string]any{
+				"seq": seq, "cursor": encodeCursor(seq), "id": id, "owner_id": owner, "name": name,
 				"size": size, "sha256": sha, "created_at": rfc(at),
-				"logical_id": logicalID, "version": ver, "is_latest": isLatest})
+				"logical_id": logicalID, "version": ver, "is_latest": isLatest,
+			})
 		}
 		if rows.Err() != nil {
 			return 0, nil, errInternal
 		}
-		return 200, map[string]any{"items": items, "next_after": from}, nil
+		hasMore := len(items) > p.Limit
+		if hasMore {
+			items = items[:p.Limit]
+		}
+		var minSeq, maxSeq int64
+		for _, it := range items {
+			sq := it["seq"].(int64)
+			if minSeq == 0 || sq < minSeq {
+				minSeq = sq
+			}
+			if sq > maxSeq {
+				maxSeq = sq
+			}
+		}
+		return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 	}
 	// file.read がなくても、メールの添付として受け取ったファイルは一覧に出る。
 	// 明示の拒否・緊急停止・無効化は received() が個別に効かせる。
-	rows, err := h.db.Query(`SELECT q.seq,f.id,f.owner_id,f.name,f.size,f.sha256,f.created_at
+	// まず全体として受け取った添付が存在するか(アクセス可否)を確認し、
+	// フィルタ/カーソル結果が0件でも誤って403にしない。
+	if !h.Active(s.Principal) {
+		return 0, nil, errForbid
+	}
+	var stopN int
+	if h.db.QueryRow(`SELECT count(*) FROM stops WHERE scope='permission' AND target='file.read'`).Scan(&stopN) != nil || stopN > 0 {
+		return 0, nil, permissionStoppedError("file.read")
+	}
+	if eff := h.match(s.Principal, "file.read", Access{Permission: "file.read"}).effect; eff != "" && eff != "allow" {
+		return 0, nil, errForbid
+	}
+	var totalAtt int64
+	if err := h.db.QueryRow(`SELECT count(*) FROM file_seq q JOIN files f ON f.id=q.file_id
+		JOIN mail_attachments a ON a.file_id=f.id
+		JOIN mail_recipients mr ON mr.mail_id=a.mail_id
+		WHERE f.complete=1 AND mr.principal_id=?`, s.ID).Scan(&totalAtt); err != nil {
+		return 0, nil, errInternal
+	}
+	if totalAtt == 0 {
+		return 0, nil, errForbid
+	}
+	// 添付フォールバックでは受け取った旧版も隠さないよう is_latest=1 を掛けない
+	attWhere := append([]string{"f.complete=1", "mr.principal_id=?"}, baseWhere...)
+	attArgs := append([]any{s.ID}, baseArgs...)
+	attArgs = append(attArgs, p.Limit+1)
+	rows, err := h.db.Query(`SELECT q.seq,f.id,f.owner_id,f.name,f.size,f.sha256,f.created_at,coalesce(f.logical_id,f.id),coalesce(f.version,1),coalesce(f.is_latest,1)
 		FROM file_seq q JOIN files f ON f.id=q.file_id
 		JOIN mail_attachments a ON a.file_id=f.id
-		JOIN mail_recipients mr ON mr.mail_id=a.mail_id AND mr.principal_id=?
-		WHERE q.seq>? AND f.complete=1 GROUP BY q.seq ORDER BY q.seq LIMIT 200`, s.ID, from)
+		JOIN mail_recipients mr ON mr.mail_id=a.mail_id
+		WHERE `+strings.Join(attWhere, " AND ")+` GROUP BY q.seq ORDER BY `+p.orderSQL("q.seq")+` LIMIT ?`, attArgs...)
 	if err != nil {
 		return 0, nil, errInternal
 	}
 	defer rows.Close()
-	type cand struct {
-		id, owner, name, sha string
-		seq, size, at        int64
-	}
-	var cands []cand
+	items := []map[string]any{}
 	for rows.Next() {
-		var c cand
-		if rows.Scan(&c.seq, &c.id, &c.owner, &c.name, &c.size, &c.sha, &c.at) != nil {
+		var seq, size, at, ver int64
+		var id, owner, name, sha, logicalID string
+		var isLatest bool
+		if rows.Scan(&seq, &id, &owner, &name, &size, &sha, &at, &logicalID, &ver, &isLatest) != nil {
 			return 0, nil, errInternal
 		}
-		cands = append(cands, c)
+		items = append(items, map[string]any{
+			"seq": seq, "cursor": encodeCursor(seq), "id": id, "owner_id": owner, "name": name,
+			"size": size, "sha256": sha, "created_at": rfc(at),
+			"logical_id": logicalID, "version": ver, "is_latest": isLatest,
+		})
 	}
 	if rows.Err() != nil {
 		return 0, nil, errInternal
 	}
-	rows.Close() // 接続は1本なので、received() を呼ぶ前に閉じる
-	items := []map[string]any{}
-	for _, c := range cands {
-		if !h.received(s.Principal, c.id) {
-			continue
+	hasMore := len(items) > p.Limit
+	if hasMore {
+		items = items[:p.Limit]
+	}
+	var minSeq, maxSeq int64
+	for _, it := range items {
+		sq := it["seq"].(int64)
+		if minSeq == 0 || sq < minSeq {
+			minSeq = sq
 		}
-		from = c.seq
-		items = append(items, map[string]any{"seq": c.seq, "id": c.id, "owner_id": c.owner, "name": c.name,
-			"size": c.size, "sha256": c.sha, "created_at": rfc(c.at)})
+		if sq > maxSeq {
+			maxSeq = sq
+		}
 	}
-	if len(items) == 0 {
-		return 0, nil, errForbid
-	}
-	return 200, map[string]any{"items": items, "next_after": from}, nil
+	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 }
 
 // readable は確定済みで、読める権限があるファイルだけを返す。どちらでもなければ404。
@@ -396,6 +514,9 @@ func (h *Hub) deleteFile(r *http.Request, s *session) (int, any, *apiError) {
 	visible := err == nil && u.Complete && h.may(s, "file.read")
 	switch {
 	case d == Deny && visible:
+		if h.isStopped(s.Principal, Access{Permission: "file.delete"}) {
+			return 0, nil, permissionStoppedError("file.delete")
+		}
 		return 0, nil, errForbid
 	case d == Deny || err != nil || !u.Complete:
 		return 0, nil, errNotFound
@@ -410,6 +531,7 @@ func (h *Hub) deleteFile(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "file.delete", id, true, "")
+	h.recordActivity("file", s.ID, "", "共有ファイル削除: "+u.Name, "file", id, true, "file_deleted")
 	h.emit(resFiles)
 	return 204, nil, nil
 }
@@ -698,6 +820,7 @@ func (h *Hub) saveTextVersion(s *session, name, content, mode, ifMatch string) (
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "file.text."+mode, newID, true, "")
+	h.recordActivity("file", s.ID, "", "共有テキスト("+mode+"): "+name, "file", newID, false, "")
 	h.emit(resFiles)
 	return 201, map[string]any{
 		"id": newID, "name": name, "size": newSize, "sha256": shaHex,

@@ -136,6 +136,7 @@ func (h *Hub) filePull(r *http.Request, s *session) (int, any, *apiError) {
 		FileID  string `json:"file_id"`
 		Path    string
 		IfMatch string `json:"if_match"`
+		WaitSec int64  `json:"wait_sec"`
 	}
 	if e := decode(r, &in); e != nil {
 		return 0, nil, e
@@ -290,7 +291,8 @@ func (h *Hub) finishTransfer(job, kind, requester string, reported []byte) (stri
 			return "failed", "SHA-256かサイズが一致しません"
 		}
 		id := randString(16)
-		defer h.lockFile(id)()
+		defer h.lockFile("name:" + t.Name)()
+		limit := h.setting("shared_storage_max_bytes")
 		if err := os.Rename(h.xferPath(job), h.filePath(id)); err != nil {
 			return "failed", "保存できません"
 		}
@@ -300,9 +302,31 @@ func (h *Hub) finishTransfer(job, kind, requester string, reported []byte) (stri
 			return "failed", "保存できません"
 		}
 		defer tx.Rollback()
+		var used int64
+		if err := tx.QueryRow(`SELECT coalesce(sum(size),0) FROM files`).Scan(&used); err != nil {
+			os.Remove(h.filePath(id))
+			return "failed", "保存できません"
+		}
+		if limit > 0 && (t.Size > limit || used > limit-t.Size) {
+			os.Remove(h.filePath(id))
+			return "failed", "共有ストレージの容量を超えます"
+		}
+		logicalID, version := id, int64(1)
+		var prevID, prevLogical string
+		var prevVer int64
+		if err := tx.QueryRow(`SELECT id,coalesce(logical_id,id),coalesce(version,1) FROM files
+			WHERE name=? AND complete=1 AND is_latest=1 ORDER BY version DESC LIMIT 1`, t.Name).
+			Scan(&prevID, &prevLogical, &prevVer); err == nil {
+			logicalID = prevLogical
+			version = prevVer + 1
+			if _, err := tx.Exec(`UPDATE files SET is_latest=0 WHERE id=?`, prevID); err != nil {
+				os.Remove(h.filePath(id))
+				return "failed", "保存できません"
+			}
+		}
 		now := h.now().Unix()
 		for i, q := range []string{
-			`INSERT INTO files(id,owner_id,name,size,sha256,part_size,complete,created_at) VALUES(?,?,?,?,?,0,1,?)`,
+			`INSERT INTO files(id,owner_id,name,size,sha256,part_size,complete,logical_id,version,is_latest,created_at) VALUES(?,?,?,?,?,0,1,?,?,1,?)`,
 			`INSERT INTO file_seq(file_id) VALUES(?)`,
 			`UPDATE transfers SET file_id=?,received=2 WHERE job_id=?`,
 			`DELETE FROM job_output WHERE job_id=?`,
@@ -310,7 +334,7 @@ func (h *Hub) finishTransfer(job, kind, requester string, reported []byte) (stri
 			var err error
 			switch i {
 			case 0:
-				_, err = tx.Exec(q, id, requester, t.Name, t.Size, t.SHA, now)
+				_, err = tx.Exec(q, id, requester, t.Name, t.Size, t.SHA, logicalID, version, now)
 			case 1:
 				_, err = tx.Exec(q, id)
 			case 2:

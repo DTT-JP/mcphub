@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 
@@ -36,8 +37,8 @@ import (
 const (
 	minPIN     = 6
 	iterations = 600_000
-	// Version はこの hubctl の版。Release のタグ v0.1.7 と合わせる。
-	Version = "0.1.7"
+	// Version はこの hubctl の版。Release のタグ v0.2.0 と合わせる。
+	Version = "0.2.0"
 )
 
 const (
@@ -77,8 +78,33 @@ func file() string {
 }
 
 func (s *state) save() {
-	must(0, os.MkdirAll(filepath.Dir(file()), 0o700))
-	must(0, os.WriteFile(file(), must(json.Marshal(s)), 0o600))
+	dir := filepath.Dir(file())
+	must(0, os.MkdirAll(dir, 0o700))
+	data := must(json.Marshal(s))
+	tmp := must(os.CreateTemp(dir, ".client-*.tmp"))
+	tmpName := tmp.Name()
+	failSave := func(err error) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		log.Fatal(err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		failSave(err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		failSave(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		failSave(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		log.Fatal(err)
+	}
+	if err := os.Rename(tmpName, file()); err != nil {
+		_ = os.Remove(tmpName)
+		log.Fatal(err)
+	}
 }
 
 // readPIN は端末から PIN を1行読む。エコーを消せる端末では消す (Linux/Windows 共通)。
@@ -87,9 +113,10 @@ func readPIN() string {
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		b, err := term.ReadPassword(int(os.Stdin.Fd()))
 		fmt.Fprintln(os.Stderr)
-		if err == nil {
-			return strings.TrimSpace(string(b))
+		if err != nil {
+			log.Fatalf("PIN の安全な入力に失敗しました: %v", err)
 		}
+		return strings.TrimSpace(string(b))
 	}
 	return strings.TrimSpace(must(stdin.ReadString('\n')))
 }
@@ -178,6 +205,15 @@ func (s *state) sendE(method, uri string, body []byte, challenge string, client,
 	return s.sendOnce(method, uri, body, challenge, client, user, headers...)
 }
 
+const maxRespBytes = 64 << 20 // 64 MiB (API JSON と 8 MiB ファイルチャンクに十分)
+
+var hubHTTPClient = &http.Client{
+	Timeout: 10 * time.Minute,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 func (s *state) sendOnce(method, uri string, body []byte, challenge string, client, user *ecdsa.PrivateKey, headers ...string) (int, []byte, string, error) {
 	// URL の末尾に / があっても //api/... にならないようにする (古い client.json 対策)。
 	req, err := http.NewRequest(method, strings.TrimRight(s.URL, "/")+uri, bytes.NewReader(body))
@@ -205,14 +241,17 @@ func (s *state) sendOnce(method, uri string, body []byte, challenge string, clie
 			req.Header.Set(header, b64.EncodeToString(sig))
 		}
 	}
-	res, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
+	res, err := hubHTTPClient.Do(req)
 	if err != nil {
 		return 0, nil, "", fmt.Errorf("Hub に接続できません: %v", err)
 	}
 	defer res.Body.Close()
-	b, err := io.ReadAll(res.Body)
+	b, err := io.ReadAll(io.LimitReader(res.Body, maxRespBytes+1))
 	if err != nil {
 		return 0, nil, "", err
+	}
+	if len(b) > maxRespBytes {
+		return 0, nil, "", fmt.Errorf("応答が大きすぎます (%d バイト超)", maxRespBytes)
 	}
 	etag := res.Header.Get("ETag")
 	if etag != "" && strings.HasPrefix(uri, "/api/admin/") && !s.quiet {
@@ -373,7 +412,7 @@ func newState(raw, pin string) *state {
 	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback()))) {
 		log.Fatal("https を使ってください")
 	}
-	if len(pin) < minPIN {
+	if utf8.RuneCountInString(pin) < minPIN {
 		log.Fatalf("PINは%d文字以上にしてください", minPIN)
 	}
 	s := &state{URL: strings.TrimRight(raw, "/"), Salt: make([]byte, 16)}
@@ -490,6 +529,24 @@ func execArgs(a []string) error {
 		return cliStop(load(), r.args)
 	case "resume":
 		return cliResume(load(), r.args)
+	case "badges":
+		return cliBadges(load(), r.args)
+	case "activity":
+		return cliActivity(load(), r.args)
+	case "board":
+		return cliBoard(load(), r.args)
+	case "screen":
+		return cliScreen(load(), r.args)
+	case "clipboard":
+		return cliClipboard(load(), r.args)
+	case "mail":
+		return cliMail(load(), r.args)
+	case "guides":
+		return cliGuides(load(), r.args)
+	case "guide":
+		return cliGuide(load(), r.args)
+	case "update":
+		return cliUpdate(r.args)
 	}
 	return fmt.Errorf("不明なコマンドです: %s", r.cmd)
 }
@@ -532,7 +589,8 @@ func parseRoute(a []string) (route, error) {
 		return route{cmd: "tui"}, nil
 	case "register", "pair", "upload", "download", "push", "pull",
 		"status", "approve", "devices", "device", "clients", "client", "ai",
-		"grants", "grant", "approvals", "allow", "deny", "audit", "stops", "stop", "resume":
+		"grants", "grant", "approvals", "allow", "deny", "audit", "stops", "stop", "resume",
+		"badges", "activity", "board", "screen", "clipboard", "mail", "guides", "guide", "update":
 		return route{cmd: head, args: a[1:]}, nil
 	}
 	return route{}, fmt.Errorf("不明なコマンドです: %s\n`hubctl help` で使い方を確認できます。", head)
@@ -579,9 +637,13 @@ func runLegacy(r route) error {
 		}
 		must(0, json.Unmarshal(b, &p))
 		fmt.Printf("登録済みのクライアントで実行してください:\n  hubctl POST /api/admin/pairing/approve '{\"code\":\"%s\"}'\n", p.Code)
+		deadline := time.Now().Add(15 * time.Minute)
 		for {
+			if time.Now().After(deadline) {
+				log.Fatal("ペアリングの待機がタイムアウトしました (15分)")
+			}
 			time.Sleep(3 * time.Second)
-			code, r := s.send("GET", "/api/v1/pairing/"+p.ID, nil, "", nil, nil, "X-Poll-Secret", p.Secret)
+			code, r := s.send("GET", "/api/v1/pairing/"+url.PathEscape(p.ID), nil, "", nil, nil, "X-Poll-Secret", p.Secret)
 			var out struct {
 				Status   string
 				ClientID string `json:"client_id"`
@@ -594,6 +656,9 @@ func runLegacy(r route) error {
 				s.save()
 				fmt.Println("登録しました")
 				return nil
+			}
+			if out.Status != "" && out.Status != "pending" {
+				log.Fatalf("ペアリングが終了しました: %s", out.Status)
 			}
 		}
 	}

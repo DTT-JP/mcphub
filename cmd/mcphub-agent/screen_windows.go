@@ -134,48 +134,65 @@ type winMonitorEnum struct {
 	monitors []uintptr
 }
 
+var (
+	enumWinMu   sync.Mutex
+	enumWinOnce sync.Once
+	enumWinCB   uintptr
+	enumWinFG   uintptr
+	enumWinOut  []Window
+	pGlobalSize = modKernel32.NewProc("GlobalSize")
+)
+
 func (winBackend) Windows() ([]Window, error) {
-	fg, _, _ := pGetForegroundWindow.Call()
-	var out []Window
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		if v, _, _ := pIsWindowVisible.Call(hwnd); v == 0 {
+	enumWinOnce.Do(func() {
+		enumWinCB = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+			if v, _, _ := pIsWindowVisible.Call(hwnd); v == 0 {
+				return 1
+			}
+			title := windowTitle(hwnd)
+			if title == "" {
+				return 1
+			}
+			r, ok := windowRect(hwnd)
+			if !ok || r.Width <= 0 || r.Height <= 0 {
+				return 1
+			}
+			var pid uint32
+			pGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+			proc, elev := processInfo(pid)
+			enumWinOut = append(enumWinOut, Window{
+				WindowID:   fmt.Sprintf("%d", hwnd),
+				Title:      title,
+				Process:    proc,
+				Rect:       r,
+				Foreground: hwnd == enumWinFG,
+				Minimized:  isIconic(hwnd),
+				Elevated:   elev,
+				Monitor:    monitorIndex(hwnd),
+				DPI:        dpiForWindow(hwnd),
+			})
 			return 1
-		}
-		rect, ok := windowRect(hwnd)
-		if !ok {
-			return 1
-		}
-		if !isIconic(hwnd) && (rect.Width <= 0 || rect.Height <= 0) {
-			return 1
-		}
-		var pid uint32
-		pGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		proc, elevated := processInfo(pid)
-		out = append(out, Window{
-			WindowID: strconv.FormatUint(uint64(hwnd), 10), Title: windowTitle(hwnd), Process: proc, Rect: rect,
-			Foreground: hwnd == fg, Minimized: isIconic(hwnd), Elevated: elevated,
-			Monitor: monitorIndex(hwnd), DPI: dpiForWindow(hwnd),
 		})
-		return 1
 	})
-	pEnumWindows.Call(cb, 0)
-	if len(out) > 500 {
-		out = out[:500]
-	}
+	enumWinMu.Lock()
+	defer enumWinMu.Unlock()
+	enumWinFG, _, _ = pGetForegroundWindow.Call()
+	enumWinOut = nil
+	pEnumWindows.Call(enumWinCB, 0)
+	out := enumWinOut
+	enumWinOut = nil
 	return out, nil
 }
 
 var (
 	monitorEnumMu   sync.Mutex
 	monitorEnumList []uintptr
-	monitorEnumCB   = syscall.NewCallback(func(hmon uintptr, _ uintptr, _ uintptr, _ uintptr) uintptr {
-		monitorEnumList = append(monitorEnumList, hmon)
+	monitorEnumCB   = syscall.NewCallback(func(hMonitor, _, _, _ uintptr) uintptr {
+		monitorEnumList = append(monitorEnumList, hMonitor)
 		return 1
 	})
 )
 
-// listMonitors は EnumDisplayMonitors の順にモニタの HMONITOR を返す(0 から)。
-// コールバックを作り直すと数に上限があるため、パッケージで1つだけ使う。
 func listMonitors() []uintptr {
 	monitorEnumMu.Lock()
 	defer monitorEnumMu.Unlock()
@@ -231,7 +248,7 @@ func (winBackend) Capture(windowID string, maxBytes int64) ([]byte, string, Rect
 	if !ok || rect.Width <= 0 || rect.Height <= 0 {
 		return nil, "", Rect{}, jobErr("not_found", "ウィンドウを撮れません")
 	}
-	if rect.Width > 16384 || rect.Height > 16384 {
+	if rect.Width > 16384 || rect.Height > 16384 || int64(rect.Width)*int64(rect.Height) > 64*1024*1024 {
 		return nil, "", Rect{}, jobErr("too_large", "ウィンドウが大きすぎます")
 	}
 	if captureHook != nil { // WGC 拡張ポイント
@@ -425,6 +442,7 @@ func (s *captureSurface) pixels() (rgba []byte, allBlack bool, err error) {
 	} else {
 		// GetDIBits はビットマップが DC に選ばれたままだと失敗することがあるので、いったん外す
 		pSelectObject.Call(s.memDC, s.oldBmp)
+		defer pSelectObject.Call(s.memDC, s.hbmp)
 		bmi := makeTopDownBMI(w, h)
 		buf = make([]byte, n)
 		lines, _, lastErr := pGetDIBits.Call(s.memDC, s.hbmp, 0, uintptr(h),
@@ -543,7 +561,11 @@ func clipboardGetText() string {
 		return ""
 	}
 	defer pGlobalUnlock.Call(h)
-	return utf16PtrToString(ptr, 1<<20)
+	maxUnits := 1 << 20
+	if sz, _, _ := pGlobalSize.Call(h); sz > 0 && int(sz/2) < maxUnits {
+		maxUnits = int(sz / 2)
+	}
+	return utf16PtrToString(ptr, maxUnits)
 }
 
 // clipboardSetText はクリップボードに文字列 (UTF-16, CF_UNICODETEXT) を書き込む。
@@ -613,14 +635,22 @@ func inputPaste(op InputOp) error {
 	if err := sendInputs([]winINPUT{keyInput(vkControl, 0)}); err != nil {
 		return err
 	}
+	defer func() { _ = sendInputs([]winINPUT{keyInput(vkControl, keyUp)}) }()
 	time.Sleep(10 * time.Millisecond)
 	if err := sendInputs([]winINPUT{keyInput('V', 0)}); err != nil {
 		return err
 	}
+	vReleased := false
+	defer func() {
+		if !vReleased {
+			_ = sendInputs([]winINPUT{keyInput('V', keyUp)})
+		}
+	}()
 	time.Sleep(12 * time.Millisecond)
 	if err := sendInputs([]winINPUT{keyInput('V', keyUp)}); err != nil {
 		return err
 	}
+	vReleased = true
 	time.Sleep(5 * time.Millisecond)
 	if err := sendInputs([]winINPUT{keyInput(vkControl, keyUp)}); err != nil {
 		return err
@@ -977,7 +1007,11 @@ func filetimeToUint(ft windows.Filetime) uint64 {
 	return uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime)
 }
 
+var lastCPUMu sync.Mutex
+
 func defaultSysInfo() (cpu float64, memUsed, memTotal int64) {
+	lastCPUMu.Lock()
+	defer lastCPUMu.Unlock()
 	var idle, kernel, user windows.Filetime
 	if r, _, _ := pGetSystemTimes.Call(uintptr(unsafe.Pointer(&idle)), uintptr(unsafe.Pointer(&kernel)), uintptr(unsafe.Pointer(&user))); r != 0 {
 		cur := cpuSample{idle: filetimeToUint(idle), kernel: filetimeToUint(kernel), user: filetimeToUint(user), ok: true}

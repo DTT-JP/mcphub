@@ -438,6 +438,14 @@ func editField(msg tea.KeyMsg, value string) string {
 func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
 	if k == "ctrl+c" {
+		if m.pin != nil {
+			p := m.pin
+			m.pin = nil
+			select {
+			case p.reply <- pinAnswer{err: errors.New("PIN の入力がキャンセルされました")}:
+			default:
+			}
+		}
 		return m, tea.Quit
 	}
 	switch {
@@ -954,6 +962,11 @@ func (m *tuiModel) keyGrants(k string) (tea.Model, tea.Cmd) {
 	switch k {
 	case "[", "h", "]", "l":
 		if len(ts) == 0 {
+			return m, nil
+		}
+		if m.grantDirty {
+			m.status = "未保存の変更があります（s で保存、または r で破棄して再読込）"
+			m.statusErr = true
 			return m, nil
 		}
 		idx := m.grantTargetIdx()

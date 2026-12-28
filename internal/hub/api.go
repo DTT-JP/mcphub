@@ -24,13 +24,53 @@ type session struct {
 type apiError struct {
 	Status             int    `json:"-"`
 	Code               string `json:"code"`
+	Error              string `json:"error,omitempty"`
 	Message            string `json:"message"`
+	NeedsApproval      bool   `json:"needs_approval"`
 	Retryable          bool   `json:"retryable"`
+	Hint               string `json:"hint,omitempty"`
 	RequiredPermission string `json:"required_permission,omitempty"`
 }
 
 func fail(status int, code, msg string) *apiError {
-	return &apiError{Status: status, Code: code, Message: msg, Retryable: status == 429 || status >= 500}
+	hint := ""
+	switch {
+	case status == 429:
+		hint = "少し待ってから再試行してください"
+	case code == "forbidden":
+		hint = "権限がありません。オーナーに権限付与または確認を依頼してください"
+	case code == "approval_required":
+		hint = "オーナーの承認完了後に再試行してください"
+	}
+	return &apiError{
+		Status:        status,
+		Code:          code,
+		Error:         code,
+		Message:       msg,
+		NeedsApproval: code == "approval_required",
+		Retryable:     status == 429 || status >= 500,
+		Hint:          hint,
+	}
+}
+
+func failEx(status int, code, msg string, needsApproval, retryable bool, hint string) *apiError {
+	return &apiError{
+		Status:        status,
+		Code:          code,
+		Error:         code,
+		Message:       msg,
+		NeedsApproval: needsApproval,
+		Retryable:     retryable,
+		Hint:          hint,
+	}
+}
+
+func permissionStoppedError(perm string) *apiError {
+	msg := "現在この操作は緊急停止中です"
+	if perm != "" {
+		msg = "現在 " + perm + " は緊急停止中です"
+	}
+	return failEx(403, "permission_stopped", msg, false, false, "別の手段を使うか、オーナーへ呼び出し付きメールで相談してください")
 }
 
 var (
@@ -196,6 +236,7 @@ func (h *Hub) Handler() http.Handler {
 		"POST /api/v1/calls/{id}/{action}":                         {"api", h.actCall},
 		"GET /api/v1/mail":                                         {"api", h.listMail},
 		"POST /api/v1/mail":                                        {"api", h.sendMail},
+		"GET /api/v1/mail/{id}":                                   {"api", h.getMail},
 		"GET /api/admin/approvals":                                 {"admin", h.listApprovals},
 		"POST /api/admin/approvals/{id}":                           {"admin", h.decideApproval},
 		"GET /api/admin/oauth/requests/{id}":                       {"admin", h.getOAuthRequest},
@@ -268,6 +309,7 @@ func (h *Hub) Handler() http.Handler {
 		"GET /api/admin/devices/{id}/transfers":  {"admin", h.adminDeviceTransfers},
 		"GET /api/admin/tokens":                  {"admin", h.adminListTokens},
 		"GET /api/admin/principals/{id}/tokens":  {"admin", h.adminListPrincipalTokens},
+		"POST /api/admin/principals/{id}/board/rotate": {"admin", h.adminRotateBoardID},
 		"GET /api/admin/oauth/requests":          {"admin", h.adminListOAuthRequests},
 		"GET /api/admin/oauth/clients":           {"admin", h.adminListOAuthClients},
 		"DELETE /api/admin/oauth/clients/{id}":   {"admin", h.adminDeleteOAuthClient},
@@ -287,6 +329,21 @@ func (h *Hub) Handler() http.Handler {
 		"POST /api/v1/files/text":                {"api", h.writeTextFile},
 		"PUT /api/v1/files/{id}/text":            {"api", h.updateTextFile},
 		"GET /api/v1/ai/models":                  {"api", h.listAIModels},
+		"GET /api/v1/ai/tasks":                   {"api", h.listAITasks},
+		"GET /api/v1/briefing":                   {"api", h.briefing},
+		"GET /api/v1/guides":                      {"api", h.listGuides},
+		"GET /api/v1/guides/{id}":                 {"api", h.getGuide},
+		"GET /api/v1/devices/{id}/clipboard":      {"api", h.clipboardGet},
+		"PUT /api/v1/devices/{id}/clipboard":      {"api", h.clipboardSet},
+		"GET /api/v1/devices/{id}/windows/{window_id}/elements": {"api", h.windowElements},
+		"POST /api/v1/devices/{id}/to-hub":        {"api", h.filePush},
+		"POST /api/v1/devices/{id}/from-hub":      {"api", h.filePull},
+		"PUT /api/admin/principals/{id}/capabilities": {"admin", h.adminSetDeviceCapabilities},
+		"POST /api/v1/access/check":              {"api", h.checkAccess},
+		"GET /api/admin/activity":                {"admin", h.adminListActivity},
+		"POST /api/admin/activity/{id}/review":   {"admin", h.adminReviewActivity},
+		"GET /api/admin/badges":                  {"admin", h.adminBadges},
+		"GET /api/admin/screen/logs":             {"admin", h.adminListScreenLogs},
 	} {
 		m.HandleFunc(pattern, h.wrap(rt.level, rt.fn))
 	}
@@ -296,6 +353,7 @@ func (h *Hub) Handler() http.Handler {
 	m.HandleFunc("GET /.well-known/oauth-authorization-server", h.serverMetadata)
 	m.HandleFunc("POST /register", h.register)
 	m.HandleFunc("GET /api/admin/events", h.adminEvents)
+	m.HandleFunc("GET /api/admin/screen/logs/{id}/image", h.adminGetScreenLogImage)
 	m.HandleFunc("GET /authorize", h.authorizeRequest)
 	m.HandleFunc("GET /oauth/approve", h.oauthApprovePage)
 	m.HandleFunc("POST /token", h.token)
@@ -335,9 +393,16 @@ func serveFile(w http.ResponseWriter, r *http.Request, d download) {
 func rfc(unix int64) string { return time.Unix(unix, 0).UTC().Format(time.RFC3339) }
 
 func after(r *http.Request) (int64, *apiError) {
-	q := r.URL.Query().Get("after")
+	q := strings.TrimSpace(r.URL.Query().Get("after"))
 	if q == "" {
 		return 0, nil
+	}
+	if strings.HasPrefix(q, "cur_") {
+		n, ok := decodeCursor(q)
+		if !ok || n < 0 {
+			return 0, errBad
+		}
+		return n, nil
 	}
 	n, err := strconv.ParseInt(q, 10, 64)
 	if err != nil || n < 0 {

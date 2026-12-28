@@ -85,9 +85,18 @@ func (h *Hub) sweepJobs() {
 
 // submit は権限とPCの状態を確認して仕事を作る。state は queued か awaiting_approval。
 func (h *Hub) submit(s *session, device, kind, summary string, args map[string]any, timeout int64, access ...Access) (id, state, approval string, e *apiError) {
+	return h.submitWithReason(s, device, kind, summary, "", args, timeout, access...)
+}
+
+func (h *Hub) submitWithReason(s *session, device, kind, summary, reason string, args map[string]any, timeout int64, access ...Access) (id, state, approval string, e *apiError) {
 	h.sweepJobs()
 	ok, need := h.evaluate(s.Principal, "", true, access...)
 	if !ok {
+		for _, a := range access {
+			if h.isStopped(s.Principal, a) {
+				return "", "", "", permissionStoppedError(a.Permission)
+			}
+		}
 		return "", "", "", errForbid
 	}
 	online, stopped := h.agent(device)
@@ -109,12 +118,24 @@ func (h *Hub) submit(s *session, device, kind, summary string, args map[string]a
 	}
 	if err == nil && len(need) > 0 {
 		path, _ := cleanPath(access[0].Path)
-		approval, err = h.requestApproval(s.ID, pending{Permission: strings.Join(need, ","), Device: device, Path: path, Job: id, Summary: summary})
+		approval, err = h.requestApproval(s.ID, pending{Permission: strings.Join(need, ","), Device: device, Path: path, Job: id, Summary: summary, Reason: reason})
 	}
 	if err != nil {
 		return "", "", "", errInternal
 	}
 	h.audit(s.ID, "job."+kind, id, true, "") // コマンドや入力文字は残さない
+	switch kind {
+	case "command":
+		isAdmin := false
+		for _, a := range access {
+			if a.Permission == "cmd.admin" {
+				isAdmin = true
+			}
+		}
+		h.recordActivity("cmd", s.ID, device, excerptText(summary, 100), "job", id, isAdmin, map[bool]string{true: "admin_command", false: ""}[isAdmin])
+	case "input", "window_state":
+		h.recordActivity("input", s.ID, device, excerptText(summary, 100), "job", id, false, "")
+	}
 	h.signal()
 	return id, state, approval, nil
 }
@@ -203,8 +224,15 @@ func (h *Hub) screenshot(r *http.Request, s *session) (int, any, *apiError) {
 	if e != nil {
 		return 0, nil, e
 	}
-	return h.run(r, s, dev, "screenshot", "ウィンドウの撮影", map[string]any{"window_id": r.PathValue("window_id")},
+	winID := r.PathValue("window_id")
+	code, body, ae := h.run(r, s, dev, "screenshot", "ウィンドウの撮影", map[string]any{"window_id": winID},
 		Access{Permission: "screen.view", DeviceID: dev})
+	if code == 200 {
+		if raw, ok := body.(json.RawMessage); ok {
+			h.recordScreenshotLog(s, dev, winID, raw)
+		}
+	}
+	return code, body, ae
 }
 
 func (h *Hub) windowOp(kind string, actions []string) handler {
@@ -217,21 +245,90 @@ func (h *Hub) windowOp(kind string, actions []string) handler {
 		if e := decode(r, &in); e != nil {
 			return 0, nil, e
 		}
-		action, _ := in["action"].(string)
-		if !slices.Contains(actions, action) {
-			return 0, nil, errBad
-		}
+		var action string
 		if kind == "input" {
-			c, ok := in["capture_id"].(string)
-			if !ok || c == "" || len(c) > 128 {
+			var reqCap bool
+			var ve *apiError
+			action, reqCap, ve = validateInputActions(in, actions)
+			if ve != nil {
+				return 0, nil, ve
+			}
+			c, _ := in["capture_id"].(string)
+			if (reqCap && (c == "" || len(c) > 128)) || len(c) > 128 {
+				return 0, nil, fail(400, "bad_request", "絶対座標の操作には capture_id が必要です")
+			}
+		} else {
+			action, _ = in["action"].(string)
+			if !slices.Contains(actions, action) {
 				return 0, nil, errBad
 			}
 		}
-		if w := r.PathValue("window_id"); w == "" || len(w) > 128 {
+		if w := r.PathValue("window_id"); !validWindowID(w) {
 			return 0, nil, errBad
 		}
+		summary := "ウィンドウ操作: " + action
+		var notes []string
+		if sm, ok := in["summary"].(string); ok && strings.TrimSpace(sm) != "" {
+			notes = append(notes, strings.TrimSpace(sm))
+		}
+		if rs, ok := in["reason"].(string); ok && strings.TrimSpace(rs) != "" {
+			notes = append(notes, strings.TrimSpace(rs))
+		}
+		reason := strings.Join(notes, " / ")
+		delete(in, "summary")
+		delete(in, "reason")
 		in["window_id"] = r.PathValue("window_id")
-		return h.run(r, s, dev, kind, "ウィンドウ操作: "+action, in, Access{Permission: "input.control", DeviceID: dev})
+		// サーバー側で操作主体を確定付与（なりすまし不可）。AI操作時のみ overlay=true でカーソルにロゴ重畳。
+		label := s.Name
+		if s.Kind == "ai" {
+			label = "AI: " + s.Name
+		}
+		in["actor"] = map[string]any{
+			"id":      s.ID,
+			"name":    s.Name,
+			"kind":    s.Kind,
+			"overlay": s.Kind == "ai",
+			"label":   label,
+		}
+		wait := h.setting("agent_request_timeout_sec")
+		id, state, approval, e := h.submitWithReason(s, dev, kind, summary, reason, in, wait, Access{Permission: "input.control", DeviceID: dev})
+		if e != nil {
+			return 0, nil, e
+		}
+		if kind == "input" {
+			capID, _ := in["capture_id"].(string)
+			h.recordScreenActionLog(s, dev, r.PathValue("window_id"), capID, action)
+		}
+		if state == "awaiting_approval" {
+			return 202, map[string]any{"job_id": id, "approval_id": approval, "state": state}, nil
+		}
+		timer := time.NewTimer(time.Duration(wait) * time.Second)
+		defer timer.Stop()
+		for {
+			changed := h.wait()
+			var st string
+			if h.db.QueryRow(`SELECT state FROM jobs WHERE id=?`, id).Scan(&st) != nil {
+				return 0, nil, errInternal
+			}
+			switch st {
+			case "succeeded":
+				out := h.output(id, "stdout")
+				if !json.Valid(out) {
+					return 0, nil, fail(502, "agent_error", "PCの応答が不正です")
+				}
+				h.db.Exec(`DELETE FROM job_output WHERE job_id=?`, id)
+				return 200, json.RawMessage(out), nil
+			case "failed", "cancelled", "unknown":
+				return 0, nil, agentError(h.output(id, "stderr"), st)
+			}
+			select {
+			case <-changed:
+			case <-timer.C:
+				return 202, map[string]any{"job_id": id, "state": st}, nil
+			case <-r.Context().Done():
+				return 202, map[string]any{"job_id": id, "state": st}, nil
+			}
+		}
 	}
 }
 
@@ -243,7 +340,10 @@ func (h *Hub) createJob(r *http.Request, s *session) (int, any, *apiError) {
 	var in struct {
 		Command, Cwd string
 		Elevated     bool
-		Timeout      int64 `json:"timeout_sec"`
+		Timeout      int64  `json:"timeout_sec"`
+		WaitSec      int64  `json:"wait_sec"`
+		Summary      string `json:"summary"`
+		Reason       string `json:"reason"`
 	}
 	if e := decode(r, &in); e != nil {
 		return 0, nil, e
@@ -256,12 +356,22 @@ func (h *Hub) createJob(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errBad
 	}
 	access := []Access{{Permission: "cmd.run", DeviceID: dev}}
-	summary := "コマンド: " + in.Command
+	summary := "コマンド実行"
 	if in.Elevated {
 		access = append(access, Access{Permission: "cmd.admin", DeviceID: dev})
-		summary = "管理者コマンド: " + in.Command
+		summary = "管理者コマンド実行"
 	}
-	id, state, approval, e := h.submit(s, dev, "command", summary,
+	if cwd := strings.TrimSpace(in.Cwd); cwd != "" {
+		summary += " (cwd: " + excerptText(cwd, 60) + ")"
+	}
+	var notes []string
+	if sm := strings.TrimSpace(in.Summary); sm != "" {
+		notes = append(notes, sm)
+	}
+	if rs := strings.TrimSpace(in.Reason); rs != "" {
+		notes = append(notes, rs)
+	}
+	id, state, approval, e := h.submitWithReason(s, dev, "command", summary, strings.Join(notes, " / "),
 		map[string]any{"command": in.Command, "cwd": in.Cwd, "elevated": in.Elevated}, in.Timeout, access...)
 	if e != nil {
 		return 0, nil, e
@@ -575,9 +685,13 @@ func (h *Hub) jobEvent(r *http.Request, s *session) (int, any, *apiError) {
 				h.db.Exec(`INSERT OR IGNORE INTO job_output(job_id,seq,stream,data) VALUES(?,?,'stderr',?)`, id, in.Seq+1000000, b)
 			}
 		}
-		if _, err := h.db.Exec(`UPDATE jobs SET state=?,exit_code=coalesce(?,exit_code),updated_at=? WHERE id=?`,
-			in.State, in.Exit, h.now().Unix(), id); err != nil {
+		res, err := h.db.Exec(`UPDATE jobs SET state=?,exit_code=coalesce(?,exit_code),updated_at=? WHERE id=? AND state='running'`,
+			in.State, in.Exit, h.now().Unix(), id)
+		if err != nil {
 			return 0, nil, errInternal
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return 0, nil, fail(409, "conflict", "ジョブは既に終了しています")
 		}
 		if in.State == "failed" || in.State == "cancelled" || in.State == "unknown" {
 			h.onTerminalTransfer(id)
@@ -586,4 +700,152 @@ func (h *Hub) jobEvent(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	h.signal()
 	return 204, nil, nil
+}
+
+// v0.2.0: 端末クリップボード取得・設定、UI要素ツリー取得、拡張入力アクション検証。
+var v020InputActions = []string{
+	// 絶対マウス
+	"mouse_move", "click", "double_click", "right_click", "scroll",
+	// 相対マウス（ゲーム・3D視点操作向け）
+	"mouse_move_rel",
+	// 押下・解放分離
+	"mouse_down", "mouse_up", "key_down", "key_up",
+	// キーボード・貼り付け
+	"key_press", "type_text", "paste",
+	// タッチ（モバイル・タッチ画面向け）
+	"tap", "double_tap", "long_press", "swipe", "pinch",
+	// OSシステムアクション
+	"system_action",
+	// 待機
+	"wait",
+	// v0.1.x 互換エイリアス
+	"move", "drag", "keys", "text", "type_keys",
+}
+
+var v020SystemActions = []string{
+	"home", "back", "recents", "overview", "volume_up", "volume_down", "power",
+}
+
+var v020CaptureOptionalActions = []string{
+	"mouse_move_rel", "key_down", "key_up", "key_press", "type_text", "paste", "system_action", "wait", "keys", "text", "type_keys",
+}
+
+func validWindowID(w string) bool {
+	if w == "" || len(w) > 128 {
+		return false
+	}
+	return true
+}
+
+func validateInputActions(in map[string]any, actions []string) (summaryAction string, requireCapture bool, e *apiError) {
+	if cm, ok := in["coord_mode"]; ok && cm != nil {
+		mode, ok := cm.(string)
+		if !ok || (mode != "pixel" && mode != "normalized") {
+			return "", false, fail(400, "bad_request", "coord_mode は pixel または normalized を指定してください")
+		}
+	}
+	if rawList, hasList := in["actions"]; hasList && rawList != nil {
+		arr, ok := rawList.([]any)
+		if !ok || len(arr) == 0 || len(arr) > 100 {
+			return "", false, fail(400, "bad_request", "actions は1〜100件の配列で指定してください")
+		}
+		var totalWaitMs float64
+		for _, elem := range arr {
+			item, ok := elem.(map[string]any)
+			if !ok {
+				return "", false, errBad
+			}
+			act, _ := item["action"].(string)
+			if act == "" {
+				act, _ = item["type"].(string)
+			}
+			if !slices.Contains(v020InputActions, act) {
+				return "", false, fail(400, "bad_request", "未対応のアクションです: "+act)
+			}
+			if !slices.Contains(v020CaptureOptionalActions, act) {
+				requireCapture = true
+			}
+			if act == "system_action" {
+				sa, _ := item["name"].(string)
+				if sa == "" {
+					sa, _ = item["key"].(string)
+				}
+				if !slices.Contains(v020SystemActions, sa) {
+					return "", false, fail(400, "bad_request", "未対応の system_action です: "+sa)
+				}
+			}
+			if act == "wait" {
+				ms, ok := item["ms"].(float64)
+				if !ok || ms < 0 || ms > 10000 {
+					return "", false, fail(400, "bad_request", "wait.ms は 0〜10000 の数値で指定してください")
+				}
+				totalWaitMs += ms
+			}
+			if d, ok := item["duration_ms"].(float64); ok {
+				if d < 0 || d > 30000 {
+					return "", false, fail(400, "bad_request", "duration_ms は 0〜30000 で指定してください")
+				}
+				totalWaitMs += d
+			}
+			if totalWaitMs > 60000 {
+				return "", false, fail(400, "bad_request", "actions の合計待機・押下時間は 60000ms 以下にしてください")
+			}
+		}
+		return "batch", requireCapture, nil
+	}
+	action, _ := in["action"].(string)
+	if !slices.Contains(actions, action) && !slices.Contains(v020InputActions, action) {
+		return "", false, errBad
+	}
+	if action == "system_action" {
+		sa, _ := in["name"].(string)
+		if sa == "" {
+			sa, _ = in["key"].(string)
+		}
+		if !slices.Contains(v020SystemActions, sa) {
+			return "", false, fail(400, "bad_request", "未対応の system_action です: "+sa)
+		}
+	}
+	requireCapture = !slices.Contains(v020CaptureOptionalActions, action)
+	return action, requireCapture, nil
+}
+
+func (h *Hub) clipboardGet(r *http.Request, s *session) (int, any, *apiError) {
+	dev, e := h.visibleDevice(r, s)
+	if e != nil {
+		return 0, nil, e
+	}
+	return h.run(r, s, dev, "clipboard_get", "クリップボード取得", map[string]any{},
+		Access{Permission: "screen.view", DeviceID: dev})
+}
+
+func (h *Hub) clipboardSet(r *http.Request, s *session) (int, any, *apiError) {
+	dev, e := h.visibleDevice(r, s)
+	if e != nil {
+		return 0, nil, e
+	}
+	var in struct {
+		Text string `json:"text"`
+	}
+	if e := decode(r, &in); e != nil {
+		return 0, nil, e
+	}
+	if len(in.Text) > 256*1024 {
+		return 0, nil, fail(413, "too_large", "クリップボードテキストが大きすぎます（最大256KB）")
+	}
+	return h.run(r, s, dev, "clipboard_set", "クリップボード設定", map[string]any{"text": in.Text},
+		Access{Permission: "input.control", DeviceID: dev})
+}
+
+func (h *Hub) windowElements(r *http.Request, s *session) (int, any, *apiError) {
+	dev, e := h.visibleDevice(r, s)
+	if e != nil {
+		return 0, nil, e
+	}
+	w := r.PathValue("window_id")
+	if !validWindowID(w) {
+		return 0, nil, errBad
+	}
+	return h.run(r, s, dev, "window_elements", "UI要素ツリー取得", map[string]any{"window_id": w},
+		Access{Permission: "screen.view", DeviceID: dev})
 }

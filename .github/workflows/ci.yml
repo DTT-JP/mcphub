@@ -233,6 +233,14 @@ jobs:
           ls -l release
           cat release/SHA256SUMS.txt
 
+      - name: Sign release assets (Ed25519)
+        if: env.MCPHUB_RELEASE_SIGNING_KEY != ''
+        env:
+          MCPHUB_RELEASE_SIGNING_KEY: ${{ secrets.MCPHUB_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          go run ./cmd/hubsign -sign -key-env MCPHUB_RELEASE_SIGNING_KEY             release/mcphub release/hubctl release/hubctl.exe release/mcphub-agent.exe release/SHA256SUMS.txt
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -249,3 +257,4 @@ jobs:
             release/hub-update.sh
             release/update.ps1
             release/SHA256SUMS.txt
+            release/*.sig

@@ -212,7 +212,7 @@ func TestCIMDFlow(t *testing.T) {
 		t.Fatalf("http client_id: %d", w.Code)
 	}
 	// state が長すぎる
-	q.Set("state", strings.Repeat("s", 513))
+	q.Set("state", strings.Repeat("s", 4097))
 	if w := serve("GET", "/authorize?"+q.Encode(), "", ""); w.Code != 400 {
 		t.Fatalf("state: %d", w.Code)
 	}

@@ -1,8 +1,11 @@
 package hub
 
 import (
+	"fmt"
 	"database/sql"
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"slices"
 	"strconv"
@@ -496,6 +499,7 @@ func (h *Hub) addStop(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "stop.create", in.ID, true, in.Scope+" "+in.Target)
+	h.recordActivity("stop", s.ID, in.Target, "緊急停止を追加: "+in.Scope+" "+in.Target+" "+in.Reason, "stop", in.ID, true, "emergency_stop")
 	return 201, in, nil
 }
 
@@ -509,6 +513,7 @@ func (h *Hub) deleteStop(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errNotFound
 	}
 	h.audit(s.ID, "stop.delete", id, true, "")
+	h.recordActivity("stop", s.ID, "", "緊急停止を解除: "+id, "stop", id, false, "")
 	return 204, nil, nil
 }
 
@@ -556,16 +561,21 @@ func (h *Hub) putSettings(r *http.Request, s *session) (int, any, *apiError) {
 }
 
 func (h *Hub) listAudit(r *http.Request, s *session) (int, any, *apiError) {
-	from, e := after(r)
+	p, e := h.parseListParams(r, "desc")
 	if e != nil {
 		return 0, nil, e
 	}
 	q := r.URL.Query()
-	where := []string{"seq>?"}
-	args := []any{from}
-	if v := strings.TrimSpace(q.Get("actor_id")); v != "" {
+	where := []string{"1=1"}
+	args := []any{}
+	p.applyCursorWhere("seq", "at", &where, &args)
+	actor := strings.TrimSpace(q.Get("actor"))
+	if actor == "" {
+		actor = strings.TrimSpace(q.Get("actor_id"))
+	}
+	if actor != "" {
 		where = append(where, "actor_id=?")
-		args = append(args, v)
+		args = append(args, actor)
 	}
 	if v := strings.TrimSpace(q.Get("action")); v != "" {
 		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(v)
@@ -576,56 +586,86 @@ func (h *Hub) listAudit(r *http.Request, s *session) (int, any, *apiError) {
 		where = append(where, "target=?")
 		args = append(args, v)
 	}
-	if v := q.Get("allowed"); v == "true" || v == "1" {
+	resFilter := strings.ToLower(strings.TrimSpace(q.Get("result")))
+	if resFilter == "" {
+		resFilter = strings.ToLower(strings.TrimSpace(q.Get("allowed")))
+	}
+	switch resFilter {
+	case "":
+	case "true", "1", "allow", "allowed", "ok":
 		where = append(where, "allowed=1")
-	} else if v == "false" || v == "0" {
+	case "false", "0", "deny", "denied", "fail", "failed":
 		where = append(where, "allowed=0")
+	default:
+		return 0, nil, failEx(400, "bad_request", "不明な result/allowed です: "+resFilter, false, false, "")
 	}
-	if v := q.Get("from"); v != "" {
+	var fromTS, toTS int64
+	var hasFrom, hasTo bool
+	if v := q.Get("from"); v != "" && !p.HasSince {
 		if t, err := time.Parse(time.RFC3339, v); err == nil {
+			fromTS, hasFrom = t.Unix(), true
 			where = append(where, "at>=?")
-			args = append(args, t.Unix())
+			args = append(args, fromTS)
 		} else {
 			return 0, nil, errBad
 		}
 	}
-	if v := q.Get("to"); v != "" {
+	if v := q.Get("to"); v != "" && !p.HasUntil {
 		if t, err := time.Parse(time.RFC3339, v); err == nil {
+			toTS, hasTo = t.Unix(), true
 			where = append(where, "at<=?")
-			args = append(args, t.Unix())
+			args = append(args, toTS)
 		} else {
 			return 0, nil, errBad
 		}
 	}
-	limit := 200
-	if v := q.Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 500 {
-			limit = n
-		} else {
-			return 0, nil, errBad
-		}
+	if hasFrom && hasTo && fromTS > toTS {
+		return 0, nil, failEx(400, "bad_request", "from は to 以前である必要があります", false, false, "")
 	}
-	args = append(args, limit)
+	if p.Q != "" {
+		like := likeContains(p.Q)
+		where = append(where, `(action LIKE ? ESCAPE '\' OR coalesce(target,'') LIKE ? ESCAPE '\' OR coalesce(detail,'') LIKE ? ESCAPE '\' OR coalesce(actor_id,'') LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like, like)
+	}
+	args = append(args, p.Limit+1)
 	rows, err := h.db.Query(`SELECT seq,at,coalesce(actor_id,''),action,coalesce(target,''),allowed,coalesce(detail,'')
-		FROM audit WHERE `+strings.Join(where, " AND ")+` ORDER BY seq LIMIT ?`, args...)
+		FROM audit WHERE `+strings.Join(where, " AND ")+` ORDER BY `+p.orderSQL("seq")+` LIMIT ?`, args...)
 	if err != nil {
 		return 0, nil, errInternal
 	}
 	defer rows.Close()
-	items, next := []map[string]any{}, from
+	items := []map[string]any{}
 	for rows.Next() {
 		var seq, at int64
-		var actor, action, target, detail string
+		var actActor, action, target, detail string
 		var allowed bool
-		if rows.Scan(&seq, &at, &actor, &action, &target, &allowed, &detail) != nil {
+		if rows.Scan(&seq, &at, &actActor, &action, &target, &allowed, &detail) != nil {
 			return 0, nil, errInternal
 		}
-		next = seq
-		items = append(items, map[string]any{"seq": seq, "at": rfc(at), "actor_id": actor,
+		items = append(items, map[string]any{"seq": seq, "cursor": encodeCursor(seq), "at": rfc(at), "actor_id": actActor,
 			"action": action, "target": target, "allowed": allowed, "detail": detail})
 	}
+	rowsErr := rows.Err()
+	rows.Close()
+	if rowsErr != nil {
+		return 0, nil, errInternal
+	}
+	hasMore := len(items) > p.Limit
+	if hasMore {
+		items = items[:p.Limit]
+	}
+	var minSeq, maxSeq int64
+	for _, it := range items {
+		sq := it["seq"].(int64)
+		if minSeq == 0 || sq < minSeq {
+			minSeq = sq
+		}
+		if sq > maxSeq {
+			maxSeq = sq
+		}
+	}
 	h.audit(s.ID, "admin.audit.list", "", true, "")
-	return 200, map[string]any{"items": items, "next_after": next}, nil
+	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
 }
 
 // whoami は認証された主体自身のID・名前・種別・個別ボードID・起き方を返す。
@@ -635,8 +675,15 @@ func (h *Hub) whoami(_ *http.Request, s *session) (int, any, *apiError) {
 	_ = h.db.QueryRow(`SELECT last_seen_at,coalesce(wake_policy,''),coalesce(wake_detail,''),coalesce(board_id,'') FROM principals WHERE id=?`, s.ID).
 		Scan(&lastSeen, &wakePolicy, &wakeDetail, &boardID)
 	if boardID == "" && s.Kind != "device" {
-		boardID = randString(24)
-		_, _ = h.db.Exec(`UPDATE principals SET board_id=? WHERE id=? AND (board_id IS NULL OR board_id='')`, boardID, s.ID)
+		cand := randString(24)
+		res, err := h.db.Exec(`UPDATE principals SET board_id=? WHERE id=? AND (board_id IS NULL OR board_id='')`, cand, s.ID)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				boardID = cand
+			} else {
+				_ = h.db.QueryRow(`SELECT coalesce(board_id,'') FROM principals WHERE id=?`, s.ID).Scan(&boardID)
+			}
+		}
 	}
 	out := map[string]any{
 		"id": s.ID, "name": s.Name, "kind": s.Kind, "disabled": s.Disabled,
@@ -659,26 +706,232 @@ func (h *Hub) directory(_ *http.Request, s *session) (int, any, *apiError) {
 	if err != nil {
 		return 0, nil, errInternal
 	}
-	defer rows.Close()
-	items := []map[string]any{}
+	type dirRow struct {
+		p          Principal
+		lastSeen   sql.NullInt64
+		wakePolicy string
+		wakeDetail string
+	}
+	var fetched []dirRow
 	for rows.Next() {
-		var id, name, kind, wakePolicy, wakeDetail string
-		var disabled bool
-		var lastSeen sql.NullInt64
-		if rows.Scan(&id, &name, &kind, &disabled, &lastSeen, &wakePolicy, &wakeDetail) != nil {
+		var dr dirRow
+		if rows.Scan(&dr.p.ID, &dr.p.Name, &dr.p.Kind, &dr.p.Disabled, &dr.lastSeen, &dr.wakePolicy, &dr.wakeDetail) != nil {
+			rows.Close()
 			return 0, nil, errInternal
 		}
+		fetched = append(fetched, dr)
+	}
+	rowsErr := rows.Err()
+	rows.Close() // DB接続は1本なので h.decide の前に閉じる
+	if rowsErr != nil {
+		return 0, nil, errInternal
+	}
+	now := h.now().Unix()
+	items := []map[string]any{}
+	for _, dr := range fetched {
+		online := dr.lastSeen.Valid && dr.lastSeen.Int64 > 0 && (now-dr.lastSeen.Int64) <= 300
+		mailEnabled := h.decide(dr.p, Access{Permission: "mail.use"}) == Allow
 		m := map[string]any{
-			"id": id, "name": name, "kind": kind, "disabled": disabled,
-			"wake_policy": wakePolicy, "wake_detail": wakeDetail,
+			"id":           dr.p.ID,
+			"name":         dr.p.Name,
+			"kind":         dr.p.Kind,
+			"disabled":     dr.p.Disabled,
+			"online":       online,
+			"mail_enabled": mailEnabled,
+			"wake_policy":  dr.wakePolicy,
+			"wake_detail":  dr.wakeDetail,
 		}
-		if lastSeen.Valid && lastSeen.Int64 > 0 {
-			m["last_seen_at"] = rfc(lastSeen.Int64)
+		if dr.lastSeen.Valid && dr.lastSeen.Int64 > 0 {
+			m["last_seen_at"] = rfc(dr.lastSeen.Int64)
+		} else {
+			m["last_seen_at"] = nil
 		}
 		items = append(items, m)
 	}
-	if rows.Err() != nil {
+	return 200, map[string]any{"items": items}, nil
+}
+
+// adminRotateBoardID は旧 board_id を参照せずに新しい個別 board_id を再発行する。
+// 任意で通知メールや呼び出しを同一トランザクション内で送信できる。
+// セキュリティ上、新しい board_id は audit.detail や activity.summary には記録しない。
+func (h *Hub) adminRotateBoardID(r *http.Request, s *session) (int, any, *apiError) {
+	targetID := r.PathValue("id")
+	var in struct {
+		NotifyMail bool   `json:"notify_mail"`
+		NotifyCall bool   `json:"notify_call"`
+		Subject    string `json:"subject"`
+		Body       string `json:"body"`
+		Message    string `json:"message"`
+		Urgency    string `json:"urgency"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 64<<10+1))
+		if err != nil || len(raw) > 64<<10 {
+			return 0, nil, errBad
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			d := json.NewDecoder(bytes.NewReader(raw))
+			d.DisallowUnknownFields()
+			if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
+				return 0, nil, errBad
+			}
+		}
+	}
+	if in.Urgency == "" {
+		in.Urgency = "normal"
+	}
+	if !slices.Contains(urgencies, in.Urgency) || len(in.Subject) > 200 || len(in.Body) > 16384 || len(in.Message) > 4096 {
+		return 0, nil, errBad
+	}
+	var kind string
+	var disabled int
+	if err := h.db.QueryRow(`SELECT kind,disabled FROM principals WHERE id=?`, targetID).Scan(&kind, &disabled); err != nil {
+		h.audit(s.ID, "admin.principal.board.rotate", targetID, false, "not_found")
+		return 0, nil, errNotFound
+	}
+	if kind == "device" {
+		h.audit(s.ID, "admin.principal.board.rotate", targetID, false, "device_has_no_board")
+		return 0, nil, fail(400, "bad_request", "端末には個別ボードIDはありません")
+	}
+	if (in.NotifyMail || in.NotifyCall) && disabled != 0 {
+		return 0, nil, fail(400, "bad_request", "無効化された主体には通知できません")
+	}
+	newBoardID := randString(24)
+	now := h.now().Unix()
+	tx, err := h.db.Begin()
+	if err != nil {
 		return 0, nil, errInternal
 	}
-	return 200, map[string]any{"items": items}, nil
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE principals SET board_id=? WHERE id=? AND kind<>'device'`, newBoardID, targetID); err != nil {
+		return 0, nil, errInternal
+	}
+	var mailID, callID string
+	var callSeq int64
+	var evs []activityPendingEvent
+	if in.NotifyMail {
+		subj := strings.TrimSpace(in.Subject)
+		if subj == "" {
+			subj = "個別ボードIDが再発行されました"
+		}
+		body := strings.TrimSpace(in.Body)
+		if body == "" {
+			body = "個別ボードIDが再発行されました。以前のURLは無効です。\n新しい board_id: " + newBoardID + "\nパス: /board/" + newBoardID + "\nbriefing の me.board_id でも確認できます。"
+		}
+		if msg := strings.TrimSpace(in.Message); msg != "" {
+			body += "\n\n" + msg
+		}
+		mi := mailInput{
+			To:       []string{targetID},
+			Subject:  subj,
+			Body:     body,
+			Urgency:  in.Urgency,
+			Priority: "normal",
+		}
+		if in.Urgency == "urgent" {
+			mi.Priority = "urgent"
+		}
+		var me *apiError
+		mailID, _, me = h.insertMailTx(tx, s, mi, now)
+		if me != nil {
+			return 0, nil, me
+		}
+		ev, err := h.recordActivityTx(tx, "mail", s.ID, targetID, "ボードID再発行通知メール: "+subj, "mail", mailID, false, "")
+		if err != nil {
+			return 0, nil, errInternal
+		}
+		evs = append(evs, ev)
+	}
+	if in.NotifyCall {
+		callKind := "board"
+		detailRef := "board_idが再発行されました（briefingで確認してください）"
+		if mailID != "" {
+			callKind = "mail"
+			detailRef = "mail:" + mailID
+		}
+		if msg := strings.TrimSpace(in.Message); msg != "" && mailID == "" {
+			detailRef = detailRef + " / " + msg
+			if len(detailRef) > 1024 {
+				detailRef = detailRef[:1024]
+			}
+		}
+		cc, ce := h.insertCallTx(tx, s, targetID, callKind, in.Urgency, 0, 0, now, detailRef)
+		if ce != nil {
+			return 0, nil, ce
+		}
+		callID = cc.ID
+		callSeq = cc.Seq
+		ev, err := h.recordActivityTx(tx, "call", s.ID, targetID, "ボードID再発行呼び出し", "call", callID, false, "")
+		if err != nil {
+			return 0, nil, errInternal
+		}
+		evs = append(evs, ev)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, nil, errInternal
+	}
+	h.emitActivityEvents(evs)
+	if mailID != "" {
+		h.emit(resMail, targetID)
+	}
+	if callID != "" {
+		h.emit(resCalls, targetID)
+		h.notifyCallTrigger(callSeq, callID, targetID)
+	}
+	h.audit(s.ID, "admin.principal.board.rotate", targetID, true, fmt.Sprintf("mail=%t call=%t", in.NotifyMail, in.NotifyCall))
+	return 200, map[string]any{
+		"principal_id":  targetID,
+		"board_id":      newBoardID,
+		"mail_id":       mailID,
+		"call_id":       callID,
+		"notified_mail": in.NotifyMail,
+		"notified_call": in.NotifyCall,
+	}, nil
+}
+
+var validDeviceOS = []string{"", "windows", "macos", "linux", "android", "ios"}
+var validDeviceDisplay = []string{"", "desktop", "x11", "wayland", "mobile", "headless"}
+
+// adminSetDeviceCapabilities は端末の OS・画面環境・ケイパビリティ宣言を更新する。
+func (h *Hub) adminSetDeviceCapabilities(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	var in struct {
+		OS           string   `json:"os"`
+		Display      string   `json:"display"`
+		Capabilities []string `json:"capabilities"`
+	}
+	if e := decode(r, &in); e != nil {
+		return 0, nil, e
+	}
+	if !slices.Contains(validDeviceOS, in.OS) || !slices.Contains(validDeviceDisplay, in.Display) || len(in.Capabilities) > 32 {
+		return 0, nil, errBad
+	}
+	for _, c := range in.Capabilities {
+		if len(c) == 0 || len(c) > 64 || !validCapabilityName(c) {
+			return 0, nil, errBad
+		}
+	}
+	caps := in.Capabilities
+	if caps == nil {
+		caps = []string{}
+	}
+	b, _ := json.Marshal(caps)
+	res, err := h.db.Exec(`UPDATE principals SET os=?,display=?,capabilities=? WHERE id=? AND kind='device'`, in.OS, in.Display, string(b), id)
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return 0, nil, errNotFound
+	}
+	h.audit(s.ID, "admin.device.capabilities", id, true, in.OS+"/"+in.Display)
+	return 200, map[string]any{"id": id, "os": in.OS, "display": in.Display, "capabilities": caps}, nil
+}
+
+func validCapabilityName(s string) bool {
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-') {
+			return false
+		}
+	}
+	return len(s) > 0
 }
