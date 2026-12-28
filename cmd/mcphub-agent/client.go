@@ -21,8 +21,10 @@ func newClient(base, token string) *client {
 	return &client{base: strings.TrimRight(base, "/"), token: token, hc: &http.Client{
 		Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
-			MaxIdleConns:          4,
-			IdleConnTimeout:       60 * time.Second,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			ForceAttemptHTTP2:     true,
 			TLSHandshakeTimeout:   15 * time.Second,
 			ResponseHeaderTimeout: 40 * time.Second,
 		},
