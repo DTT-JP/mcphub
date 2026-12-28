@@ -25,19 +25,6 @@ jobs:
       - name: go test
         run: go test ./... -count=1
 
-      - name: go test -race
-        # 前のステップが失敗しても実行する (失敗を隠さず、両方のチェック結果を出すため)
-        if: ${{ !cancelled() }}
-        run: go test -race ./... -count=1
-
-      # 依存の既知脆弱性を検査する (版を固定。@latest は使わない)
-      - name: govulncheck
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
-          "$(go env GOPATH)/bin/govulncheck" ./...
-
       - name: go vet (linux/amd64)
         run: go vet ./...
 
@@ -64,6 +51,21 @@ jobs:
 
       - name: hub.sh / lifecycle script tests
         run: bash scripts/hub_test.sh
+
+      # 競合状態と依存の既知脆弱性の検査は最後に置く (ここが赤でも、上の vet・shellcheck・
+      # hub_test.sh の結果は全部出るようにする)。失敗を隠さず、両方の結果を出すため
+      # 前のステップが失敗しても実行する (continue-on-error は使わない)。
+      - name: go test -race
+        if: ${{ !cancelled() }}
+        run: go test -race ./... -count=1
+
+      # 依存の既知脆弱性を検査する (版を固定。@latest は使わない)
+      - name: govulncheck
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
 
   build:
     name: Build binaries
