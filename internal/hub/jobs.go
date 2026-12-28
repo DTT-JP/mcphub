@@ -410,8 +410,8 @@ func (h *Hub) screenshot(r *http.Request, s *session) (int, any, *apiError) {
 		}
 		return code, res, ae
 	}
-	// 通常撮影で JPEG を明示して quality 未指定なら、設定の既定品質を渡す
-	if opts.Format == "jpeg" && opts.Quality == 0 {
+	// 通常撮影で quality 未指定なら、設定の既定画質を渡す（PNG が上限超過で JPEG へ自動フォールバックする時にも使う）
+	if opts.Quality == 0 {
 		opts.Quality = int(h.setting("screenshot_jpeg_quality"))
 	}
 	args := screenshotJobArgs(winID, opts, false)

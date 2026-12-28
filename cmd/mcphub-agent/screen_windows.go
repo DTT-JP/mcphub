@@ -374,6 +374,7 @@ func encodeCaptureRGBA(rgba []byte, rect Rect, maxBytes int64, opts CaptureOpts)
 	}
 	quality := opts.Quality
 	if quality <= 0 || quality > 100 {
+		// Hub が設定 screenshot_jpeg_quality を引数で渡す。ここは引数なしの場合の予備
 		quality = 85
 	}
 	if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); encErr != nil {

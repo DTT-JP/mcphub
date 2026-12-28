@@ -146,10 +146,14 @@ func sanitizeHeaderValue(s string) string {
 func parseScreenshotReqOpts(r *http.Request, body []byte) (screenshotReqOpts, *apiError) {
 	var opts screenshotReqOpts
 	q := r.URL.Query()
-	if v, present, ok := parseOptionalBool(q.Get("live")); ok && present && v {
+	if v, present, ok := parseOptionalBool(q.Get("live")); !ok {
+		return opts, fail(400, "bad_request", "live は true/false/1/0 にしてください")
+	} else if present && v {
 		opts.Live = true
 	}
-	if v, present, ok := parseOptionalBool(q.Get("binary")); ok && present && v {
+	if v, present, ok := parseOptionalBool(q.Get("binary")); !ok {
+		return opts, fail(400, "bad_request", "binary は true/false/1/0 にしてください")
+	} else if present && v {
 		opts.Binary = true
 	}
 	if f := strings.TrimSpace(q.Get("format")); f != "" {

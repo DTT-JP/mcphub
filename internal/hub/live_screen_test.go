@@ -193,6 +193,9 @@ func TestLiveScreenshotOptionsValidation(t *testing.T) {
 		{"?live=1&max_width=100", 400},
 		{"?live=1&quality=abc", 400},
 		{"?live=1&max_width=4000", 400},
+		{"?live=abc", 400},
+		{"?live=1&binary=maybe", 400},
+		{"?live=maybe&format=jpeg", 400},
 	} {
 		if code, _ := e.call("POST", url+tc.query, e.admin, ""); code != tc.want {
 			t.Errorf("POST %s = %d, want %d", tc.query, code, tc.want)
