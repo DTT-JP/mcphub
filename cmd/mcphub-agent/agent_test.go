@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +54,8 @@ type liveUploadRec struct {
 	height      string
 	rectX       string
 	rectY       string
+	rectW       string
+	rectH       string
 	title       string
 	app         string
 }
@@ -106,6 +110,7 @@ func newFakeHub(t *testing.T) *fakeHub {
 			body: b, contentType: r.Header.Get("Content-Type"), captureID: r.Header.Get("X-Mcphub-Capture-Id"),
 			width: r.Header.Get("X-Mcphub-Width"), height: r.Header.Get("X-Mcphub-Height"),
 			rectX: r.Header.Get("X-Mcphub-Rect-X"), rectY: r.Header.Get("X-Mcphub-Rect-Y"),
+			rectW: r.Header.Get("X-Mcphub-Rect-Width"), rectH: r.Header.Get("X-Mcphub-Rect-Height"),
 			title: r.Header.Get("X-Mcphub-Window-Title"), app: r.Header.Get("X-Mcphub-App"),
 		}
 		h.mu.Unlock()
@@ -922,7 +927,13 @@ func TestNormalizeCaptureOptsAndLiveUpload(t *testing.T) {
 
 	h := newFakeHub(t)
 	screen := Rect{X: 10, Y: 20, Width: 100, Height: 50}
-	be := &fakeBackend{rects: map[string]Rect{"101": screen}, captureImg: []byte("JPEGDATA"),
+	// 縮小後の実画像 (40x20) と元のウィンドウ矩形 (100x50) を区別して報告することを確かめる
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, image.NewNRGBA(image.Rect(0, 0, 40, 20))); err != nil {
+		t.Fatal(err)
+	}
+	imgBytes := pngBuf.Bytes()
+	be := &fakeBackend{rects: map[string]Rect{"101": screen}, captureImg: imgBytes,
 		wins: []Window{{WindowID: "101", Title: "タイトル", Process: "app.exe"}}}
 	a := newTestAgent(t, h, be)
 
@@ -937,8 +948,9 @@ func TestNormalizeCaptureOptsAndLiveUpload(t *testing.T) {
 	if !ok {
 		t.Fatal("live upload が来ていない")
 	}
-	if string(up.body) != "JPEGDATA" || up.contentType != "image/png" || up.captureID == "" ||
-		up.width != "100" || up.height != "50" || up.rectX != "10" || up.rectY != "20" ||
+	if !bytes.Equal(up.body, imgBytes) || up.contentType != "image/png" || up.captureID == "" ||
+		up.width != "40" || up.height != "20" || up.rectX != "10" || up.rectY != "20" ||
+		up.rectW != "100" || up.rectH != "50" ||
 		up.title != "タイトル" || up.app != "app.exe" {
 		t.Fatalf("live upload = %+v", up)
 	}
@@ -950,8 +962,11 @@ func TestNormalizeCaptureOptsAndLiveUpload(t *testing.T) {
 	a.runJob(context.Background(), job{ID: "shot1", Kind: "screenshot", Args: map[string]any{"window_id": "101"}})
 	ev = h.waitEvent(t, "shot1", 3*time.Second, func(ev map[string]any) bool { return ev["state"] == "succeeded" })
 	var c Capture
-	if err := json.Unmarshal(evData(ev), &c); err != nil || c.MimeType != "image/png" || c.ImageBase64 != base64.StdEncoding.EncodeToString([]byte("JPEGDATA")) {
+	if err := json.Unmarshal(evData(ev), &c); err != nil || c.MimeType != "image/png" || c.ImageBase64 != base64.StdEncoding.EncodeToString(imgBytes) {
 		t.Fatalf("non-live screenshot stdout = %s (%v)", evData(ev), err)
+	}
+	if c.Width != 40 || c.Height != 20 || c.Rect != screen {
+		t.Fatalf("capture dims = %dx%d rect=%+v, want 40x20 rect=%+v", c.Width, c.Height, c.Rect, screen)
 	}
 	if _, ok := h.liveUploads["shot1"]; ok {
 		t.Fatal("非 live で live upload が送られた")

@@ -152,13 +152,19 @@ func (c *client) uploadLive(ctx context.Context, jobID string, cpt *Capture) err
 		s = strings.ReplaceAll(s, "\n", " ")
 		return strings.TrimSpace(s)
 	}
+	fw, fh := cpt.Width, cpt.Height
+	if fw <= 0 || fh <= 0 {
+		fw, fh = cpt.Rect.Width, cpt.Rect.Height
+	}
 	headers := map[string]string{
-		"Content-Type":        cpt.MimeType,
-		"X-Mcphub-Capture-Id": sanitize(cpt.CaptureID),
-		"X-Mcphub-Width":      strconv.Itoa(cpt.Rect.Width),
-		"X-Mcphub-Height":     strconv.Itoa(cpt.Rect.Height),
-		"X-Mcphub-Rect-X":     strconv.Itoa(cpt.Rect.X),
-		"X-Mcphub-Rect-Y":     strconv.Itoa(cpt.Rect.Y),
+		"Content-Type":         cpt.MimeType,
+		"X-Mcphub-Capture-Id":  sanitize(cpt.CaptureID),
+		"X-Mcphub-Width":       strconv.Itoa(fw),
+		"X-Mcphub-Height":      strconv.Itoa(fh),
+		"X-Mcphub-Rect-X":      strconv.Itoa(cpt.Rect.X),
+		"X-Mcphub-Rect-Y":      strconv.Itoa(cpt.Rect.Y),
+		"X-Mcphub-Rect-Width":  strconv.Itoa(cpt.Rect.Width),
+		"X-Mcphub-Rect-Height": strconv.Itoa(cpt.Rect.Height),
 	}
 	if cpt.WindowTitle != "" {
 		headers["X-Mcphub-Window-Title"] = sanitize(cpt.WindowTitle)

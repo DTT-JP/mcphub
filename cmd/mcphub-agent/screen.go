@@ -4,10 +4,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,8 +43,20 @@ type Capture struct {
 	MimeType    string `json:"mime_type"`
 	WindowTitle string `json:"window_title,omitempty"`
 	App         string `json:"app,omitempty"`
+	// Width/Height はエンコード後の実画像の寸法 (max_width で縮小した値)。Rect は元のウィンドウ矩形。
+	Width  int `json:"width,omitempty"`
+	Height int `json:"height,omitempty"`
 	// Raw は生の画像バイト列 (JSON には出さない)。ライブ撮影の raw 送信で使う。
 	Raw []byte `json:"-"`
+}
+
+// imageDimensions は画像バイト列の幅・高さを返す。読めなければ 0, 0。
+func imageDimensions(data []byte) (w, h int) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return 0, 0
+	}
+	return cfg.Width, cfg.Height
 }
 
 // CaptureOpts は撮影の形式・画質・最大幅の指定 (#26)。
@@ -359,7 +374,10 @@ func (a *Agent) screenshotWithOpts(windowID string, opts CaptureOpts) (*Capture,
 	if _, _, special, _ := parseScreenTarget(windowID); !special {
 		title, app = a.backend.WindowMeta(windowID)
 	}
-	return &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime, WindowTitle: title, App: app, Raw: img}, nil
+	if fw, fh := imageDimensions(img); fw > 0 && fh > 0 {
+		return &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime, WindowTitle: title, App: app, Width: fw, Height: fh, Raw: img}, nil
+	}
+	return &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime, WindowTitle: title, App: app, Width: rect.Width, Height: rect.Height, Raw: img}, nil
 }
 
 func (a *Agent) inputOp(op InputOp) error {

@@ -51,6 +51,8 @@ func fakeLiveAgent(e *env, d pc, img []byte, extraHeaders []string, onJob func(a
 					"X-Mcphub-Height", "720",
 					"X-Mcphub-Rect-X", "10",
 					"X-Mcphub-Rect-Y", "20",
+					"X-Mcphub-Rect-Width", "1920",
+					"X-Mcphub-Rect-Height", "1080",
 					"X-Mcphub-Window-Title", "テスト",
 					"X-Mcphub-App", "app.exe",
 				}, extraHeaders...)
@@ -157,8 +159,12 @@ func TestLiveScreenshotJSONAndAcceptBinary(t *testing.T) {
 		t.Fatalf("live json body = %#v", out)
 	}
 	rect, _ := out["rect"].(map[string]any)
-	if rect == nil || rect["x"] != float64(10) || rect["y"] != float64(20) || rect["width"] != float64(1280) || rect["height"] != float64(720) {
+	// width/height はエンコード後の実画像 (1280x720)、rect は元のウィンドウ矩形 (1920x1080)
+	if rect == nil || rect["x"] != float64(10) || rect["y"] != float64(20) || rect["width"] != float64(1920) || rect["height"] != float64(1080) {
 		t.Fatalf("rect = %#v", out["rect"])
+	}
+	if out["width"] != float64(1280) || out["height"] != float64(720) {
+		t.Fatalf("frame size = %v x %v, want 1280x720", out["width"], out["height"])
 	}
 	<-gotJob
 	stop()

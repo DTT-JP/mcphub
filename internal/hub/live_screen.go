@@ -29,11 +29,14 @@ type screenshotReqOpts struct {
 }
 
 type liveFrame struct {
-	data        []byte
-	mimeType    string
-	captureID   string
+	data      []byte
+	mimeType  string
+	captureID string
+	// rectX/rectY/rectWidth/rectHeight は元のウィンドウ矩形。width/height はエンコード後の実画像寸法。
 	rectX       int
 	rectY       int
+	rectWidth   int
+	rectHeight  int
 	width       int
 	height      int
 	windowTitle string
@@ -274,12 +277,21 @@ func liveFrameFromJSON(raw []byte) (*liveFrame, bool) {
 	if ht == 0 {
 		ht = c.Rect.Height
 	}
+	rw, rh := c.Rect.Width, c.Rect.Height
+	if rw == 0 {
+		rw = w
+	}
+	if rh == 0 {
+		rh = ht
+	}
 	return &liveFrame{
 		data:        img,
 		mimeType:    normalizeImageMime(c.MimeType),
 		captureID:   c.CaptureID,
 		rectX:       c.Rect.X,
 		rectY:       c.Rect.Y,
+		rectWidth:   rw,
+		rectHeight:  rh,
 		width:       w,
 		height:      ht,
 		windowTitle: c.WindowTitle,
@@ -345,12 +357,22 @@ func (h *Hub) agentPushLiveFrame(r *http.Request, s *session) (int, any, *apiErr
 	ht, _ := strconv.Atoi(r.Header.Get("X-Mcphub-Height"))
 	x, _ := strconv.Atoi(r.Header.Get("X-Mcphub-Rect-X"))
 	y, _ := strconv.Atoi(r.Header.Get("X-Mcphub-Rect-Y"))
+	rw, _ := strconv.Atoi(r.Header.Get("X-Mcphub-Rect-Width"))
+	rh, _ := strconv.Atoi(r.Header.Get("X-Mcphub-Rect-Height"))
+	if rw <= 0 {
+		rw = w
+	}
+	if rh <= 0 {
+		rh = ht
+	}
 	f := &liveFrame{
 		data:        data,
 		mimeType:    normalizeImageMime(r.Header.Get("Content-Type")),
 		captureID:   r.Header.Get("X-Mcphub-Capture-Id"),
 		rectX:       x,
 		rectY:       y,
+		rectWidth:   rw,
+		rectHeight:  rh,
 		width:       w,
 		height:      ht,
 		windowTitle: r.Header.Get("X-Mcphub-Window-Title"),
@@ -373,7 +395,7 @@ func liveFrameResponse(r *http.Request, f *liveFrame, opts screenshotReqOpts) (i
 		"mime_type":    f.mimeType,
 		"image_base64": base64.StdEncoding.EncodeToString(f.data),
 		"rect": map[string]any{
-			"x": f.rectX, "y": f.rectY, "width": f.width, "height": f.height,
+			"x": f.rectX, "y": f.rectY, "width": f.rectWidth, "height": f.rectHeight,
 		},
 		"width":        f.width,
 		"height":       f.height,
