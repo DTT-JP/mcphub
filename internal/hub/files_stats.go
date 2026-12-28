@@ -53,7 +53,8 @@ func (h *Hub) buildFileStats() (map[string]any, *apiError) {
 		byOwner[i].OwnerName = names[byOwner[i].OwnerID]
 	}
 
-	free := limit - used
+	// startUpload は未完了のアップロードも含めて容量を予約するため、空きは未完了分も引く
+	free := limit - used - pendingBytes
 	if free < 0 {
 		free = 0
 	}
