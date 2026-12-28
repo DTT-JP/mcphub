@@ -360,8 +360,15 @@ func encodeCaptureRGBA(rgba []byte, rect Rect, maxBytes int64, opts CaptureOpts)
 	}
 	var buf bytes.Buffer
 	if opts.Format != "jpeg" {
-		if encErr := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, img); encErr == nil && int64(buf.Len()) <= maxBytes {
+		encErr := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, img)
+		if encErr == nil && int64(buf.Len()) <= maxBytes {
 			return buf.Bytes(), "image/png", nil
+		}
+		if opts.Format == "png" { // 明示的な PNG 指定は JPEG に勝手に切り替えない
+			if encErr != nil {
+				return nil, "", jobErr("io_error", "画像を変換できません")
+			}
+			return nil, "", jobErr("too_large", "撮影画像が大きすぎます")
 		}
 		buf.Reset()
 	}

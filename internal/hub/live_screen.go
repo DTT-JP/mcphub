@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	defaultLiveFormat   = "jpeg"
-	defaultLiveQuality  = 70
-	defaultLiveMaxWidth = 1280
+	// ライブ撮影の既定形式。品質と最大幅は config/settings.json の
+	// live_screenshot_quality / live_screenshot_max_width から読む (AGENTS.md)。
+	defaultLiveFormat = "jpeg"
 
 	// agentLivePattern はエージェントがライブ撮影の生バイナリを push する先。
 	agentLivePattern = "/agent/v1/jobs/{id}/live"
@@ -212,7 +212,7 @@ func parseScreenshotReqOpts(r *http.Request, body []byte) (screenshotReqOpts, *a
 	return opts, nil
 }
 
-func applyScreenshotDefaults(opts *screenshotReqOpts, honorLive bool) {
+func (h *Hub) applyScreenshotDefaults(opts *screenshotReqOpts, honorLive bool) {
 	if !honorLive {
 		return
 	}
@@ -220,10 +220,10 @@ func applyScreenshotDefaults(opts *screenshotReqOpts, honorLive bool) {
 		opts.Format = defaultLiveFormat
 	}
 	if opts.Format == "jpeg" && opts.Quality == 0 {
-		opts.Quality = defaultLiveQuality
+		opts.Quality = int(h.setting("live_screenshot_quality"))
 	}
 	if opts.MaxWidth == 0 {
-		opts.MaxWidth = defaultLiveMaxWidth
+		opts.MaxWidth = int(h.setting("live_screenshot_max_width"))
 	}
 }
 

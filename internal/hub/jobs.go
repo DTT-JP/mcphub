@@ -403,7 +403,7 @@ func (h *Hub) screenshot(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	winID := r.PathValue("window_id")
 	if honorLive {
-		applyScreenshotDefaults(&opts, true)
+		h.applyScreenshotDefaults(&opts, true)
 		code, res, ae := h.runLiveScreenshot(r, s, dev, winID, opts)
 		if code == 200 {
 			h.auditLiveScreenshot(s, dev, winID)
