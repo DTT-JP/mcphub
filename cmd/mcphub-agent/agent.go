@@ -438,11 +438,13 @@ func (a *Agent) execute(ctx context.Context, j job, em *emitter) (*execResult, e
 		b, err := json.Marshal(els)
 		return &execResult{stdout: b}, err
 	case "input":
+		wid := strArg(j.Args, "window_id")
+		title, app := a.backend.WindowMeta(wid)
 		if hasBatchInput(j.Args) {
 			if err := a.inputBatchOp(ctx, j.Args); err != nil {
 				return nil, err
 			}
-			return &execResult{stdout: []byte("{}")}, nil
+			return &execResult{stdout: a.windowMetaJSON(wid, title, app)}, nil
 		}
 		op, err := parseInputOp(j.Args)
 		if err != nil {
@@ -451,16 +453,17 @@ func (a *Agent) execute(ctx context.Context, j job, em *emitter) (*execResult, e
 		if err := a.inputOp(op); err != nil {
 			return nil, err
 		}
-		return &execResult{stdout: []byte("{}")}, nil
+		return &execResult{stdout: a.windowMetaJSON(wid, title, app)}, nil
 	case "window_state":
 		op, err := parseWindowStateOp(j.Args)
 		if err != nil {
 			return nil, err
 		}
+		title, app := a.backend.WindowMeta(op.WindowID)
 		if err := a.windowStateOp(op); err != nil {
 			return nil, err
 		}
-		return &execResult{stdout: []byte("{}")}, nil
+		return &execResult{stdout: a.windowMetaJSON(op.WindowID, title, app)}, nil
 	case "command":
 		return a.runCommandJob(ctx, j, em)
 	case "file_read":
@@ -493,6 +496,21 @@ func (a *Agent) execute(ctx context.Context, j job, em *emitter) (*execResult, e
 		return a.pullJob(ctx, j)
 	}
 	return nil, jobErr("bad_args", "知らない kind です: "+j.Kind)
+}
+
+func (a *Agent) windowMetaJSON(windowID, title, app string) []byte {
+	m := map[string]string{}
+	if windowID != "" {
+		m["window_id"] = windowID
+	}
+	if title != "" {
+		m["window_title"] = title
+	}
+	if app != "" {
+		m["app"] = app
+	}
+	b, _ := json.Marshal(m)
+	return b
 }
 
 func (a *Agent) runCommandJob(ctx context.Context, j job, em *emitter) (*execResult, error) {

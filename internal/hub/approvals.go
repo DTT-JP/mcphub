@@ -246,16 +246,16 @@ func (h *Hub) enrichApprovalItems(items []map[string]any) {
 		}
 	}
 	type jobInfo struct {
-		kind, args string
+		kind, args, detail, deviceID string
 	}
 	jobs := map[string]jobInfo{}
 	if ids := uniqueNonEmpty(jobIDs); len(ids) > 0 {
-		rows, err := h.db.Query(`SELECT id,kind,args FROM jobs WHERE id IN(`+placeholders(len(ids))+`)`, stringArgs(ids)...)
+		rows, err := h.db.Query(`SELECT id,kind,args,coalesce(detail,''),device_id FROM jobs WHERE id IN(`+placeholders(len(ids))+`)`, stringArgs(ids)...)
 		if err == nil {
 			for rows.Next() {
-				var id, kind, args string
-				if rows.Scan(&id, &kind, &args) == nil {
-					jobs[id] = jobInfo{kind, args}
+				var id, kind, args, detail, devID string
+				if rows.Scan(&id, &kind, &args, &detail, &devID) == nil {
+					jobs[id] = jobInfo{kind, args, detail, devID}
 				}
 			}
 			rows.Close()
@@ -284,7 +284,7 @@ func (h *Hub) enrichApprovalItems(items []map[string]any) {
 		}
 		if jid, _ := it["job_id"].(string); jid != "" {
 			if ji, ok := jobs[jid]; ok {
-				cmd, summary, detail := describeJobPayload(ji.kind, ji.args)
+				cmd, summary, detail := describeJobPayloadDetail(ji.kind, ji.args, ji.detail)
 				if cmd != "" {
 					it["command"] = cmd
 				}
@@ -293,6 +293,34 @@ func (h *Hub) enrichApprovalItems(items []map[string]any) {
 				}
 				if detail != nil {
 					it["action_detail"] = detail
+				}
+				d, _ := parseJobDetail(ji.detail)
+				winID := d.WindowID
+				if winID == "" {
+					winID = jsonStr(parseJobArgs(ji.args), "window_id")
+				}
+				winTitle, app := d.WindowTitle, d.App
+				if winID != "" && (winTitle == "" || app == "") && ji.deviceID != "" {
+					t, a := h.lookupDeviceWindow(ji.deviceID, winID)
+					if winTitle == "" {
+						winTitle = t
+					}
+					if app == "" {
+						app = a
+					}
+				}
+				if winTitle != "" {
+					it["window_title"] = winTitle
+				}
+				if app != "" {
+					it["app"] = app
+				}
+				if winID != "" {
+					if curSum, _ := it["summary"].(string); curSum != "" {
+						if next := applyWindowLabelToSummary(curSum, winID, winTitle, app); next != curSum {
+							it["summary"] = next
+						}
+					}
 				}
 			}
 		}

@@ -226,6 +226,23 @@ func (winBackend) WindowRect(windowID string) (Rect, bool) {
 	return windowRect(hwnd)
 }
 
+func (winBackend) WindowMeta(windowID string) (title, app string) {
+	if _, _, special, _ := parseScreenTarget(windowID); special {
+		return "", ""
+	}
+	hwnd, ok := hwndFromID(windowID)
+	if !ok {
+		return "", ""
+	}
+	title = windowTitle(hwnd)
+	var pid uint32
+	pGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid != 0 {
+		app, _ = processInfo(pid)
+	}
+	return title, app
+}
+
 // ---- 撮影 ----
 
 func (winBackend) Capture(windowID string, maxBytes int64) ([]byte, string, Rect, error) {

@@ -211,10 +211,24 @@ func (h *Hub) login(r *http.Request, _ *session) (int, any, *apiError) {
 		return 0, nil, errInternal
 	}
 	tok, now := randString(32), h.now()
+	nowUnix := now.Unix()
 	exp := now.Add(h.seconds("admin_session_sec")).Unix()
-	if _, err := h.db.Exec(`INSERT INTO tokens(id,principal_id,hash,type,client_id,reauth_until,expires_at,created_at)
+	reauthUntil := now.Add(h.seconds("reauth_valid_sec")).Unix()
+	tx, err := h.db.Begin()
+	if err != nil {
+		return 0, nil, errInternal
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE tokens SET revoked_at=? WHERE client_id=? AND type='session' AND revoked_at IS NULL`,
+		nowUnix, in.ClientID); err != nil {
+		return 0, nil, errInternal
+	}
+	if _, err := tx.Exec(`INSERT INTO tokens(id,principal_id,hash,type,client_id,reauth_until,expires_at,created_at)
 		VALUES(?,?,?,'session',?,?,?,?)`, randString(12), owner, hashToken(tok), in.ClientID,
-		now.Add(h.seconds("reauth_valid_sec")).Unix(), exp, now.Unix()); err != nil {
+		reauthUntil, exp, nowUnix); err != nil {
+		return 0, nil, errInternal
+	}
+	if err := tx.Commit(); err != nil {
 		return 0, nil, errInternal
 	}
 	h.audit(owner, "auth.login", in.ClientID, true, "")
@@ -296,6 +310,10 @@ func (h *Hub) bootstrap(r *http.Request, _ *session) (int, any, *apiError) {
 			owner, h.now().Unix()); err != nil {
 			return 0, nil, errInternal
 		}
+	}
+	// 新規作成した Owner にもグローバル allow グラントを強制初期付与する (#20)
+	if err := h.ensureAdminGrants(); err != nil {
+		return 0, nil, errInternal
 	}
 	id, err := h.addClient(owner, in.Name, in.clientKeys)
 	if err != nil {

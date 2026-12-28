@@ -19,8 +19,9 @@ const (
 var permissions = []string{"device.view", "screen.view", "input.control", "file.read", "file.write", "file.delete",
 	"cmd.run", "cmd.admin", "call.create", "mail.use", "ai.invoke"}
 
-// 仕様3の初期値。ここにないものは拒否。admin は表にないので許可の付与が必要。
+// 仕様3の初期値。ここにないものは拒否。admin(Owner)は全権限を初期許可(無効化・緊急停止・明示拒否が優先)。
 var defaults = map[string][]string{
+	"admin": permissions,
 	"human": {"device.view", "call.create", "mail.use"},
 	"ai":    {"mail.use"},
 }

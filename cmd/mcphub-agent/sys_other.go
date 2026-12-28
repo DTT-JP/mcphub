@@ -17,7 +17,8 @@ type stubBackend struct{}
 func (stubBackend) Windows() ([]Window, error) {
 	return nil, jobErr("unsupported", "この機能は Windows 版だけで動きます")
 }
-func (stubBackend) WindowRect(string) (Rect, bool) { return Rect{}, false }
+func (stubBackend) WindowRect(string) (Rect, bool)     { return Rect{}, false }
+func (stubBackend) WindowMeta(string) (string, string) { return "", "" }
 func (stubBackend) Capture(string, int64) ([]byte, string, Rect, error) {
 	return nil, "", Rect{}, jobErr("unsupported", "この機能は Windows 版だけで動きます")
 }

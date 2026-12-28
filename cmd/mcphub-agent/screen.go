@@ -37,6 +37,8 @@ type Capture struct {
 	Rect        Rect   `json:"rect"`
 	ImageBase64 string `json:"image_base64"`
 	MimeType    string `json:"mime_type"`
+	WindowTitle string `json:"window_title,omitempty"`
+	App         string `json:"app,omitempty"`
 }
 
 type Point struct {
@@ -79,6 +81,7 @@ type Backend interface {
 	Windows() ([]Window, error)
 	// WindowRect は今の見た目の矩形。ウィンドウが無ければ false。
 	WindowRect(windowID string) (Rect, bool)
+	WindowMeta(windowID string) (title, app string)
 	// Capture は縮小せずに撮る。最小化中は戻してから。PNG (大きければJPEG) を返す。
 	Capture(windowID string, maxBytes int64) (img []byte, mime string, rect Rect, err error)
 	Input(op InputOp, rect Rect) error
@@ -293,7 +296,11 @@ func (a *Agent) screenshot(windowID string) (*Capture, error) {
 		return nil, jobErr("too_large", "撮影画像が大きすぎます")
 	}
 	id := a.captures.add(windowID, rect)
-	return &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime}, nil
+	var title, app string
+	if _, _, special, _ := parseScreenTarget(windowID); !special {
+		title, app = a.backend.WindowMeta(windowID)
+	}
+	return &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime, WindowTitle: title, App: app}, nil
 }
 
 func (a *Agent) inputOp(op InputOp) error {

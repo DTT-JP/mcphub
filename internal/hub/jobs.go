@@ -157,7 +157,12 @@ func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args 
 		return "", "", "", errInternal
 	}
 	if !quiet {
-		h.audit(s.ID, "job."+kind, id, true, "") // コマンドや入力文字は残さない
+		cmd, ps, _ := describeJobPayload(kind, string(body))
+		auditDetail := ps
+		if cmd != "" {
+			auditDetail = cmd
+		}
+		h.audit(s.ID, "job."+kind, id, true, excerptText(oneLine(auditDetail), 200))
 		switch kind {
 		case "command":
 			isAdmin := false
@@ -166,9 +171,17 @@ func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args 
 					isAdmin = true
 				}
 			}
-			h.recordActivity("cmd", s.ID, device, excerptText(summary, 100), "job", id, isAdmin, map[bool]string{true: "admin_command", false: ""}[isAdmin])
+			actSummary := summary
+			if cmd != "" {
+				actSummary = summary + ": " + oneLine(cmd)
+			}
+			h.recordActivity("cmd", s.ID, device, excerptText(actSummary, 100), "job", id, isAdmin, map[bool]string{true: "admin_command", false: ""}[isAdmin])
 		case "input", "window_state":
-			h.recordActivity("input", s.ID, device, excerptText(summary, 100), "job", id, false, "")
+			actSummary := summary
+			if ps != "" {
+				actSummary = summary + " — " + oneLine(ps)
+			}
+			h.recordActivity("input", s.ID, device, excerptText(actSummary, 100), "job", id, false, "")
 		}
 	}
 	h.publishJobEvent(id)
@@ -204,6 +217,7 @@ func (h *Hub) runOpts(r *http.Request, s *session, device, kind, summary string,
 			if !json.Valid(out) {
 				return 0, nil, fail(502, "agent_error", "PCの応答が不正です")
 			}
+			h.applyWindowMetaFromOutput(id, device, "", out)
 			h.db.Exec(`DELETE FROM job_output WHERE job_id=?`, id) // ファイル内容や画面は残さない
 			return 200, json.RawMessage(out), nil
 		case "failed", "cancelled", "unknown":
@@ -251,12 +265,115 @@ func (h *Hub) output(job, stream string) []byte {
 
 // ---- 利用者側 ----
 
+func (h *Hub) upsertDeviceWindow(deviceID, windowID, title, app string) {
+	if deviceID == "" || windowID == "" || (title == "" && app == "") {
+		return
+	}
+	_, _ = h.db.Exec(`INSERT INTO device_windows(device_id,window_id,title,app,updated_at) VALUES(?,?,?,?,?)
+		ON CONFLICT(device_id,window_id) DO UPDATE SET
+			title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE device_windows.title END,
+			app=CASE WHEN excluded.app<>'' THEN excluded.app ELSE device_windows.app END,
+			updated_at=excluded.updated_at`,
+		deviceID, windowID, strings.TrimSpace(title), strings.TrimSpace(app), h.now().Unix())
+}
+
+func (h *Hub) lookupDeviceWindow(deviceID, windowID string) (title, app string) {
+	if deviceID == "" || windowID == "" {
+		return "", ""
+	}
+	_ = h.db.QueryRow(`SELECT title,app FROM device_windows WHERE device_id=? AND window_id=?`, deviceID, windowID).Scan(&title, &app)
+	return title, app
+}
+
+func (h *Hub) mergeJobDetailWindow(jobID, windowID, title, app string) {
+	if jobID == "" || (windowID == "" && title == "" && app == "") {
+		return
+	}
+	var kind, rawArgs, rawDetail string
+	if h.db.QueryRow(`SELECT kind,args,coalesce(detail,'') FROM jobs WHERE id=?`, jobID).Scan(&kind, &rawArgs, &rawDetail) != nil {
+		return
+	}
+	d, ok := parseJobDetail(rawDetail)
+	if !ok {
+		rawDetail = buildJobDetailJSON(kind, rawArgs, title, app)
+		d, _ = parseJobDetail(rawDetail)
+	}
+	if windowID != "" {
+		d.WindowID = windowID
+	}
+	if title = strings.TrimSpace(title); title != "" {
+		d.WindowTitle = title
+	}
+	if app = strings.TrimSpace(app); app != "" {
+		d.App = app
+	}
+	if b, err := json.Marshal(d); err == nil {
+		_, _ = h.db.Exec(`UPDATE jobs SET detail=? WHERE id=?`, string(b), jobID)
+	}
+}
+
+// applyWindowMetaFromOutput はエージェントのジョブ結果に含まれる window_title / app を
+// device_windows・jobs.detail・screen_logs へ反映する (#33)。
+// 同期的な待ち受け（windowOp / runOpts）と、承認後に非同期実行されたジョブの完了通知
+// （jobEvent）の両方から呼ばれる。
+func (h *Hub) applyWindowMetaFromOutput(jobID, deviceID, fallbackWinID string, out []byte) {
+	if len(out) == 0 {
+		return
+	}
+	var meta struct {
+		WindowID    string `json:"window_id"`
+		WindowTitle string `json:"window_title"`
+		App         string `json:"app"`
+	}
+	if json.Unmarshal(out, &meta) != nil {
+		return
+	}
+	title, app := strings.TrimSpace(meta.WindowTitle), strings.TrimSpace(meta.App)
+	if title == "" && app == "" {
+		return
+	}
+	winID := strings.TrimSpace(meta.WindowID)
+	if winID == "" {
+		winID = fallbackWinID
+	}
+	if winID == "" {
+		var rawDetail string
+		if h.db.QueryRow(`SELECT coalesce(detail,'') FROM jobs WHERE id=?`, jobID).Scan(&rawDetail) == nil {
+			if d, ok := parseJobDetail(rawDetail); ok {
+				winID = d.WindowID
+			}
+		}
+	}
+	if winID == "" {
+		return
+	}
+	h.upsertDeviceWindow(deviceID, winID, title, app)
+	h.mergeJobDetailWindow(jobID, winID, title, app)
+	_, _ = h.db.Exec(`UPDATE screen_logs SET window_title=CASE WHEN window_title='' THEN ? ELSE window_title END,
+		app=CASE WHEN app='' THEN ? ELSE app END WHERE job_id=?`, title, app, jobID)
+}
+
 func (h *Hub) listWindows(r *http.Request, s *session) (int, any, *apiError) {
 	dev, e := h.visibleDevice(r, s)
 	if e != nil {
 		return 0, nil, e
 	}
-	return h.run(r, s, dev, "windows", "ウィンドウ一覧", nil, Access{Permission: "screen.view", DeviceID: dev})
+	code, out, ae := h.run(r, s, dev, "windows", "ウィンドウ一覧", nil, Access{Permission: "screen.view", DeviceID: dev})
+	if code == 200 {
+		if raw, ok := out.(json.RawMessage); ok {
+			var ws []struct {
+				WindowID string `json:"window_id"`
+				Title    string `json:"title"`
+				Process  string `json:"process"`
+			}
+			if json.Unmarshal(raw, &ws) == nil {
+				for _, w := range ws {
+					h.upsertDeviceWindow(dev, w.WindowID, w.Title, w.Process)
+				}
+			}
+		}
+	}
+	return code, out, ae
 }
 
 func (h *Hub) screenshot(r *http.Request, s *session) (int, any, *apiError) {
@@ -378,10 +495,12 @@ func (h *Hub) windowOp(kind string, actions []string) handler {
 				return 0, nil, errBad
 			}
 		}
-		if w := r.PathValue("window_id"); !validWindowID(w) {
+		winID := r.PathValue("window_id")
+		if !validWindowID(winID) {
 			return 0, nil, errBad
 		}
-		summary := "ウィンドウ操作: " + action
+		winTitle, winApp := h.lookupDeviceWindow(dev, winID)
+		summary := "ウィンドウ操作: " + action + " (" + formatWindowLabel(winID, winTitle, winApp) + ")"
 		var notes []string
 		if sm, ok := in["summary"].(string); ok && strings.TrimSpace(sm) != "" {
 			notes = append(notes, strings.TrimSpace(sm))
@@ -412,7 +531,7 @@ func (h *Hub) windowOp(kind string, actions []string) handler {
 		}
 		if kind == "input" {
 			capID, _ := in["capture_id"].(string)
-			h.recordScreenActionLogDetail(s, dev, r.PathValue("window_id"), capID, action, id, in)
+			h.recordScreenActionLogDetailWithWindow(s, dev, winID, capID, action, id, in, winTitle, winApp)
 		}
 		if state == "awaiting_approval" {
 			return 202, map[string]any{"job_id": id, "approval_id": approval, "state": state}, nil
@@ -430,6 +549,10 @@ func (h *Hub) windowOp(kind string, actions []string) handler {
 				out := h.output(id, "stdout")
 				if !json.Valid(out) {
 					return 0, nil, fail(502, "agent_error", "PCの応答が不正です")
+				}
+				h.applyWindowMetaFromOutput(id, dev, winID, out)
+				if winTitle != "" || winApp != "" {
+					h.mergeJobDetailWindow(id, winID, winTitle, winApp)
 				}
 				h.db.Exec(`DELETE FROM job_output WHERE job_id=?`, id)
 				return 200, json.RawMessage(out), nil
@@ -701,10 +824,15 @@ func (h *Hub) dispatch(device string) (jobs []map[string]any, cancel []string) {
 			h.emit(resJobsPfx+q.id, q.requester)
 			h.publishJobEvent(q.id)
 		case q.state == "queued":
+			var winTitle, app string
+			if wid := jsonStr(a.Args, "window_id"); wid != "" {
+				winTitle, app = h.lookupDeviceWindow(device, wid)
+			}
+			detailJSON := buildJobDetailJSON(q.kind, q.args, winTitle, app)
 			// 本文(書き込むファイルや入力文字)は渡したら消す
 			kept, _ := json.Marshal(jobArgs{Access: a.Access, Timeout: a.Timeout})
-			res, err := h.db.Exec(`UPDATE jobs SET state='running',args=?,deadline=?,updated_at=? WHERE id=? AND state='queued'`,
-				string(kept), now+a.Timeout+h.setting("agent_offline_stop_sec"), now, q.id)
+			res, err := h.db.Exec(`UPDATE jobs SET state='running',args=?,detail=CASE WHEN detail='' THEN ? ELSE detail END,deadline=?,updated_at=? WHERE id=? AND state='queued'`,
+				string(kept), detailJSON, now+a.Timeout+h.setting("agent_offline_stop_sec"), now, q.id)
 			if err != nil {
 				continue
 			}
@@ -810,6 +938,9 @@ func (h *Hub) jobEvent(r *http.Request, s *session) (int, any, *apiError) {
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return 0, nil, fail(409, "conflict", "ジョブは既に終了しています")
+		}
+		if in.State == "succeeded" && (kind == "input" || kind == "window_state") {
+			h.applyWindowMetaFromOutput(id, s.ID, "", h.output(id, "stdout"))
 		}
 		if in.State == "failed" || in.State == "cancelled" || in.State == "unknown" {
 			h.onTerminalTransfer(id)
