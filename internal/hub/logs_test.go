@@ -169,27 +169,27 @@ func TestIssue25UnifiedMergeKindCursorNoise(t *testing.T) {
 	ai := e.principal("log-ai", "ai")
 	d := e.newPC()
 	sess := &session{Principal: Principal{ID: ai.ID, Name: "log-ai", Kind: "ai"}}
-	e.clock = time.Unix(1767000000, 0)
+	e.clock.set(time.Unix(1767000000, 0))
 
 	// 同じ時刻に audit と op を混ぜて作る (タイの並びも確認する)
 	e.h.audit(ai.ID, "mail.send", "m-1", true, "to=owner subject=hello")
-	tSame := e.clock
+	tSame := e.clock.now()
 	e.h.recordScreenshotLog(sess, d.id, "101", []byte(`{"capture_id":"cap-1","mime_type":"image/png","width":64,"height":32,"window_title":"Notepad","app":"notepad.exe","image_base64":"`+base64.StdEncoding.EncodeToString([]byte("PNGDATA"))+`"}`))
 	e.h.recordScreenActionLogDetail(sess, d.id, "101", "cap-2", "click", "", map[string]any{"action": "click", "x": 10, "y": 20})
-	e.clock = e.clock.Add(10 * time.Second)
+	e.clock.add(10 * time.Second)
 	e.h.audit(ai.ID, "call.create", "c-1", true, "task")
 	e.h.audit(ai.ID, "board.post.create", "p-1", true, "t-1")
 	e.h.audit(ai.ID, "file.upload", "f-1", true, "a.txt")
-	e.clock = e.clock.Add(10 * time.Second)
+	e.clock.add(10 * time.Second)
 	e.h.audit(ai.ID, "approval.request", "ap-1", true, "file.write")
 	e.h.audit(ai.ID, "stop.create", "stop-1", true, "all stopped")
 	e.h.audit(ai.ID, "auth.signature", "/api/v1/x", false, "bad signature")
-	e.clock = e.clock.Add(10 * time.Second)
+	e.clock.add(10 * time.Second)
 	e.h.audit(ai.ID, "settings.update", "", true, `{"job_queue_expire_sec":301}`)
 	e.h.audit(ai.ID, "admin.audit.list", "", true, "") // 閲覧ノイズ (read=true)
 	e.h.audit(ai.ID, "admin.principals.read", ai.ID, true, "")
 	e.h.audit(ai.ID, "job.input", "job-in-1", true, "click")
-	e.clock = e.clock.Add(10 * time.Second)
+	e.clock.add(10 * time.Second)
 	e.h.recordCommandLog(sess, d.id, "job-cmd-1", "whoami", "C:/tmp", false)
 	e.h.audit(sess.ID, "job.command", "job-cmd-1", true, "コマンド実行 (cwd: C:/tmp)")
 
@@ -462,12 +462,12 @@ func TestIssue25EnrichmentJobsDetailAndWindow(t *testing.T) {
 	e := newEnv(t)
 	ai := e.principal("enrich-ai", "ai")
 	d := e.newPC()
-	e.clock = time.Unix(1767100000, 0)
+	e.clock.set(time.Unix(1767100000, 0))
 
 	// jobs.detail に command / cwd / elevated / window 情報を持つジョブを直接用意する
 	detailJSON := `{"command":"dir C:/work","payload_summary":"管理者コマンド実行 (cwd: C:/work)","cwd":"C:/work","elevated":true,"window_id":"101","window_title":"Notepad","app":"notepad.exe"}`
 	if _, err := e.h.db.Exec(`INSERT INTO jobs(id,device_id,requester_id,kind,args,state,created_at,updated_at,exit_code,detail) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		"job-detail-1", d.id, ai.ID, "command", `{}`, "succeeded", e.clock.Unix(), e.clock.Unix(), 3, detailJSON); err != nil {
+		"job-detail-1", d.id, ai.ID, "command", `{}`, "succeeded", e.clock.now().Unix(), e.clock.now().Unix(), 3, detailJSON); err != nil {
 		t.Fatal(err)
 	}
 	e.h.audit(ai.ID, "job.command", "job-detail-1", true, "管理者コマンド実行 (cwd: C:/work)")
