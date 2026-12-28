@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -104,8 +106,58 @@ type Agent struct {
 	lastContact time.Time
 	settings    heartbeatSettings
 
+	// Hub の版と Agent 互換下限 (heartbeat 応答から更新)
+	hubVersion      string
+	minAgentVersion string
+
 	now     func() time.Time
 	sysInfo func() (cpu float64, memUsed, memTotal int64)
+}
+
+// setHubVersions は heartbeat 応答の Hub 版・Agent 互換下限を記録する。
+func (a *Agent) setHubVersions(hubVer, minAgent string) {
+	a.mu.Lock()
+	a.hubVersion, a.minAgentVersion = hubVer, minAgent
+	a.mu.Unlock()
+}
+
+// hubVersionInfo は Hub の版と Agent 互換下限を返す。
+func (a *Agent) hubVersionInfo() (hubVer, minAgent string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.hubVersion, a.minAgentVersion
+}
+
+// agentVersionOutdated は Hub が示す Agent 互換下限より古いかどうかを返す。
+func (a *Agent) agentVersionOutdated() bool {
+	_, minAgent := a.hubVersionInfo()
+	return minAgent != "" && semverLess(agentVersion, minAgent)
+}
+
+func parseSemver(s string) [3]int {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+	if i := strings.IndexAny(s, "-+"); i >= 0 {
+		s = s[:i]
+	}
+	var out [3]int
+	for i, part := range strings.SplitN(s, ".", 3) {
+		n, _ := strconv.Atoi(part)
+		if i < 3 {
+			out[i] = n
+		}
+	}
+	return out
+}
+
+// semverLess は v 付き/なしの x.y.z を比べ、a < b なら true。
+func semverLess(a, b string) bool {
+	va, vb := parseSemver(a), parseSemver(b)
+	for i := 0; i < 3; i++ {
+		if va[i] != vb[i] {
+			return va[i] < vb[i]
+		}
+	}
+	return false
 }
 
 type heartbeatSettings struct {
@@ -333,6 +385,7 @@ func (a *Agent) heartbeatOnce(ctx context.Context) {
 	}
 	a.Touch()
 	a.setHubStopOnly(res.Stopped)
+	a.setHubVersions(res.HubVersion, res.MinAgentVersion)
 	a.applySettings(res.Settings)
 }
 

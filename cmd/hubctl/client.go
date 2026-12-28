@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,10 +14,74 @@ import (
 // ---- Hub の応答の形 ----
 
 type Principal struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-	Disabled bool   `json:"disabled"`
+	ID           string  `json:"id"`
+	Name         string  `json:"name"`
+	Kind         string  `json:"kind"`
+	Disabled     bool    `json:"disabled"`
+	AgentVersion string  `json:"agent_version,omitempty"`
+	CPU          float64 `json:"cpu,omitempty"`
+	MemUsed      int64   `json:"mem_used,omitempty"`
+	MemTotal     int64   `json:"mem_total,omitempty"`
+}
+
+// HubMeta は公開の GET /api/v1/meta の応答 (#31)。
+type HubMeta struct {
+	Name             string `json:"name"`
+	Version          string `json:"version"`
+	APIVersion       string `json:"api_version"`
+	MinHubctlVersion string `json:"min_hubctl_version"`
+	MinWebUIVersion  string `json:"min_webui_version"`
+	MinAgentVersion  string `json:"min_agent_version"`
+	Time             string `json:"time"`
+}
+
+func (s *state) getMeta() (*HubMeta, error) {
+	b, _, err := s.api("GET", "/api/v1/meta", nil)
+	if err != nil {
+		return nil, err
+	}
+	var m HubMeta
+	if json.Unmarshal(b, &m) != nil || m.Version == "" {
+		return nil, fmt.Errorf("meta の応答を読めません")
+	}
+	return &m, nil
+}
+
+// hubctlSemverLess は v 付き/なしの x.y.z を比べ、a < b なら true。
+func hubctlSemverLess(a, b string) bool {
+	parse := func(s string) [3]int {
+		s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+		if i := strings.IndexAny(s, "-+"); i >= 0 {
+			s = s[:i]
+		}
+		var out [3]int
+		for i, p := range strings.SplitN(s, ".", 3) {
+			n, _ := strconv.Atoi(p)
+			if i < 3 {
+				out[i] = n
+			}
+		}
+		return out
+	}
+	va, vb := parse(a), parse(b)
+	for i := 0; i < 3; i++ {
+		if va[i] != vb[i] {
+			return va[i] < vb[i]
+		}
+	}
+	return false
+}
+
+// agentVersionLabel は端末の Agent 版を表示用に整形し、互換下限より古ければ強調する。
+func agentVersionLabel(p Principal, meta *HubMeta) string {
+	if p.AgentVersion == "" {
+		return "-"
+	}
+	v := "v" + strings.TrimPrefix(p.AgentVersion, "v")
+	if meta != nil && meta.MinAgentVersion != "" && hubctlSemverLess(p.AgentVersion, meta.MinAgentVersion) {
+		v += " ⚠要更新"
+	}
+	return v
 }
 
 type ClientInfo struct {

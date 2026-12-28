@@ -57,6 +57,7 @@ type pinRequestMsg struct{ reply chan pinAnswer }
 type loadedMsg struct {
 	err        error
 	note       string      // err が nil のときの状態メッセージ (空なら「更新 HH:MM:SS」)
+	meta       *HubMeta    // Hub の版情報 (取れなければ nil)
 	principals []Principal // nil なら変更なし
 	clients    []ClientInfo
 	approvals  []Approval
@@ -139,6 +140,7 @@ type tuiModel struct {
 	status    string
 	statusErr bool
 
+	meta       *HubMeta
 	principals []Principal
 	clients    []ClientInfo
 	approvals  []Approval
@@ -227,6 +229,9 @@ func (m *tuiModel) goScreen(s screenID) tea.Cmd {
 func loadCmd(st *state, scr screenID, grantTargetID string) tea.Cmd {
 	return func() tea.Msg {
 		msg := loadedMsg{}
+		if meta, err := st.getMeta(); err == nil {
+			msg.meta = meta
+		}
 		switch scr {
 		case scrStatus:
 			p, err := st.listPrincipals()
@@ -329,6 +334,9 @@ func (m *tuiModel) setErr(err error) {
 
 func (m *tuiModel) handleLoaded(msg loadedMsg) (tea.Model, tea.Cmd) {
 	m.loading = false
+	if msg.meta != nil {
+		m.meta = msg.meta
+	}
 	if msg.principals != nil {
 		m.principals = msg.principals
 	}
@@ -1135,7 +1143,11 @@ func (m *tuiModel) clientName() string {
 }
 
 func (m *tuiModel) headerLine(w int) string {
-	s := fmt.Sprintf(" MCP Hub 管理  %s   ログイン中: %s   画面: %s", m.st.URL, m.clientName(), screenNames[m.scr])
+	ver := "hubctl v" + Version
+	if m.meta != nil && m.meta.Version != "" {
+		ver = "Hub v" + strings.TrimPrefix(m.meta.Version, "v") + " / " + ver
+	}
+	s := fmt.Sprintf(" MCP Hub 管理  %s   %s   ログイン中: %s   画面: %s", m.st.URL, ver, m.clientName(), screenNames[m.scr])
 	return styleTitle.Render(truncateWidth(s, w))
 }
 
@@ -1362,9 +1374,9 @@ func (m *tuiModel) devicesLines(w, avail int) []string {
 	devs := filterKind(m.principals, "device")
 	rows := make([][]string, len(devs))
 	for i, d := range devs {
-		rows[i] = []string{d.ID, d.Name, enabledLabel(d.Disabled)}
+		rows[i] = []string{d.ID, d.Name, agentVersionLabel(d, m.meta), enabledLabel(d.Disabled)}
 	}
-	return renderList(w, fmt.Sprintf("Windows PC (device) — %d 台", len(devs)), []string{"ID", "名前", "状態"}, rows, m.cursor[scrDevices], avail,
+	return renderList(w, fmt.Sprintf("Windows PC (device) — %d 台", len(devs)), []string{"ID", "名前", "Agent版", "状態"}, rows, m.cursor[scrDevices], avail,
 		"まだ PC が登録されていません。インストーラーに表示されたコードを a で承認してください。")
 }
 

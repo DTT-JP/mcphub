@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -415,6 +416,15 @@ func refreshStatusWindow() {
 	key, label, last := s.agent.agentStatusKey()
 	setControlText(s.lblStatus, label)
 	setControlText(s.lblContactVal, formatContactTime(last, s.agent.now()))
+	// 版の表示 (Hub 版と互換下限より古い場合の警告) (#30)
+	verText := agentVersion
+	if hubVer, minAgent := s.agent.hubVersionInfo(); hubVer != "" {
+		verText += " / Hub v" + strings.TrimPrefix(hubVer, "v")
+		if s.agent.agentVersionOutdated() {
+			verText += "  ⚠ 要更新 (最小 v" + strings.TrimPrefix(minAgent, "v") + ")"
+		}
+	}
+	setControlText(s.lblVerVal, verText)
 	setControlText(s.btnToggle, statusToggleLabel(key == statusKeyPaused))
 	switch key {
 	case statusKeyOnline:

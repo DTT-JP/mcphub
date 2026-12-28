@@ -75,8 +75,10 @@ type heartbeatBody struct {
 }
 
 type heartbeatResp struct {
-	Stopped  bool             `json:"stopped"`
-	Settings map[string]int64 `json:"settings"`
+	Stopped         bool             `json:"stopped"`
+	HubVersion      string           `json:"hub_version"`
+	MinAgentVersion string           `json:"min_agent_version"`
+	Settings        map[string]int64 `json:"settings"`
 }
 
 func (c *client) heartbeat(ctx context.Context, hb heartbeatBody) (*heartbeatResp, error) {
