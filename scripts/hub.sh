@@ -185,8 +185,11 @@ parse_args() {
   fi
 }
 
-# 標準入力が curl パイプのときは /dev/tty から質問を読む。TTY がなければ非対話にする。
+# 標準入力が curl パイプのときは fd 3 で /dev/tty から質問を読む (シェル全体の stdin は差し替えない)。
+# TTY がなければ非対話にする。
+TTY_FD=0
 setup_stdin() {
+  TTY_FD=0
   if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
     INTERACTIVE=0
     return
@@ -195,10 +198,11 @@ setup_stdin() {
     INTERACTIVE=1
     return
   fi
-  if [[ -r /dev/tty && -w /dev/tty ]]; then
-    exec < /dev/tty
+  if [[ -r /dev/tty && -w /dev/tty ]] && exec 3</dev/tty 2>/dev/null; then
+    TTY_FD=3
     INTERACTIVE=1
   else
+    TTY_FD=0
     INTERACTIVE=0
     NON_INTERACTIVE=1
   fi
@@ -232,9 +236,9 @@ ask() {  # ask "表示文" "既定値" -> 答えを標準出力へ
     return 0
   fi
   if [[ -n "$def" ]]; then
-    read -r -p "$prompt [$def]: " reply || reply=""
+    read -r -u "${TTY_FD:-0}" -p "$prompt [$def]: " reply || reply=""
   else
-    read -r -p "$prompt: " reply || reply=""
+    read -r -u "${TTY_FD:-0}" -p "$prompt: " reply || reply=""
   fi
   if [[ -z "$reply" ]]; then
     reply="$def"
@@ -249,10 +253,10 @@ confirm() {  # confirm "表示文" y|n
     return
   fi
   if [[ "$def" == "y" ]]; then
-    read -r -p "$prompt [Y/n]: " reply || reply=""
+    read -r -u "${TTY_FD:-0}" -p "$prompt [Y/n]: " reply || reply=""
     reply="${reply:-y}"
   else
-    read -r -p "$prompt [y/N]: " reply || reply=""
+    read -r -u "${TTY_FD:-0}" -p "$prompt [y/N]: " reply || reply=""
     reply="${reply:-n}"
   fi
   case "$reply" in
@@ -268,9 +272,9 @@ ask_secret() {  # ask_secret "表示文" 既定値(環境変数) -> 標準出力
     return 0
   fi
   if [[ -n "$def" ]]; then
-    read -r -s -p "$prompt [入力すると置き換え / 空欄なら既存を保持]: " reply || reply=""
+    read -r -u "${TTY_FD:-0}" -s -p "$prompt [入力すると置き換え / 空欄なら既存を保持]: " reply || reply=""
   else
-    read -r -s -p "$prompt [空欄なら設定しない]: " reply || reply=""
+    read -r -u "${TTY_FD:-0}" -s -p "$prompt [空欄なら設定しない]: " reply || reply=""
   fi
   printf '\n' >&2
   if [[ -z "$reply" ]]; then
@@ -298,7 +302,7 @@ valid_data_dir() {
   local d="$1"
   [[ "$d" == /* ]] || return 1
   [[ "$d" != "/" ]] || return 1
-  [[ "$d" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+  [[ "$d" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 0
   return 0
 }
 
@@ -944,9 +948,13 @@ do_update() {
 
   for name in mcphub hubctl; do
     install -m 755 "$TMP_ROOT/$name" "$BIN_DIR/.$name.new"
-    mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name"
+    mv -f "$TMP_ROOT/.$name.new" "$BIN_DIR/$name" 2>/dev/null || mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name"
     ok "$BIN_DIR/$name を入れ替えました"
   done
+
+  if systemd_available; then
+    write_unit
+  fi
 
   if start_service; then
     write_version_marker "$VERSION"
@@ -1157,12 +1165,16 @@ run_menu() {
     echo "    sudo -u $SERVICE_USER mcphub -config $CONF_FILE recover"
     echo "      ※注意: recover は全クライアント・全端末・全セッションを無効化し登録コードを再発行します"
     local choice=""
-    if ! read -r -p "番号 [0-5] (q で終了): " choice; then
+    if ! read -r -u "${TTY_FD:-0}" -p "番号 [0-5] (q で終了): " choice; then
       echo
       return 0
     fi
     # 空白と CR (Windows の CRLF など) を取り除き、大文字小文字をそろえる
     choice="${choice//[[:space:]]/}"
+    # 全角数字・英字 (IME 入力) を半角に寄せる
+    choice="${choice//０/0}"
+    choice="${choice//ｑ/q}"
+    choice="${choice//Ｑ/Q}"
     echo
     case "${choice,,}" in
       1)
@@ -1221,9 +1233,11 @@ resolve_mode() {
 
 main() {
   parse_args "$@"
-  need_root
   setup_stdin
   resolve_mode
+  if [[ "$MODE" != "status" ]]; then
+    need_root
+  fi
   case "$MODE" in
     menu)      run_menu ;;
     install)   do_install ;;
