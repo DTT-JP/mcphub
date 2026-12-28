@@ -74,6 +74,9 @@ func (h *Hub) idempotent(r *http.Request, s *session, fn handler) (int, any, *ap
 	if e != nil {
 		return status, v, e
 	}
+	if _, ok := v.(*liveFrame); ok {
+		return status, v, nil
+	}
 	out, err := json.Marshal(v)
 	if err != nil {
 		return 0, nil, errInternal
