@@ -158,11 +158,12 @@ func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args 
 	}
 	if !quiet {
 		cmd, ps, _ := describeJobPayload(kind, string(body))
-		auditDetail := ps
-		if cmd != "" {
-			auditDetail = cmd
+		metaSummary := redactPayloadSummary(ps)
+		if cmd != "" && metaSummary == "" {
+			metaSummary = jobKindLabel(kind)
 		}
-		h.audit(s.ID, "job."+kind, id, true, excerptText(oneLine(auditDetail), 200))
+		// 監査・activity には秘密を含みうる生のコマンド文字列や入力文字を残さない (SECURITY_AUDIT.md)。
+		h.audit(s.ID, "job."+kind, id, true, excerptText(oneLine(metaSummary), 200))
 		switch kind {
 		case "command":
 			isAdmin := false
@@ -172,14 +173,14 @@ func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args 
 				}
 			}
 			actSummary := summary
-			if cmd != "" {
-				actSummary = summary + ": " + oneLine(cmd)
+			if metaSummary != "" {
+				actSummary = metaSummary
 			}
 			h.recordActivity("cmd", s.ID, device, excerptText(actSummary, 100), "job", id, isAdmin, map[bool]string{true: "admin_command", false: ""}[isAdmin])
 		case "input", "window_state":
 			actSummary := summary
-			if ps != "" {
-				actSummary = summary + " — " + oneLine(ps)
+			if metaSummary != "" {
+				actSummary = summary + " — " + oneLine(metaSummary)
 			}
 			h.recordActivity("input", s.ID, device, excerptText(actSummary, 100), "job", id, false, "")
 		}

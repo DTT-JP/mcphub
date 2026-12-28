@@ -5,6 +5,7 @@ package hub
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -710,8 +711,8 @@ func buildJobDetailJSON(kind, rawArgs, windowTitle, app string) string {
 	args := parseJobArgs(rawArgs)
 	d := jobDetail{
 		Command:        cmd,
-		PayloadSummary: ps,
-		ActionDetail:   detail,
+		PayloadSummary: redactPayloadSummary(ps),
+		ActionDetail:   redactDetailValue(detail),
 		Cwd:            jsonStr(args, "cwd"),
 		WindowID:       jsonStr(args, "window_id"),
 		WindowTitle:    strings.TrimSpace(windowTitle),
@@ -725,6 +726,46 @@ func buildJobDetailJSON(kind, rawArgs, windowTitle, app string) string {
 		return ""
 	}
 	return string(b)
+}
+
+var quotedTextPattern = regexp.MustCompile(`text="(?:\\.|[^"\\])*"`)
+
+// redactPayloadSummary は表示用要約に含まれる入力文字 (text="...") を伏せる。
+// 入力文字やクリップボード本文を jobs.detail・監査・activity に残さない (SECURITY_AUDIT.md)。
+func redactPayloadSummary(summary string) string {
+	if summary == "" || !strings.Contains(summary, "text=") {
+		return summary
+	}
+	return quotedTextPattern.ReplaceAllString(summary, `text="[省略]"`)
+}
+
+// redactDetailValue は表示用メタのうち、本文・入力文字に当たる値を伏せる。
+// command 文字列はジョブ詳細 (jobs.detail) のために残すが、text は文字数だけにする。
+func redactDetailValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if k == "text" {
+				if s, ok := val.(string); ok {
+					out[k] = fmt.Sprintf("(%d文字・省略)", utf8.RuneCountInString(s))
+				} else {
+					out[k] = "[省略]"
+				}
+				continue
+			}
+			out[k] = redactDetailValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = redactDetailValue(val)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func describeJobPayloadDetail(kind, rawArgs, rawDetail string) (command, payloadSummary string, actionDetail any) {

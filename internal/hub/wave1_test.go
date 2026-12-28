@@ -255,15 +255,80 @@ func TestJobCommandDetailPersistsAfterDispatch(t *testing.T) {
 	if err := e.h.db.QueryRow(`SELECT summary FROM activity WHERE ref_type='job' AND ref_id=?`, jobID).Scan(&actSummary); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(actSummary, "echo hello-wave1") {
-		t.Fatalf("activity summary = %q, want command included", actSummary)
+	if !strings.Contains(actSummary, "コマンド実行") {
+		t.Fatalf("activity summary = %q, want command metadata", actSummary)
+	}
+	if strings.Contains(actSummary, "echo hello-wave1") {
+		t.Fatalf("activity summary leaked raw command: %q", actSummary)
 	}
 	var auditDetail string
 	if err := e.h.db.QueryRow(`SELECT detail FROM audit WHERE action='job.command' AND target=?`, jobID).Scan(&auditDetail); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(auditDetail, "echo hello-wave1") {
-		t.Fatalf("audit detail = %q, want command included", auditDetail)
+	if !strings.Contains(auditDetail, "コマンド実行") {
+		t.Fatalf("audit detail = %q, want command metadata", auditDetail)
+	}
+	if strings.Contains(auditDetail, "echo hello-wave1") {
+		t.Fatalf("audit detail leaked raw command: %q", auditDetail)
+	}
+}
+
+func TestJobDetailRedactsSensitiveText(t *testing.T) {
+	e := newEnv(t)
+	d := e.newPC()
+	s := &session{Principal: Principal{ID: adminID(e), Name: "owner", Kind: "admin"}, Type: "session"}
+	e.reauth()
+
+	// clipboard_set: クリップボード本文が jobs.detail に残らない
+	clipSecret := "clipboard-secret-value-123"
+	clipID, state, _, ae := e.h.submit(s, d.id, "clipboard_set", "クリップボード設定",
+		map[string]any{"text": clipSecret}, 30, Access{Permission: "input.control", DeviceID: d.id})
+	if ae != nil || state != "queued" {
+		t.Fatalf("clipboard submit = (%q, %q, %v)", clipID, state, ae)
+	}
+	if jobs, _ := e.h.dispatch(d.id); len(jobs) != 1 {
+		t.Fatalf("clipboard dispatch = %v", jobs)
+	}
+	got := e.want(200, "GET", "/api/admin/jobs/"+clipID, e.admin, "")
+	if ad, _ := got["action_detail"].(map[string]any); ad == nil {
+		t.Fatalf("clipboard action_detail missing: %v", got["action_detail"])
+	} else if txt, _ := ad["text"].(string); strings.Contains(txt, clipSecret) {
+		t.Fatalf("clipboard action_detail leaked text: %v", ad)
+	}
+	var rawDetail string
+	if err := e.h.db.QueryRow(`SELECT detail FROM jobs WHERE id=?`, clipID).Scan(&rawDetail); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rawDetail, clipSecret) {
+		t.Fatalf("jobs.detail leaked clipboard text: %s", rawDetail)
+	}
+
+	// input type_text: 入力文字も jobs.detail / activity に残らない
+	typeSecret := "typed-secret-456"
+	typeID, _, _, ae := e.h.submit(s, d.id, "input", "画面入力",
+		map[string]any{"window_id": "101", "action": "type_text", "text": typeSecret}, 30, Access{Permission: "input.control", DeviceID: d.id})
+	if ae != nil {
+		t.Fatalf("input submit = %v", ae)
+	}
+	if jobs, _ := e.h.dispatch(d.id); len(jobs) != 1 {
+		t.Fatalf("input dispatch = %v", jobs)
+	}
+	got2 := e.want(200, "GET", "/api/admin/jobs/"+typeID, e.admin, "")
+	if ps, _ := got2["payload_summary"].(string); strings.Contains(ps, typeSecret) || !strings.Contains(ps, "[省略]") {
+		t.Fatalf("input payload_summary = %q", ps)
+	}
+	if err := e.h.db.QueryRow(`SELECT detail FROM jobs WHERE id=?`, typeID).Scan(&rawDetail); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rawDetail, typeSecret) {
+		t.Fatalf("jobs.detail leaked typed text: %s", rawDetail)
+	}
+	var actSummary string
+	if err := e.h.db.QueryRow(`SELECT summary FROM activity WHERE ref_type='job' AND ref_id=?`, typeID).Scan(&actSummary); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(actSummary, typeSecret) {
+		t.Fatalf("activity leaked typed text: %q", actSummary)
 	}
 }
 
