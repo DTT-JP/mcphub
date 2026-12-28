@@ -49,7 +49,7 @@ jobs:
           shellcheck -s bash scripts/*.sh
           echo "shellcheck OK: scripts/*.sh"
 
-      - name: hub.sh tests (menu input / bootstrap error handling)
+      - name: hub.sh / lifecycle script tests
         run: bash scripts/hub_test.sh
 
   build:
@@ -226,9 +226,12 @@ jobs:
           cp scripts/hub-install.sh release/hub-install.sh
           cp scripts/hub-uninstall.sh release/hub-uninstall.sh
           cp scripts/hub-update.sh release/hub-update.sh
+          cp scripts/install.sh release/install.sh
+          cp scripts/update.sh release/update.sh
+          cp scripts/remove.sh release/remove.sh
           cp deploy/windows/update.ps1 release/update.ps1
-          chmod +x release/hub.sh release/hub-install.sh release/hub-uninstall.sh release/hub-update.sh
-          (cd release && sha256sum mcphub hubctl hubctl.exe mcphub-agent.exe mcphub-agent-setup.exe hub.sh hub-install.sh hub-uninstall.sh hub-update.sh update.ps1 > SHA256SUMS.txt)
+          chmod +x release/hub.sh release/hub-install.sh release/hub-uninstall.sh release/hub-update.sh release/install.sh release/update.sh release/remove.sh
+          (cd release && sha256sum mcphub hubctl hubctl.exe mcphub-agent.exe mcphub-agent-setup.exe hub.sh hub-install.sh hub-uninstall.sh hub-update.sh install.sh update.sh remove.sh update.ps1 > SHA256SUMS.txt)
           (cd release && sha256sum -c SHA256SUMS.txt)
           ls -l release
           cat release/SHA256SUMS.txt
@@ -255,6 +258,9 @@ jobs:
             release/hub-install.sh
             release/hub-uninstall.sh
             release/hub-update.sh
+            release/install.sh
+            release/update.sh
+            release/remove.sh
             release/update.ps1
             release/SHA256SUMS.txt
             release/*.sig

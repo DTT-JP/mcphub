@@ -10,34 +10,30 @@ Release に一式を添付しています → https://github.com/DTT-JP/mcphub/r
 
 ### ① Hub (サーバー / Ubuntu などの VPS)
 
-ドメインを Cloudflare Tunnel で `http://127.0.0.1:8080` に向けてから、サーバーで **1行** 実行します。
+ドメインを Cloudflare Tunnel で `http://127.0.0.1:8080` に向けてから、サーバーで **root** として実行します。ふだんは単体スクリプト (`install.sh` / `update.sh` / `remove.sh`) を使います。
+
+```bash
+# 新規インストール (未導入のときだけ)
+curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/install.sh | sudo bash
+# 更新
+curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/update.sh | sudo bash
+# 削除 (設定とデータも消すなら --purge)
+curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/remove.sh | sudo bash
+```
+
+- 未導入なら `install.sh`、導入済みなら `update.sh` / `remove.sh`。導入済みで `install.sh` を実行しても**何も書き換えず**「MCP Hub はもう入っています。更新は `sudo bash update.sh`、削除は `sudo bash remove.sh` です。」と案内して終わります (`--force` のときだけ上書き)。
+- 未導入で `update.sh` は「まだ入っていません。導入は `sudo bash install.sh` です。」で exit 1、`remove.sh` は同じ案内で exit 0 (何も変更しません)。
+- 未導入のときは、公開URL (`https://...`) などを聞かれるので答えるだけ。バイナリの取得と **SHA-256 検証**、`/etc/mcphub/hub.toml` と `/etc/mcphub/env` の作成、`mcphub` ユーザーと systemd の登録、起動まで自動です。
+- 更新は両バイナリの取得 → SHA-256 検証 → バックアップ → 置換 → ユニット再生成 → 再起動 → 起動確認 (失敗時は自動で元に戻す) → VERSION 更新。`--check` で確認だけ、`--version v0.1.3` (または `0.1.3`) で版指定、`--force` で同じ版の入れ直し。
+- 削除はサービス停止・無効化、ユニットとバイナリを削除。既定では設定とデータを残し (消すか確認)、`--purge` ですべて削除します。
+- インストール完了メッセージに、**英数字 8 文字コード**での端末登録手順を表示します: 端末の WebUI で「登録」を押すか `hubctl pair <URL> <名前>` を実行してコードを表示 → サーバーで `sudo -u mcphub mcphub -config /etc/mcphub/hub.toml pair XXXX-XXXX`。
+- 壊れたときの緊急修復は `hub.sh` のレスキューメニューです (`1` 状態診断 / `2` サービス再起動 / `3` バイナリ再配置 / `4` 権限・所有者の修復 / `5` 設定の作り直し / `6` systemd ユニット再生成 / `7` インストール / `8` 最新へ更新 / `9` アンインストール / `0`・`q` で終了):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh | sudo bash
 ```
 
-- **この1本だけ**覚えれば OK。未導入ならインストール、**導入済みなら自動でメニュー**［更新・設定・状態・登録コード・削除］が出ます！
-  （すでに導入済みのときに間違えて `install` を付けても、設定やデータは上書きしません。上書き再インストールは `install --force`）
-- 未導入のときは、公開URL (`https://...`) などを聞かれるので答えるだけ。バイナリの取得と **SHA-256 検証**、
-  `/etc/mcphub/hub.toml` と `/etc/mcphub/env` の作成、`mcphub` ユーザーと systemd の登録、起動まで自動です。
-- 導入済みのときのメニュー: `1` 最新版へアップデート（バックアップ＋自動ロールバック付き）/ `2` 設定を変更 /
-  `3` 状態・設定を確認（キーは非表示）/ `4` クライアント登録コードを発行 / `5` アンインストール / `0` 終了。
-- 最後に表示される **登録コード** を使って、自分のPCで次を実行します(初回だけPINを2回聞かれます):
-  `hubctl register https://hub.example.com <登録コード> my-pc`
-- メニューを出さず直接コマンドを指定するとき (同じ1行の末尾に付けるだけ):
-
-  | やりたいこと | コマンド |
-  |---|---|
-  | 更新 (最新リリースへ。バックアップ＋起動しなければ自動で元に戻す) | `curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh \| sudo bash -s -- update` |
-  | 設定変更 (URL・待受・データ置き場・Geminiキー) | `… \| sudo bash -s -- configure` |
-  | 状態表示 | `… \| sudo bash -s -- status` |
-  | 登録コードの再発行 | `… \| sudo bash -s -- bootstrap` |
-  | アンインストール (設定とデータは残す) | `… \| sudo bash -s -- uninstall` |
-  | 設定とデータも全部消す | `… \| sudo bash -s -- uninstall --purge` |
-
-  `update --check` で確認だけ、`update --version v0.1.3` で版指定、`update --force` で同じ版の入れ直し。
-  設定 (`/etc/mcphub/hub.toml`, `/etc/mcphub/env`) とデータ (`/var/lib/mcphub`) は更新では触りません。
-- 旧スクリプト (`hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh`) は互換用ラッパーとして残しています（中身は `hub.sh` へ取り次ぐだけ）。
+- 旧スクリプト (`hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh`) は新しいスクリプトへ取り次ぐ互換用ラッパーとして残しています。
 
 ### ② Windows エージェント (PC)
 
@@ -86,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/hub.sh |
 | `cmd/mcphub-agent` | Windows エージェントのソース |
 | `internal/hub` | Hub の処理(認証・権限・呼び出し・メール・共有ファイル・MCP・OAuth 等) |
 | `deploy/` | systemd ユニット、Windows のインストーラー(`deploy/windows/`: Inno Setup の `.iss`・`install.ps1`・`uninstall.ps1`・`pair.ps1`・`update.ps1`) |
-| `scripts/` | Hub の管理ツール `hub.sh`（インストール・更新・設定・状態・登録コード・アンインストールの全部入り）＋ 旧 `hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh`（互換用ラッパー） |
+| `scripts/` | 単体ライフサイクルスクリプト `install.sh` / `update.sh` / `remove.sh` ＋ 緊急修復・レスキューメニューの `hub.sh`（install/update/remove/configure/status の共通関数もここ）＋ 旧 `hub-install.sh` / `hub-update.sh` / `hub-uninstall.sh`（互換用ラッパー） |
 | `dist/` | **ビルド済みバイナリ**と `SHA256SUMS.txt` |
 
 `dist/` の中身:

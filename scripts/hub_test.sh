@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# hub.sh のメニュー入力 (空白・CR・q 終了) と bootstrap エラー処理のテスト。
+# hub.sh（緊急修復・レスキューメニュー／共通関数）と install.sh / update.sh / remove.sh のテスト。
 #   bash scripts/hub_test.sh
 # run_as_service_user などは hub.sh 内から間接的に呼ばれるため、未使用警告を止める。
 # shellcheck disable=SC1091,SC2317,SC2329
@@ -24,130 +24,171 @@ check() { # check <説明> <合否 (0=成功)>
 contains() { [[ "$1" == *"$2"* ]]; }
 not_contains() { [[ "$1" != *"$2"* ]]; }
 
-# ---- run_menu のテスト用スタブ ----
-# shellcheck disable=SC2034 # hub.sh の関数が読む変数
-NON_INTERACTIVE=0
-# shellcheck disable=SC2034
-INTERACTIVE=1
-show_overview() { :; }
-is_installed() { return 0; }
-do_status() { echo "STATUS_CALLED"; }
-do_update() { echo "UPDATE_CALLED"; }
-do_configure() { echo "CONFIGURE_CALLED"; }
-do_uninstall() { echo "UNINSTALL_CALLED"; }
+# ---- インストール状態はテストで切り替える (INSTALLED=1 で導入済み) ----
+INSTALLED=1
+is_installed() { [[ "$INSTALLED" -eq 1 ]]; }
 
-# 0 / 空白付き 0 / CR 付き 0 / q / Q / exit / quit のどれでも終了する
-for input in '0' ' 0 ' $' 0\r' 'q' 'Q' '  q  ' $'q\r' 'exit' 'EXIT' 'quit'; do
-  out=$(printf '%s\n' "$input" | run_menu 2>&1)
+# ---- run_menu のテスト用スタブ (サブシェルの中でだけ使う) ----
+stub_menu_actions() {
+  show_overview() { :; }
+  do_diagnose() { echo "DIAGNOSE_CALLED"; }
+  do_restart_service() { echo "RESTART_CALLED"; }
+  do_redeploy_binaries() { echo "REDEPLOY_CALLED"; }
+  do_fix_permissions() { echo "FIXPERM_CALLED"; }
+  do_configure() { echo "CONFIGURE_CALLED"; }
+  do_regen_unit() { echo "REGEN_CALLED"; }
+  do_install() { echo "INSTALL_CALLED"; }
+  do_update() { echo "UPDATE_CALLED"; }
+  do_uninstall() { echo "UNINSTALL_CALLED"; }
+}
+
+menu_run() { # menu_run <標準入力に流す文字列>
+  local input="$1"
+  ( stub_menu_actions; NON_INTERACTIVE=0; INTERACTIVE=1; printf '%s' "$input" | run_menu ) 2>&1
+}
+
+# 0 / 空白付き 0 / CR 付き 0 / q / Q / exit / quit / 全角 ０ / ｑ / Ｑ のどれでも終了する
+for input in $'0\n' $' 0 \n' $' 0\r\n' $'q\n' $'Q\n' $'  q  \n' $'q\r\n' $'exit\n' $'EXIT\n' $'quit\n' $'０\n' $'ｑ\n' $'Ｑ\n'; do
+  out=$(menu_run "$input")
   rc=$?
   check "run_menu は ${input@Q} で終了する (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
   check "run_menu ${input@Q} で「何もせずに終了」" "$(contains "$out" '何もせずに終了します' && echo 0 || echo 1)"
-  check "run_menu ${input@Q} で update/configure/uninstall を呼ばない" \
-    "$(not_contains "$out" 'UPDATE_CALLED' && not_contains "$out" 'CONFIGURE_CALLED' && not_contains "$out" 'UNINSTALL_CALLED' && echo 0 || echo 1)"
+  check "run_menu ${input@Q} でどの操作も呼ばない" "$(not_contains "$out" '_CALLED' && echo 0 || echo 1)"
 done
 
 # 入力が尽きた (EOF) ら終了する
-out=$(run_menu < /dev/null 2>&1)
+out=$(menu_run '')
 rc=$?
 check "run_menu は EOF で終了する (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
 
-# 知らない番号は注意を出してメニューに戻り、次の 3 で status を呼び 0 で終了
-out=$(printf '9\n3\n0\n' | run_menu 2>&1)
-check "run_menu は 9 で注意を出す" "$(contains "$out" '注意' && echo 0 || echo 1)"
-status_calls=$(printf '%s\n' "$out" | grep -c 'STATUS_CALLED')
-check "run_menu は 9 のあと 3 → status を 1 回呼ぶ ($status_calls)" "$([[ $status_calls -eq 1 ]] && echo 0 || echo 1)"
-check "run_menu は status のあと 0 で終了する" "$(contains "$out" '何もせずに終了します' && echo 0 || echo 1)"
+# 知らない番号は注意を出してメニューに戻り、次の 1 で状態診断を呼び 0 で終了
+out=$(menu_run $'99\n1\n0\n')
+check "run_menu は 99 で注意を出す" "$(contains "$out" '注意' && echo 0 || echo 1)"
+diag_calls=$(printf '%s\n' "$out" | grep -c 'DIAGNOSE_CALLED')
+check "run_menu は 99 のあと 1 → 状態診断を 1 回呼ぶ ($diag_calls)" "$([[ $diag_calls -eq 1 ]] && echo 0 || echo 1)"
+check "run_menu は状態診断のあと 0 で終了する" "$(contains "$out" '何もせずに終了します' && echo 0 || echo 1)"
+
+# メニュー 1〜9 の割り当て (1 状態診断 / 2 再起動 / 3 バイナリ再配置 / 4 権限修復 /
+#   5 設定 / 6 ユニット再生成 / 7 インストール / 8 更新 / 9 アンインストール)
+for pair in '1:DIAGNOSE_CALLED' '2:RESTART_CALLED' '3:REDEPLOY_CALLED' '4:FIXPERM_CALLED' \
+            '5:CONFIGURE_CALLED' '6:REGEN_CALLED' '7:INSTALL_CALLED' '8:UPDATE_CALLED' '9:UNINSTALL_CALLED'; do
+  num="${pair%%:*}"
+  mark="${pair#*:}"
+  out=$(menu_run "${num}"$'\n0\n')
+  calls=$(printf '%s\n' "$out" | grep -c "$mark")
+  check "run_menu の ${num} は ${mark} を 1 回呼ぶ ($calls)" "$([[ $calls -eq 1 ]] && echo 0 || echo 1)"
+done
 
 # 非対話モードでは何も読まずに終了
-NON_INTERACTIVE=1
-out=$(printf '3\n' | run_menu 2>&1)
-check "run_menu は非対話モードで status を呼ばない" "$(not_contains "$out" 'STATUS_CALLED' && echo 0 || echo 1)"
-# shellcheck disable=SC2034 # hub.sh の run_menu が読む
-NON_INTERACTIVE=0
+# shellcheck disable=SC2034 # NON_INTERACTIVE / INTERACTIVE は run_menu が読む
+out=$( ( stub_menu_actions; NON_INTERACTIVE=1; INTERACTIVE=0; printf '1\n' | run_menu ) 2>&1 )
+check "run_menu は非対話モードで操作を呼ばない" "$(not_contains "$out" '_CALLED' && echo 0 || echo 1)"
 
-# ---- do_bootstrap のテスト ----
-# 1) 失敗 (終了コード 1) + 時刻付きログ行 → コードとして表示しない
-# shellcheck disable=SC2317,SC2329 # hub.sh 内から間接的に呼ばれる
-run_as_service_user() {
-  echo '2026/12/26 09:06:58 クライアントは登録済みです(全部なくした場合は mcphub recover)'
-  return 1
-}
-out=$(do_bootstrap 'https://hub.example.com' 2>&1)
+# ---- 誤操作ガード (install.sh / update.sh / remove.sh と共通の関数) ----
+# do_install: 導入済みなら --force なしで何も書き換えず exit 1
+# shellcheck disable=SC2034 # FORCE は do_install が読む
+out=$( ( INSTALLED=1; FORCE=0; do_install ) 2>&1 )
 rc=$?
-check "do_bootstrap は失敗で rc=1" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
-check "do_bootstrap は時刻付きログ行を登録コードとして出さない" \
-  "$(not_contains "$out" '登録コード: 2026/12/26' && not_contains "$out" '10分間有効' && echo 0 || echo 1)"
-check "do_bootstrap は初回専用と説明する" "$(contains "$out" '初回専用' && echo 0 || echo 1)"
-check "do_bootstrap は 2台目以降の手順 (hubctl approve) を出す" "$(contains "$out" 'hubctl approve' && echo 0 || echo 1)"
-check "do_bootstrap は recover を案内する" "$(contains "$out" 'recover' && echo 0 || echo 1)"
+check "do_install は導入済みで rc=1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+check "do_install は導入済みで update.sh / remove.sh を案内する" \
+  "$(contains "$out" "MCP Hub はもう入っています。更新は \`sudo bash update.sh\`、削除は \`sudo bash remove.sh\` です。" && echo 0 || echo 1)"
+check "do_install は導入済みでセットアップを始めない" "$(not_contains "$out" 'セットアップ' && echo 0 || echo 1)"
 
-# 2) 終了コード 0 でも時刻付きログ行だけならコードとみなさない
-# shellcheck disable=SC2317,SC2329 # hub.sh 内から間接的に呼ばれる
-run_as_service_user() {
-  echo '2026/12/26 09:06:58 something odd'
-  return 0
-}
-out=$(do_bootstrap 'https://hub.example.com' 2>&1)
+# do_update: 未導入なら install.sh を案内して exit 1
+out=$( ( INSTALLED=0; do_update ) 2>&1 )
 rc=$?
-check "do_bootstrap はログ行をコードとみなさない (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
-check "do_bootstrap はその場合も登録コードを出さない" "$(not_contains "$out" '10分間有効' && echo 0 || echo 1)"
+check "do_update は未導入で rc=1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+check "do_update は未導入で install.sh を案内する" \
+  "$(contains "$out" "まだ入っていません。導入は \`sudo bash install.sh\` です。" && echo 0 || echo 1)"
 
-# 3) 失敗で出力なし
-# shellcheck disable=SC2317,SC2329 # hub.sh 内から間接的に呼ばれる
-run_as_service_user() { return 1; }
-out=$(do_bootstrap 'https://hub.example.com' 2>&1)
+# do_uninstall (remove.sh): 未導入なら install.sh を案内して exit 0 (何も変更しない)
+out=$( ( INSTALLED=0; do_uninstall ) 2>&1 )
 rc=$?
-check "do_bootstrap は出力なしの失敗で rc=1" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
-check "do_bootstrap は出力なしでも説明を出す" "$(contains "$out" '初回専用' && echo 0 || echo 1)"
+check "do_uninstall は未導入で rc=0 (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
+check "do_uninstall は未導入で install.sh を案内する" \
+  "$(contains "$out" "まだ入っていません。導入は \`sudo bash install.sh\` です。" && echo 0 || echo 1)"
 
-# 4) 正しいコード (base64url 1 行) なら成功して登録コードを表示
-# shellcheck disable=SC2317,SC2329 # hub.sh 内から間接的に呼ばれる
-run_as_service_user() {
-  echo 'AbCd1234_-XyZaBcD'
-  return 0
-}
-out=$(do_bootstrap 'https://hub.example.com' 2>&1)
+# ---- --version の v 補完 ----
+# shellcheck disable=SC2034 # CHECK_ONLY / PURGE は parse_args が読む
+out=$( ( MODE=""; VERSION="latest"; CHECK_ONLY=0; PURGE=0; parse_args --version 0.2.1; printf '%s|%s' "$VERSION" "$(release_base)" ) 2>&1 )
+check "parse_args は --version 0.2.1 に v を補って URL を作る" \
+  "$(contains "$out" 'v0.2.1|https://github.com/DTT-JP/mcphub/releases/download/v0.2.1' && echo 0 || echo 1)"
+check "normalize_version 0.2.1 -> v0.2.1" "$([[ "$(normalize_version 0.2.1)" == 'v0.2.1' ]] && echo 0 || echo 1)"
+check "normalize_version v0.2.1 -> v0.2.1" "$([[ "$(normalize_version v0.2.1)" == 'v0.2.1' ]] && echo 0 || echo 1)"
+check "normalize_version latest -> latest" "$([[ "$(normalize_version latest)" == 'latest' ]] && echo 0 || echo 1)"
+
+# ---- コマンドの別名 (remove -> uninstall / upgrade -> update) ----
+out=$( ( MODE=""; VERSION="latest"; parse_args remove; printf '%s' "$MODE" ) 2>&1 )
+check "parse_args は remove を uninstall として受ける" "$([[ "$out" == 'uninstall' ]] && echo 0 || echo 1)"
+out=$( ( MODE=""; VERSION="latest"; parse_args upgrade; printf '%s' "$MODE" ) 2>&1 )
+check "parse_args は upgrade を update として受ける" "$([[ "$out" == 'update' ]] && echo 0 || echo 1)"
+
+# ---- bootstrap は廃止 ----
+out=$(bash "$HERE/hub.sh" bootstrap 2>&1)
 rc=$?
-check "do_bootstrap は正しいコードで成功 (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
-check "do_bootstrap は登録コードを表示する" "$(contains "$out" '登録コード: AbCd1234_-XyZaBcD' && echo 0 || echo 1)"
-check "do_bootstrap は有効期限と手順を表示する" \
-  "$(contains "$out" '10分間有効' && contains "$out" 'hubctl register' && echo 0 || echo 1)"
-
-# 5) 前後に空行があっても最後の非空行 (コード) を取る
-# shellcheck disable=SC2317,SC2329 # hub.sh 内から間接的に呼ばれる
-run_as_service_user() {
-  printf '\nAbCd1234_-XyZaBcD\n\n'
-  return 0
-}
-out=$(do_bootstrap 'https://hub.example.com' 2>&1)
-check "do_bootstrap は空行を除いたコードを表示する" "$(contains "$out" '登録コード: AbCd1234_-XyZaBcD' && echo 0 || echo 1)"
-
-# 6) do_bootstrap_cmd は設定ファイルが無いときエラーで止まる (die → サブシェル終了)
-# shellcheck disable=SC2034 # CONF_FILE は hub.sh の do_bootstrap_cmd が読む
-out=$( ( CONF_FILE=/nonexistent/hub.toml; do_bootstrap_cmd ) 2>&1 )
+check "hub.sh bootstrap は廃止で rc=1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+check "hub.sh bootstrap は廃止されたと伝える" "$(contains "$out" '廃止' && echo 0 || echo 1)"
+out=$(bash "$HERE/hub.sh" --bootstrap 2>&1)
 rc=$?
-check "do_bootstrap_cmd は設定ファイル無しで rc=1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
-check "do_bootstrap_cmd は設定ファイルが無いと伝える" "$(contains "$out" 'がありません' && echo 0 || echo 1)"
+check "hub.sh --bootstrap は廃止で rc=1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+out=$(bash "$HERE/hub.sh" install --no-bootstrap 2>&1)
+rc=$?
+check "hub.sh --no-bootstrap は廃止で rc=1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+
+# ---- インストール完了メッセージの登録手順 (英数字 8 文字コード) ----
+out=$(print_register_guide 'https://hub.example.com' 2>&1)
+check "登録案内に端末側の手順 (hubctl pair) がある" \
+  "$(contains "$out" 'hubctl pair https://hub.example.com' && echo 0 || echo 1)"
+check "登録案内にサーバー側の承認 (mcphub pair) がある" \
+  "$(contains "$out" 'mcphub -config' && contains "$out" 'pair XXXX-XXXX' && echo 0 || echo 1)"
+check "登録案内が英数字 8 文字コードだと伝える" "$(contains "$out" '英数字 8 文字' && echo 0 || echo 1)"
+
+# ---- バックアップの選択 (バイナリ再配置で使う) ----
+tmpd=$(mktemp -d)
+mkdir -p "$tmpd/20261228-100000" "$tmpd/20261229-090000"
+saved_backup_root="$BACKUP_ROOT"
+BACKUP_ROOT="$tmpd"
+got=$(latest_backup_dir)
+rc=$?
+BACKUP_ROOT="$saved_backup_root"
+check "latest_backup_dir はいちばん新しいバックアップを返す (rc=$rc)" \
+  "$([[ $rc -eq 0 && "$got" == "$tmpd/20261229-090000" ]] && echo 0 || echo 1)"
+rm -rf "$tmpd"
+BACKUP_ROOT="/nonexistent/mcphub-backups"
+got=$(latest_backup_dir)
+rc=$?
+BACKUP_ROOT="$saved_backup_root"
+check "latest_backup_dir はバックアップが無ければ失敗 (rc=$rc)" "$([[ $rc -ne 0 ]] && echo 0 || echo 1)"
 
 # ---- 直接実行 / 標準入力からの実行 (curl ... | bash) では main が動く ----
 out=$(bash "$HERE/hub.sh" --help 2>&1)
 rc=$?
-check "hub.sh --help は直接実行で usage を出す (rc=$rc)" "$([[ $rc -eq 0 ]] && contains "$out" 'MCP Hub 管理ツール' && echo 0 || echo 1)"
+check "hub.sh --help は直接実行で usage を出す (rc=$rc)" "$([[ $rc -eq 0 ]] && contains "$out" 'MCP Hub' && echo 0 || echo 1)"
+check "usage に bootstrap コマンドを載せていない" "$(not_contains "$out" 'bootstrap' && echo 0 || echo 1)"
 out=$(bash -s -- --help < "$HERE/hub.sh" 2>&1)
 rc=$?
-check "curl | bash 相当 (標準入力) でも usage を出す (rc=$rc)" "$([[ $rc -eq 0 ]] && contains "$out" 'MCP Hub 管理ツール' && echo 0 || echo 1)"
+check "curl | bash 相当 (標準入力) でも usage を出す (rc=$rc)" "$([[ $rc -eq 0 ]] && contains "$out" 'MCP Hub' && echo 0 || echo 1)"
 
-# ---- 全角 ０ / ｑ / Ｑ でも run_menu が終了する (#15) ----
-for input in '０' 'ｑ' 'Ｑ'; do
-  out=$(printf '%s\n' "$input" | run_menu 2>&1)
+# ---- install.sh / update.sh / remove.sh は hub.sh の各コマンドへ取り次ぐ ----
+for s in install update remove; do
+  out=$(bash "$HERE/$s.sh" --help 2>&1)
   rc=$?
-  check "run_menu は全角 ${input} で終了する (rc=$rc)" "$([[ $rc -eq 0 ]] && contains "$out" '何もせずに終了します' && echo 0 || echo 1)"
+  check "$s.sh --help は usage を出して rc=0 (rc=$rc)" \
+    "$([[ $rc -eq 0 ]] && contains "$out" 'MCP Hub' && echo 0 || echo 1)"
 done
 
-# ---- 非 root でも hub.sh status が動く (#16) ----
+# ---- 旧ラッパーは新しいスクリプトへ取り次ぐ ----
+for pair in 'hub-install.sh:install.sh' 'hub-update.sh:update.sh' 'hub-uninstall.sh:remove.sh'; do
+  w="${pair%%:*}"
+  t="${pair#*:}"
+  check "$w は $t へ取り次ぐ薄いラッパー" "$(contains "$(< "$HERE/$w")" "TARGET=\"$t\"" && echo 0 || echo 1)"
+done
+
+# ---- 非 root でも hub.sh status が動く ----
 out=$(bash "$HERE/hub.sh" status 2>&1)
 rc=$?
-check "hub.sh status は非 root でも root エラーにならない (rc=$rc)" "$([[ $rc -eq 0 ]] && not_contains "$out" 'root 権限が必要です' && echo 0 || echo 1)"
+check "hub.sh status は非 root でも root エラーにならない (rc=$rc)" \
+  "$([[ $rc -eq 0 ]] && not_contains "$out" 'root 権限が必要です' && echo 0 || echo 1)"
 
 if [[ "$FAILS" -ne 0 ]]; then
   echo "FAILED: $FAILS 件" >&2
