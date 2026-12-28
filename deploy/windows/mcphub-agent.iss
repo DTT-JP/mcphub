@@ -1,4 +1,4 @@
-﻿; MCP Hub Agent インストーラー (Inno Setup 6 以降 / 64bit Windows)
+; MCP Hub Agent インストーラー (Inno Setup 6 以降 / 64bit Windows)
 ;
 ; 作られるもの: mcphub-agent-setup.exe
 ;   - 管理者権限 (UAC) で起動し、インストール先を選べる (既定: C:\Program Files\MCPHubAgent)
@@ -16,7 +16,7 @@
 ;
 ; コンパイル:
 ;   ISCC.exe deploy\windows\mcphub-agent.iss
-;   ISCC.exe /DAppVersion=0.1.1 /DBinDir=<dir> /DOutDir=<dir> deploy\windows\mcphub-agent.iss
+;   ISCC.exe /DAppVersion=0.2.1 /DBinDir=<dir> /DOutDir=<dir> deploy\windows\mcphub-agent.iss
 ;
 ; 必要なファイル (ISCC を実行するとき):
 ;   {#BinDir}\mcphub-agent.exe   … 必須
@@ -24,7 +24,7 @@
 ;   install.ps1 / uninstall.ps1 / pair.ps1 / update.ps1 … このスクリプトと同じフォルダ
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.2.1"
 #endif
 #ifndef OutDir
   #define OutDir "..\..\dist\installer"
@@ -63,6 +63,7 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
+UsePreviousTasks=yes
 
 [Languages]
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
@@ -83,7 +84,7 @@ Source: "update.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\MCP Hub Agent"; Filename: "{app}\{#MyAppExeName}"; Comment: "MCP Hub Agent"
-Name: "{group}\MCP Hub Agent を更新"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\update.ps1"""; WorkingDir: "{app}"; Comment: "MCP Hub Agent を最新リリースに更新します"
+Name: "{group}\MCP Hub Agent を更新"; Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -Command ""Start-Process -FilePath powershell.exe -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{app}\update.ps1'"""; WorkingDir: "{app}"; Comment: "MCP Hub Agent を最新リリースに更新します"
 Name: "{group}\MCP Hub Agent をアンインストール"; Filename: "{uninstallexe}"
 
 [Run]
@@ -322,6 +323,8 @@ begin
     Result := Result + ' -NoAcl';
   if not WizardIsTaskSelected('regtask') then
     Result := Result + ' -NoTask';
+  if AlreadyInstalled and (MaintenanceMode = 1) then
+    Result := Result + ' -NoStart';
 end;
 
 function ShouldPair: Boolean;

@@ -155,15 +155,15 @@ func main() {
 	lg := newFileLogger(*dir)
 	cfg, err := loadConfig(cfgPath)
 	if err != nil {
-		lg.Println("config.json がありません。先に mcphub-agent.exe -pair <URL> で登録してください")
-		cliPrint("設定がありません。先に `mcphub-agent.exe -pair https://...` で端末を登録してください。", *consoleMode)
+		lg.Println("config.json がありません。端末の登録が必要です。")
+		cliPrint("まだ端末が登録されていません。スタートメニューから「MCP Hub Agent」を起動するか、管理者権限で `mcphub-agent.exe -pair https://...` を実行して登録してください。", *consoleMode)
 		time.Sleep(3 * time.Second)
 		os.Exit(2)
 	}
 	token, err := store.load()
 	if err != nil {
-		lg.Println("端末トークンがありません。先に -pair で登録してください")
-		cliPrint("端末トークンがありません。先に `mcphub-agent.exe -pair <URL>` で端末を登録してください。", *consoleMode)
+		lg.Println("端末トークンがありません。端末の再登録が必要です。")
+		cliPrint("端末トークンがありません。スタートメニューから「MCP Hub Agent」を起動するか、管理者権限で `mcphub-agent.exe -pair <URL>` を実行して登録してください。", *consoleMode)
 		time.Sleep(3 * time.Second)
 		os.Exit(2)
 	}
