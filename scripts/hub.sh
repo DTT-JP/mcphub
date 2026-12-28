@@ -62,6 +62,7 @@ DEFAULT_DATA_DIR="/var/lib/mcphub"
 DEFAULT_GEMINI_MODEL="gemini-3.8-flash"
 
 TMP_ROOT=""
+LAST_BACKUP_DIR=""
 
 # ---------- 表示 ----------
 if [[ -t 1 ]]; then
@@ -435,6 +436,13 @@ prompt_api_key() {
 }
 
 # ---------- ダウンロード ----------
+# リリース署名 (SHA256SUMS.txt.sig) を検証する Ed25519 公開鍵 (hex)。
+# internal/selfupdate/selfupdate.go の DefaultPubKey と同じ値をここに固定で持ち、
+# ダウンロードしたファイルからは読まない。
+RELEASE_PUBKEY_HEX="5b19f10b08534ffc9c626b76e1f9984077efb5ae5e5538cca20dfd44f8594354"
+# 署名検証に使う openssl コマンド (テストで差し替えられるように変数にしている)
+OPENSSL_BIN="openssl"
+
 sha_cmd() {
   if command -v sha256sum >/dev/null 2>&1; then
     printf 'sha256sum'
@@ -443,6 +451,88 @@ sha_cmd() {
   else
     die "sha256sum も shasum も見つかりません。coreutils を入れてください。"
   fi
+}
+
+# hex テキストのファイルをバイナリに変換する (xxd が無くても bash だけで動く)
+hex_to_bin() {  # hex_to_bin <hex のファイル> <出力バイナリ>
+  local hex out="$2"
+  hex=$(tr -d '[:space:]' < "$1" 2>/dev/null || true)
+  [[ -n "$hex" && "$hex" =~ ^[0-9a-fA-F]+$ ]] || return 1
+  [[ $(( ${#hex} % 2 )) -eq 0 ]] || return 1
+  printf '%b' "$(printf '%s' "$hex" | sed 's/../\\x&/g')" > "$out" || return 1
+}
+
+# Ed25519 の検証に使える OpenSSL 3.0 以上があるか (無ければ 1)
+openssl_ed25519_available() {
+  local bin="${OPENSSL_BIN:-openssl}" line name ver major
+  command -v "$bin" >/dev/null 2>&1 || return 1
+  line=$("$bin" version 2>/dev/null | head -n 1) || return 1
+  name=${line%% *}
+  ver=${line#* }
+  ver=${ver%% *}
+  major=${ver%%.*}
+  [[ "$name" == "OpenSSL" ]] || return 1
+  [[ "$major" =~ ^[0-9]+$ && "$major" -ge 3 ]] || return 1
+  return 0
+}
+
+# verify_release_signature <対象ファイル> <署名ファイル(hex)> [公開鍵 hex]
+# Ed25519 署名 (hex テキスト 128 文字) を OpenSSL 3.0+ の pkeyutl -rawin で検証する。
+# 公開鍵は既定で RELEASE_PUBKEY_HEX (固定値) を使う。
+verify_release_signature() {
+  local file="$1" sigfile="$2" pubhex="${3:-$RELEASE_PUBKEY_HEX}"
+  local bin="${OPENSSL_BIN:-openssl}" work sigbin rc=0
+  if ! openssl_ed25519_available; then
+    err "署名の検証に必要な OpenSSL 3.0 以上が見つかりません (検証手段なし)。ダウンロードしたファイルは使わず中止します。"
+    return 1
+  fi
+  if ! command -v base64 >/dev/null 2>&1; then
+    err "署名の検証に必要な base64 コマンドが見つかりません (検証手段なし)。中止します。"
+    return 1
+  fi
+  if [[ ! -f "$file" ]]; then
+    err "署名対象のファイルがありません: $file"
+    return 1
+  fi
+  if [[ ! -f "$sigfile" ]]; then
+    err "署名ファイルがありません: ${sigfile##*/} (署名なしのため中止します)"
+    return 1
+  fi
+  if [[ ! "$pubhex" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    err "固定している署名公開鍵の形式が不正です。"
+    return 1
+  fi
+  pubhex="${pubhex,,}"
+  work=$(mktemp -d "${TMPDIR:-/tmp}/mcphub-sig.XXXXXX") || return 1
+  sigbin="$work/sig.bin"
+  if ! hex_to_bin "$sigfile" "$sigbin"; then
+    rm -rf "$work"
+    err "署名ファイル ${sigfile##*/} の形式が不正です (hex の署名ではありません)。中止します。"
+    return 1
+  fi
+  if [[ "$(wc -c < "$sigbin" | tr -d '[:space:]')" != "64" ]]; then
+    rm -rf "$work"
+    err "署名ファイル ${sigfile##*/} の長さが不正です (64 バイトの Ed25519 署名ではありません)。中止します。"
+    return 1
+  fi
+  # Ed25519 の SubjectPublicKeyInfo (DER 前置 12 バイト + 32 バイトの公開鍵) を PEM にする
+  printf '%s' "302a300506032b6570032100${pubhex}" > "$work/pubder.hex"
+  if ! hex_to_bin "$work/pubder.hex" "$work/pub.der"; then
+    rm -rf "$work"
+    err "署名公開鍵の組み立てに失敗しました。"
+    return 1
+  fi
+  {
+    printf '%s\n' '-----BEGIN PUBLIC KEY-----'
+    base64 < "$work/pub.der" | tr -d '\n'
+    printf '\n%s\n' '-----END PUBLIC KEY-----'
+  } > "$work/pub.pem"
+  if ! "$bin" pkeyutl -verify -pubin -inkey "$work/pub.pem" -rawin -in "$file" -sigfile "$sigbin" >/dev/null 2>&1; then
+    err "署名の検証に失敗しました: ${sigfile##*/} が ${file##*/} と一致しません (改ざん・破損の可能性)。中止します。"
+    rc=1
+  fi
+  rm -rf "$work"
+  return "$rc"
 }
 
 release_base() {
@@ -514,19 +604,32 @@ EOF
   exit 1
 }
 
-# リリースからバイナリと SHA256SUMS.txt を取ってきて検証する。$1 = 保存先ディレクトリ
+# リリースから SHA256SUMS.txt と署名を取ってきて署名を検証し、それからバイナリを
+# 取ってきてハッシュを照合する。$1 = 保存先ディレクトリ
 fetch_release_binaries() {
   local dest="$1" base sha name expected actual
   base=$(release_base)
   sha=$(sha_cmd)
   info "リリース $VERSION ($REPO) から取得します: $base"
   mkdir -p "$dest"
+
+  # 1) ハッシュ一覧と署名を取得し、固定した公開鍵で署名を検証する (署名 → ハッシュの順)
   download_file "$base/SHA256SUMS.txt" "$dest/SHA256SUMS.txt"
+  download_file "$base/SHA256SUMS.txt.sig" "$dest/SHA256SUMS.txt.sig"
+  if ! verify_release_signature "$dest/SHA256SUMS.txt" "$dest/SHA256SUMS.txt.sig" "$RELEASE_PUBKEY_HEX"; then
+    die "リリースの署名を確認できなかったため、ダウンロードしたファイルは使わず中止します。"
+  fi
+  ok "SHA256SUMS.txt の Ed25519 署名を確認しました"
+
+  # 2) バイナリを取得し、署名済みのハッシュ一覧と照合する
   download_file "$base/mcphub" "$dest/mcphub"
   download_file "$base/hubctl" "$dest/hubctl"
   chmod 755 "$dest/mcphub" "$dest/hubctl"
   for name in mcphub hubctl; do
     expected=$(awk -v n="$name" '{f=$2; sub(/^\*/,"",f); if (f==n) {print $1; exit}}' "$dest/SHA256SUMS.txt")
+    if [[ -z "$expected" ]]; then
+      die "SHA256SUMS.txt に $name がありません (ハッシュ一覧に無いファイルは検証できないため中止します)。"
+    fi
     if [[ ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
       die "SHA256SUMS.txt の $name のハッシュ形式が不正です。リリースの内容を確認してください。"
     fi
@@ -689,6 +792,24 @@ start_service() {
   return 1
 }
 
+# サービスを止めて、止まったことを確認する (systemd が無い環境では何もせず成功)
+stop_service() {
+  if ! systemd_available; then
+    return 0
+  fi
+  systemctl stop mcphub >/dev/null 2>&1 || true
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ! systemctl is-active --quiet mcphub; then
+      ok "mcphub サービスを停止しました"
+      return 0
+    fi
+    sleep 1
+  done
+  err "mcphub サービスを停止できませんでした (まだ動いています)。"
+  return 1
+}
+
 # ---------- 端末の登録案内 (英数字 8 文字コード) ----------
 print_register_guide() {  # print_register_guide <public_url>
   local public_url="$1"
@@ -825,6 +946,120 @@ do_configure() {
   ok "設定を反映しました。公開 URL: $public_url"
 }
 
+# ---------- 更新前のバックアップと復元 ----------
+# data_dir は設定ファイル (/etc/mcphub/hub.toml) から読む (無ければ既定値)
+config_data_dir() {
+  local dd=""
+  if [[ -f "$CONF_FILE" ]]; then
+    dd=$(toml_get "$CONF_FILE" data_dir)
+  fi
+  if [[ -z "$dd" ]]; then
+    dd="$DEFAULT_DATA_DIR"
+  fi
+  printf '%s' "$dd"
+}
+
+# 更新で入れ替えるファイルの種類 (バックアップ先のファイル名 = この名前)
+UPDATE_BACKUP_KEYS=(mcphub hubctl mcphub.db mcphub.db-wal mcphub.db-shm hub.toml env)
+
+# バックアップ名 (キー) から実際のパスを返す。$1=キー $2=data_dir
+update_target_path() {
+  case "$1" in
+    mcphub|hubctl)                         printf '%s/%s' "$BIN_DIR" "$1" ;;
+    mcphub.db|mcphub.db-wal|mcphub.db-shm) printf '%s/%s' "$2" "$1" ;;
+    hub.toml)                              printf '%s' "$CONF_FILE" ;;
+    env)                                   printf '%s' "$ENV_FILE" ;;
+    *) return 1 ;;
+  esac
+}
+
+# 更新前の状態 (バイナリ・DB (-wal/-shm 含む)・設定・env) を $1 に退避する。$2=data_dir。
+# バックアップ先 (/var/backups/mcphub/<日時>) は root のみ読める 700。
+# 1つでも失敗したら 1 を返す (呼び出し側は何も入れ替えずにサービスを再開して exit 1)。
+# 成功時の実際のバックアップ先は LAST_BACKUP_DIR に入る。
+backup_update_state() {
+  local bdir="$1" data_dir="$2" k src st uid gid mode
+  if ! mkdir -p "$BACKUP_ROOT" 2>/dev/null; then
+    err "バックアップ先を作れません: $BACKUP_ROOT"
+    return 1
+  fi
+  chmod 700 "$BACKUP_ROOT" 2>/dev/null || { err "バックアップ先の権限を 700 にできません: $BACKUP_ROOT"; return 1; }
+  if [[ -e "$bdir" ]]; then
+    bdir="${bdir}.$$"
+  fi
+  if ! mkdir -m 700 "$bdir" 2>/dev/null; then
+    err "バックアップ用のディレクトリを作れません: $bdir"
+    return 1
+  fi
+  chmod 700 "$bdir" 2>/dev/null || { err "バックアップ用のディレクトリの権限を 700 にできません: $bdir"; return 1; }
+  if ! : > "$bdir/backup.meta"; then
+    err "バックアップの情報を書けません: $bdir/backup.meta"
+    return 1
+  fi
+  chmod 600 "$bdir/backup.meta" 2>/dev/null || true
+  for k in "${UPDATE_BACKUP_KEYS[@]}"; do
+    src=$(update_target_path "$k" "$data_dir") || { err "バックアップ対象のパスが不正です: $k"; return 1; }
+    if [[ -f "$src" ]]; then
+      if ! cp -p "$src" "$bdir/$k"; then
+        err "バックアップに失敗しました: $src -> $bdir/$k"
+        return 1
+      fi
+      if ! st=$(stat -c '%u %g %a' "$src" 2>/dev/null); then
+        err "所有者・権限を読めません: $src"
+        return 1
+      fi
+      uid=${st%% *}; st=${st#* }
+      gid=${st%% *}; mode=${st##* }
+      if ! printf '%s|1|%s|%s|%s\n' "$k" "$uid" "$gid" "$mode" >> "$bdir/backup.meta"; then
+        err "バックアップの情報を書けません: $bdir/backup.meta"
+        return 1
+      fi
+    else
+      if ! printf '%s|0|-|-|-\n' "$k" >> "$bdir/backup.meta"; then
+        err "バックアップの情報を書けません: $bdir/backup.meta"
+        return 1
+      fi
+    fi
+  done
+  LAST_BACKUP_DIR="$bdir"
+  return 0
+}
+
+# backup_update_state で退避した内容に戻す。$1=バックアップ先 $2=data_dir
+# ファイルごとに元の所有者と権限も戻す。もともと無かったファイルは消す。
+restore_update_state() {
+  local bdir="$1" data_dir="$2" k exists uid gid mode src rc=0
+  if [[ ! -f "$bdir/backup.meta" ]]; then
+    err "バックアップの情報がありません: $bdir/backup.meta"
+    return 1
+  fi
+  while IFS='|' read -r k exists uid gid mode; do
+    [[ -n "$k" ]] || continue
+    src=$(update_target_path "$k" "$data_dir") || { rc=1; continue; }
+    if [[ "$exists" == "1" ]]; then
+      if [[ ! -f "$bdir/$k" ]]; then
+        err "バックアップに $k がありません: $bdir"
+        rc=1
+        continue
+      fi
+      if cp -p "$bdir/$k" "$src.mcphub-restore.$$" && mv -f "$src.mcphub-restore.$$" "$src"; then
+        chown "$uid:$gid" "$src" 2>/dev/null || true
+        chmod "$mode" "$src" 2>/dev/null || true
+      else
+        rm -f "$src.mcphub-restore.$$"
+        err "復元に失敗しました: $src"
+        rc=1
+      fi
+    else
+      if ! rm -f "$src"; then
+        err "もともと無かったファイルを消せません: $src"
+        rc=1
+      fi
+    fi
+  done < "$bdir/backup.meta"
+  return "$rc"
+}
+
 # ---------- 更新 ----------
 do_update() {
   if ! is_installed; then
@@ -869,31 +1104,57 @@ do_update() {
     return 0
   fi
 
-  # ---- 取得と SHA-256 照合 ----
+  # ---- 取得と署名・SHA-256 照合 ----
   TMP_ROOT=$(mktemp -d "/tmp/mcphub-update.XXXXXX")
   fetch_release_binaries "$TMP_ROOT"
 
-  # ---- バックアップして入れ替える ----
-  local stamp backup_dir backed_up name
-  stamp=$(date +%Y%m%d-%H%M%S)
-  backup_dir="$BACKUP_ROOT/$stamp"
-  mkdir -p "$backup_dir"
-  backed_up=""
-  for name in mcphub hubctl; do
-    if [[ -f "$BIN_DIR/$name" ]]; then
-      cp -p "$BIN_DIR/$name" "$backup_dir/$name"
-      backed_up="$backed_up $name"
-    fi
-  done
-  if [[ -n "$backed_up" ]]; then
-    ok "今のバイナリをバックアップしました: $backup_dir ($backed_up)"
+  # ---- データ置き場を設定ファイルから読む ----
+  local data_dir
+  data_dir=$(config_data_dir)
+  if ! valid_data_dir "$data_dir"; then
+    die "設定ファイルの data_dir が不正です: $data_dir ($CONF_FILE)"
   fi
 
+  # ---- サービスを止めて、止まったことを確認してから退避する (#54) ----
+  info "サービスを停止してから、バイナリ・DB・設定をバックアップします"
+  if ! stop_service; then
+    die "サービスが止まったことを確認できなかったため、何も入れ替えずに中止しました。"
+  fi
+
+  local stamp backup_dir
+  stamp=$(date +%Y%m%d-%H%M%S)
+  backup_dir="$BACKUP_ROOT/$stamp"
+  if ! backup_update_state "$backup_dir" "$data_dir"; then
+    err "バックアップに失敗しました。ファイルは何も入れ替えていません。"
+    if start_service; then
+      warn "元のサービスを再開しました。"
+    else
+      warn "サービスの再開に失敗しました。ログ: journalctl -u mcphub -n 50 --no-pager"
+    fi
+    die "更新を中止しました (バックアップ失敗)。"
+  fi
+  backup_dir="$LAST_BACKUP_DIR"
+  ok "今のバイナリ・DB・設定をバックアップしました: $backup_dir"
+
+  # ---- バイナリを入れ替える ----
+  local replace_ok=1 name
   for name in mcphub hubctl; do
-    install -m 755 "$TMP_ROOT/$name" "$BIN_DIR/.$name.new"
-    mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name"
-    ok "$BIN_DIR/$name を入れ替えました"
+    if install -m 755 "$TMP_ROOT/$name" "$BIN_DIR/.$name.new" && mv -f "$BIN_DIR/.$name.new" "$BIN_DIR/$name"; then
+      ok "$BIN_DIR/$name を入れ替えました"
+    else
+      err "バイナリの入れ替えに失敗しました: $name"
+      replace_ok=0
+      break
+    fi
   done
+  if [[ "$replace_ok" -ne 1 ]]; then
+    rm -f "$BIN_DIR/.mcphub.new" "$BIN_DIR/.hubctl.new"
+    stop_service || true
+    if restore_update_state "$backup_dir" "$data_dir" && start_service; then
+      die "更新に失敗したため、元のバイナリとデータに戻しました。バックアップ: $backup_dir"
+    fi
+    die "元に戻しましたが、サービスが起動しません。バックアップ: $backup_dir / ログ: journalctl -u mcphub -n 80 --no-pager"
+  fi
 
   if systemd_available; then
     write_unit
@@ -903,30 +1164,18 @@ do_update() {
     write_version_marker "$VERSION"
     echo
     ok "更新が完了しました: ${cur:-未記録} -> $VERSION"
-    echo "  前のバイナリ: $backup_dir"
-    echo "  設定とデータには触れていません: $CONF_FILE, $ENV_FILE"
+    echo "  バックアップ (前のバイナリ・DB・設定): $backup_dir"
+    echo "  戻す手順: README の「更新のバックアップと復元」"
     return 0
   fi
 
-  # ---- 起動しなかったら自動で元に戻す ----
-  warn "起動しなかったため、前のバイナリに戻します..."
-  local rollback_ok=1
-  for name in mcphub hubctl; do
-    if [[ -f "$backup_dir/$name" ]]; then
-      if install -m 755 "$backup_dir/$name" "$BIN_DIR/.$name.rollback" && mv -f "$BIN_DIR/.$name.rollback" "$BIN_DIR/$name"; then
-        ok "$BIN_DIR/$name を元に戻しました"
-      else
-        rollback_ok=0
-      fi
-    elif [[ "$backed_up" != *" $name"* ]]; then
-      rm -f "$BIN_DIR/$name"
-      warn "もともと無かった $BIN_DIR/$name を削除しました"
-    fi
-  done
-  if [[ "$rollback_ok" -eq 1 ]] && start_service; then
-    die "更新に失敗したため、前の版 (${cur:-未記録}) に戻しました。バックアップ: $backup_dir"
+  # ---- 起動しなかったら、サービスを止めてバイナリと DB・設定を元に戻す ----
+  warn "起動しなかったため、サービスを止めて前のバイナリとデータに戻します..."
+  stop_service || true
+  if restore_update_state "$backup_dir" "$data_dir" && start_service; then
+    die "更新に失敗したため、前の版 (${cur:-未記録}) のバイナリと元の DB・設定に戻しました。バックアップ: $backup_dir"
   fi
-  die "元に戻しましたが、サービスが起動しません。ログ: journalctl -u mcphub -n 80 --no-pager"
+  die "元に戻しましたが、サービスが起動しません。バックアップ: $backup_dir / ログ: journalctl -u mcphub -n 80 --no-pager"
 }
 
 # ---------- 状態 ----------

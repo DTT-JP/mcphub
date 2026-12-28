@@ -25,6 +25,19 @@ jobs:
       - name: go test
         run: go test ./... -count=1
 
+      - name: go test -race
+        # 前のステップが失敗しても実行する (失敗を隠さず、両方のチェック結果を出すため)
+        if: ${{ !cancelled() }}
+        run: go test -race ./... -count=1
+
+      # 依存の既知脆弱性を検査する (版を固定。@latest は使わない)
+      - name: govulncheck
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
       - name: go vet (linux/amd64)
         run: go vet ./...
 
@@ -237,12 +250,17 @@ jobs:
           cat release/SHA256SUMS.txt
 
       - name: Sign release assets (Ed25519)
-        if: env.MCPHUB_RELEASE_SIGNING_KEY != ''
+        # タグのリリースでは署名鍵が無ければ失敗させる (署名なしのリリースを出さない)
         env:
           MCPHUB_RELEASE_SIGNING_KEY: ${{ secrets.MCPHUB_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          go run ./cmd/hubsign -sign -key-env MCPHUB_RELEASE_SIGNING_KEY             release/mcphub release/hubctl release/hubctl.exe release/mcphub-agent.exe release/SHA256SUMS.txt
+          if [[ -z "${MCPHUB_RELEASE_SIGNING_KEY}" ]]; then
+            echo "::error::GitHub Secrets の MCPHUB_RELEASE_SIGNING_KEY が未設定です。リリースに署名できないため失敗にします。" >&2
+            exit 1
+          fi
+          go run ./cmd/hubsign -sign -key-env MCPHUB_RELEASE_SIGNING_KEY \
+            release/mcphub release/hubctl release/hubctl.exe release/mcphub-agent.exe release/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

@@ -190,6 +190,306 @@ rc=$?
 check "hub.sh status は非 root でも root エラーにならない (rc=$rc)" \
   "$([[ $rc -eq 0 ]] && not_contains "$out" 'root 権限が必要です' && echo 0 || echo 1)"
 
+# ---- #54: 更新前のバックアップと失敗時の復元 ----
+setup_update_env() { # setup_update_env <一時ディレクトリ>
+  local t="$1"
+  # shellcheck disable=SC2034 # 以下は hub.sh の関数が読むグローバル変数
+  BIN_DIR="$t/bin" ETC_DIR="$t/etc" CONF_FILE="$t/etc/hub.toml" ENV_FILE="$t/etc/env"
+  # shellcheck disable=SC2034
+  VERSION_FILE="$t/etc/VERSION" BACKUP_ROOT="$t/backups" UNIT_FILE="$t/mcphub.service"
+  mkdir -p "$BIN_DIR" "$ETC_DIR" "$t/data"
+  printf 'old-mcphub\n' > "$BIN_DIR/mcphub"; chmod 755 "$BIN_DIR/mcphub"
+  printf 'old-hubctl\n' > "$BIN_DIR/hubctl"; chmod 750 "$BIN_DIR/hubctl"
+  printf 'old-db\n' > "$t/data/mcphub.db"; chmod 600 "$t/data/mcphub.db"
+  printf 'old-wal\n' > "$t/data/mcphub.db-wal"; chmod 600 "$t/data/mcphub.db-wal"
+  printf 'listen = "127.0.0.1:8080"\ndata_dir = "%s"\n' "$t/data" > "$CONF_FILE"; chmod 644 "$CONF_FILE"
+  printf 'GEMINI_API_KEY=dummy\n' > "$ENV_FILE"; chmod 600 "$ENV_FILE"
+  printf 'v0.1.0\n' > "$VERSION_FILE"
+}
+
+stub_update_fetch() { # 署名検証の代わりに新しいバイナリを置くスタブ
+  mkdir -p "$1"
+  printf 'new-mcphub\n' > "$1/mcphub"; chmod 755 "$1/mcphub"
+  printf 'new-hubctl\n' > "$1/hubctl"; chmod 755 "$1/hubctl"
+}
+
+file_mode() { stat -c '%a' "$1" 2>/dev/null || printf '?' ; }
+file_text() { tr -d '\r\n' < "$1" 2>/dev/null || true ; }
+
+# 1) 更新成功: 停止 → バックアップ (700・DB/設定/env 含む) → 入れ替え
+ud1=$(mktemp -d)
+out=$( ( set -euo pipefail
+  setup_update_env "$ud1"
+  INSTALLED=1; VERSION="v0.2.9"; ASSUME_YES=1; NON_INTERACTIVE=1
+  fetch_release_binaries() { stub_update_fetch "$1"; }
+  systemd_available() { return 1; }
+  stop_service() { echo stop >> "$ud1/calls"; return 0; }
+  start_service() { echo start >> "$ud1/calls"; return 0; }
+  do_update
+) 2>&1 )
+rc=$?
+check "do_update 成功時は rc=0 (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
+check "do_update 成功時は新しいバイナリに入れ替わる" \
+  "$([[ "$(file_text "$ud1/bin/mcphub")" == 'new-mcphub' && "$(file_text "$ud1/bin/hubctl")" == 'new-hubctl' ]] && echo 0 || echo 1)"
+bdir=$(find "$ud1/backups" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+check "バックアップ先 (/var/backups/mcphub/<日時>) が作られる" "$([[ -n "$bdir" && -d "$bdir" ]] && echo 0 || echo 1)"
+check "バックアップ元ディレクトリは 700 (実際: $(file_mode "$ud1/backups"))" "$([[ "$(file_mode "$ud1/backups")" == '700' ]] && echo 0 || echo 1)"
+check "バックアップのディレクトリは 700 (実際: $(file_mode "$bdir"))" "$([[ "$(file_mode "$bdir")" == '700' ]] && echo 0 || echo 1)"
+check "バックアップに前のバイナリがある" \
+  "$([[ "$(file_text "$bdir/mcphub")" == 'old-mcphub' && "$(file_text "$bdir/hubctl")" == 'old-hubctl' ]] && echo 0 || echo 1)"
+check "バックアップに DB と -wal がある" \
+  "$([[ "$(file_text "$bdir/mcphub.db")" == 'old-db' && "$(file_text "$bdir/mcphub.db-wal")" == 'old-wal' ]] && echo 0 || echo 1)"
+check "バックアップに設定と env がある" \
+  "$([[ -f "$bdir/hub.toml" && -f "$bdir/env" ]] && echo 0 || echo 1)"
+check "バックアップに backup.meta (600) がある" \
+  "$([[ -f "$bdir/backup.meta" && "$(file_mode "$bdir/backup.meta")" == '600' ]] && echo 0 || echo 1)"
+check "backup.meta に DB の所有者・権限が控えられている" \
+  "$(grep -q '^mcphub.db|1|' "$bdir/backup.meta" && echo 0 || echo 1)"
+check "成功時はサービス停止→再開の順に呼ばれる" \
+  "$([[ "$(head -n 1 "$ud1/calls")" == 'stop' && "$(tail -n 1 "$ud1/calls")" == 'start' ]] && echo 0 || echo 1)"
+check "成功時は VERSION が新しい版になる" "$([[ "$(file_text "$ud1/etc/VERSION")" == 'v0.2.9' ]] && echo 0 || echo 1)"
+rm -rf "$ud1"
+
+# 2) バックアップ失敗: 何も入れ替えずサービスを再開して exit 1
+ud2=$(mktemp -d)
+out=$( ( set -euo pipefail
+  setup_update_env "$ud2"
+  INSTALLED=1; VERSION="v0.2.9"; ASSUME_YES=1; NON_INTERACTIVE=1
+  fetch_release_binaries() { stub_update_fetch "$1"; }
+  : > "$ud2/not-a-dir"
+  BACKUP_ROOT="$ud2/not-a-dir"
+  systemd_available() { return 1; }
+  stop_service() { echo stop >> "$ud2/calls"; return 0; }
+  start_service() { echo start >> "$ud2/calls"; return 0; }
+  do_update
+) 2>&1 )
+rc=$?
+check "バックアップ失敗時は exit 1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+check "バックアップ失敗時はバイナリを入れ替えない" \
+  "$([[ "$(file_text "$ud2/bin/mcphub")" == 'old-mcphub' && "$(file_text "$ud2/bin/hubctl")" == 'old-hubctl' ]] && echo 0 || echo 1)"
+check "バックアップ失敗時は DB も変わらない" \
+  "$([[ "$(file_text "$ud2/data/mcphub.db")" == 'old-db' ]] && echo 0 || echo 1)"
+check "バックアップ失敗時はサービスを再開する" "$(grep -q '^start$' "$ud2/calls" && echo 0 || echo 1)"
+check "バックアップ失敗のメッセージを出す" "$(contains "$out" 'バックアップに失敗' && echo 0 || echo 1)"
+rm -rf "$ud2"
+
+# 3) 起動失敗: 止めてバイナリと DB を元に戻し、所有者・権限も戻す
+ud3=$(mktemp -d)
+out=$( ( set -euo pipefail
+  setup_update_env "$ud3"
+  INSTALLED=1; VERSION="v0.2.9"; ASSUME_YES=1; NON_INTERACTIVE=1
+  fetch_release_binaries() { stub_update_fetch "$1"; }
+  systemd_available() { return 1; }
+  stop_service() { echo stop >> "$ud3/calls"; return 0; }
+  start_count=0
+  start_service() {
+    start_count=$((start_count + 1))
+    echo "start$start_count" >> "$ud3/calls"
+    if [[ "$start_count" -eq 1 ]]; then
+      # 新しいバイナリが起動時に DB を書き換えた (まだ起動失敗) 状況をまねる
+      printf 'new-db\n' > "$ud3/data/mcphub.db"
+      printf 'new-shm\n' > "$ud3/data/mcphub.db-shm"
+      chmod 644 "$ud3/data/mcphub.db"
+      return 1
+    fi
+    return 0
+  }
+  do_update
+) 2>&1 )
+rc=$?
+check "起動失敗時は exit 1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+check "起動失敗時は元のバイナリに戻る" \
+  "$([[ "$(file_text "$ud3/bin/mcphub")" == 'old-mcphub' && "$(file_text "$ud3/bin/hubctl")" == 'old-hubctl' ]] && echo 0 || echo 1)"
+check "起動失敗時は元の DB に戻る" "$([[ "$(file_text "$ud3/data/mcphub.db")" == 'old-db' ]] && echo 0 || echo 1)"
+check "起動失敗時は元の -wal に戻り、新しくできた -shm は消える" \
+  "$([[ "$(file_text "$ud3/data/mcphub.db-wal")" == 'old-wal' && ! -e "$ud3/data/mcphub.db-shm" ]] && echo 0 || echo 1)"
+check "起動失敗時は DB の権限も 600 に戻る (実際: $(file_mode "$ud3/data/mcphub.db"))" \
+  "$([[ "$(file_mode "$ud3/data/mcphub.db")" == '600' ]] && echo 0 || echo 1)"
+check "起動失敗時はバイナリの権限も戻る (hubctl: $(file_mode "$ud3/bin/hubctl"))" \
+  "$([[ "$(file_mode "$ud3/bin/hubctl")" == '750' ]] && echo 0 || echo 1)"
+check "起動失敗時は設定と env の権限も戻る" \
+  "$([[ "$(file_mode "$ud3/etc/hub.toml")" == '644' && "$(file_mode "$ud3/etc/env")" == '600' ]] && echo 0 || echo 1)"
+check "起動失敗時は復元の前にサービスを止める (stop が 2 回以上: $(grep -c '^stop$' "$ud3/calls"))" \
+  "$([[ "$(grep -c '^stop$' "$ud3/calls")" -ge 2 ]] && echo 0 || echo 1)"
+check "起動失敗時は前の版で起動し直す (start が 2 回: $(grep -c '^start' "$ud3/calls"))" \
+  "$([[ "$(grep -c '^start' "$ud3/calls")" -eq 2 ]] && echo 0 || echo 1)"
+check "起動失敗のロールバックをメッセージで伝える" \
+  "$(contains "$out" '元の DB・設定に戻しました' && echo 0 || echo 1)"
+check "ロールバック時も VERSION は古いまま" "$([[ "$(file_text "$ud3/etc/VERSION")" == 'v0.1.0' ]] && echo 0 || echo 1)"
+rm -rf "$ud3"
+
+# 4) stop_service: 止まったことを確認して成功 / 止まらなければ失敗
+ud4=$(mktemp -d)
+mkdir -p "$ud4/bin"
+cat > "$ud4/bin/systemctl" <<'EOS'
+#!/usr/bin/env bash
+state="$FAKE_SYSTEMD_STATE"
+case "$1" in
+  stop) printf 'inactive\n' > "$state" ;;
+  is-active) [[ "$(cat "$state" 2>/dev/null)" == active ]] ;;
+  *) exit 0 ;;
+esac
+EOS
+chmod +x "$ud4/bin/systemctl"
+out=$( ( systemd_available() { return 0; }; PATH="$ud4/bin:$PATH"; FAKE_SYSTEMD_STATE="$ud4/state"; export FAKE_SYSTEMD_STATE; printf 'active\n' > "$ud4/state"; stop_service ) 2>&1 )
+rc=$?
+check "stop_service は止まって inactive を確認できたら rc=0 (rc=$rc)" "$([[ $rc -eq 0 && "$(cat "$ud4/state")" == 'inactive' ]] && echo 0 || echo 1)"
+out=$( ( systemd_available() { return 0; }; sleep() { :; }; systemctl() { [[ "$1" == 'is-active' ]]; }; stop_service ) 2>&1 )
+rc=$?
+check "stop_service は止まらないと rc=1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+check "stop_service は止まらないときエラーを出す" "$(contains "$out" '停止できませんでした' && echo 0 || echo 1)"
+rm -rf "$ud4"
+
+# ---- #53: リリース署名 (Ed25519) の検証 ----
+# 固定公開鍵が internal/selfupdate/selfupdate.go の DefaultPubKey と update.ps1 の両方で同じこと
+src_key=$(grep -o 'DefaultPubKey = "[0-9a-f]*"' "$HERE/../internal/selfupdate/selfupdate.go" | grep -o '[0-9a-f]\{64\}' | head -n 1)
+check "RELEASE_PUBKEY_HEX は selfupdate.go の DefaultPubKey と同じ ($src_key)" \
+  "$([[ -n "$src_key" && "$RELEASE_PUBKEY_HEX" == "$src_key" ]] && echo 0 || echo 1)"
+check "update.ps1 の固定公開鍵も DefaultPubKey と同じ" \
+  "$(grep -q "$src_key" "$HERE/../deploy/windows/update.ps1" && echo 0 || echo 1)"
+
+sign_sums_file() { # sign_sums_file <リリースディレクトリ> <鍵 pem>
+  local r="$1" key="$2"
+  openssl pkeyutl -sign -rawin -inkey "$key" -in "$r/SHA256SUMS.txt" -out "$r/sig.bin" 2>/dev/null
+  od -An -tx1 -v "$r/sig.bin" | tr -d ' \n' > "$r/SHA256SUMS.txt.sig"
+  rm -f "$r/sig.bin"
+}
+
+make_signed_release() { # make_signed_release <リリースディレクトリ> -> 公開鍵 hex を <dir>.pub に書く
+  local r="$1" key="$1.key"
+  mkdir -p "$r"
+  printf 'new-mcphub\n' > "$r/mcphub"
+  printf 'new-hubctl\n' > "$r/hubctl"
+  (cd "$r" && sha256sum mcphub hubctl > SHA256SUMS.txt)
+  openssl genpkey -algorithm ed25519 -out "$key" 2>/dev/null
+  sign_sums_file "$r" "$key"
+  openssl pkey -in "$key" -pubout -outform DER 2>/dev/null | tail -c 32 | od -An -tx1 -v | tr -d ' \n' > "$r.pub"
+}
+
+# リリースのフィクスチャを固定 URL (スタブの download_file) から取るようにして fetch_release_binaries を呼ぶ
+run_fetch() { # run_fetch <リリースディレクトリ> <出力先> [OPENSSL_BIN]
+  local rel="$1" outdir="$2" ossl="${3:-openssl}"
+  # shellcheck disable=SC2034 # 以下は hub.sh の関数が読むグローバル変数
+  ( set -euo pipefail
+    RELEASE_FIXTURE="$rel"; RELEASE_PUBKEY_HEX="$(cat "$rel.pub")"; OPENSSL_BIN="$ossl"
+    : "$OPENSSL_BIN"
+    release_base() { printf '%s' "$RELEASE_FIXTURE"; }
+    download_file() {
+      local name="${1##*/}"
+      if [[ ! -f "$RELEASE_FIXTURE/$name" ]]; then
+        err "ダウンロードに失敗しました (HTTP 404): $1"
+        exit 1
+      fi
+      cp "$RELEASE_FIXTURE/$name" "$2"
+    }
+    mkdir -p "$outdir"
+    fetch_release_binaries "$outdir"
+  ) 2>&1
+}
+
+sd=$(mktemp -d)
+make_signed_release "$sd/rel"
+out=$(run_fetch "$sd/rel" "$sd/ok"); rc=$?
+check "正しい署名なら fetch_release_binaries は成功 (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
+check "署名検証 OK のメッセージを出す" "$(contains "$out" 'Ed25519 署名を確認' && echo 0 || echo 1)"
+check "正しい署名ならバイナリを取得できる" \
+  "$([[ "$(file_text "$sd/ok/mcphub")" == 'new-mcphub' && "$(file_text "$sd/ok/hubctl")" == 'new-hubctl' ]] && echo 0 || echo 1)"
+
+# 署名なし
+cp -r "$sd/rel" "$sd/nosig" && cp "$sd/rel.pub" "$sd/nosig.pub" && rm -f "$sd/nosig/SHA256SUMS.txt.sig"
+out=$(run_fetch "$sd/nosig" "$sd/nosig-out"); rc=$?
+check "署名なしは失敗 (rc=$rc)" "$([[ $rc -ne 0 ]] && echo 0 || echo 1)"
+check "署名なしは署名ファイル (SHA256SUMS.txt.sig) が取れないと伝える" \
+  "$(contains "$out" 'SHA256SUMS.txt.sig' && echo 0 || echo 1)"
+check "署名なしではバイナリを置かない" "$([[ ! -e "$sd/nosig-out/hubctl" ]] && echo 0 || echo 1)"
+
+# 署名なし (validate 単体: 署名ファイルが存在しなければ明確に失敗)
+out=$( ( verify_release_signature "$sd/rel/SHA256SUMS.txt" "$sd/no-sig-file" "$(cat "$sd/rel.pub")" ) 2>&1 ); rc=$?
+check "verify_release_signature は署名ファイル無しで失敗 (rc=$rc)" "$([[ $rc -ne 0 ]] && echo 0 || echo 1)"
+check "verify_release_signature は署名ファイルが無いと伝える" "$(contains "$out" '署名ファイルがありません' && echo 0 || echo 1)"
+
+# 署名の改ざん
+cp -r "$sd/rel" "$sd/badsig" && cp "$sd/rel.pub" "$sd/badsig.pub"
+printf '%0128d\n' 0 > "$sd/badsig/SHA256SUMS.txt.sig"
+out=$(run_fetch "$sd/badsig" "$sd/badsig-out"); rc=$?
+check "署名の改ざんは失敗 (rc=$rc)" "$([[ $rc -ne 0 ]] && echo 0 || echo 1)"
+check "署名の改ざんは署名検証の失敗と伝える" "$(contains "$out" '署名の検証に失敗' && echo 0 || echo 1)"
+
+# 一覧の改ざん (署名後に SHA256SUMS.txt を書き換え)
+cp -r "$sd/rel" "$sd/badlist" && cp "$sd/rel.pub" "$sd/badlist.pub"
+printf '\n' >> "$sd/badlist/SHA256SUMS.txt"
+out=$(run_fetch "$sd/badlist" "$sd/badlist-out"); rc=$?
+check "一覧の改ざんは失敗 (rc=$rc)" "$([[ $rc -ne 0 ]] && echo 0 || echo 1)"
+check "一覧の改ざんは署名検証の失敗と伝える" "$(contains "$out" '署名の検証に失敗' && echo 0 || echo 1)"
+
+# バイナリの改ざん (署名済み一覧と中身が違う)
+cp -r "$sd/rel" "$sd/badbin" && cp "$sd/rel.pub" "$sd/badbin.pub"
+printf 'evil\n' > "$sd/badbin/mcphub"
+out=$(run_fetch "$sd/badbin" "$sd/badbin-out"); rc=$?
+check "バイナリの改ざんは失敗 (rc=$rc)" "$([[ $rc -ne 0 ]] && echo 0 || echo 1)"
+check "バイナリの改ざんは SHA-256 不一致と伝える" "$(contains "$out" 'SHA-256 が一致しません' && echo 0 || echo 1)"
+
+# ハッシュ一覧に無いファイル (hubctl を一覧から消して署名し直す)
+cp -r "$sd/rel" "$sd/missing" && cp "$sd/rel.pub" "$sd/missing.pub"
+(cd "$sd/missing" && sha256sum mcphub > SHA256SUMS.txt)
+sign_sums_file "$sd/missing" "$sd/rel.key"
+out=$(run_fetch "$sd/missing" "$sd/missing-out"); rc=$?
+check "一覧に無いファイルは失敗 (rc=$rc)" "$([[ $rc -ne 0 ]] && echo 0 || echo 1)"
+check "一覧に無いファイルはハッシュ一覧に無いと伝える" "$(contains "$out" 'ありません' && contains "$out" 'ハッシュ一覧' && echo 0 || echo 1)"
+
+# 検証手段なし (openssl が無い / 3.0 未満)
+out=$(run_fetch "$sd/rel" "$sd/nossl-out" "$sd/no-such-openssl"); rc=$?
+check "openssl が無ければ失敗 (rc=$rc)" "$([[ $rc -ne 0 ]] && echo 0 || echo 1)"
+check "openssl が無いとき検証手段なしと伝える" "$(contains "$out" '検証手段なし' && echo 0 || echo 1)"
+cat > "$sd/old-openssl" <<'EOS'
+#!/usr/bin/env bash
+if [[ "$1" == 'version' ]]; then echo 'OpenSSL 1.1.1f  31 Mar 2020'; exit 0; fi
+exit 1
+EOS
+chmod +x "$sd/old-openssl"
+out=$(run_fetch "$sd/rel" "$sd/oldssl-out" "$sd/old-openssl"); rc=$?
+check "OpenSSL 1.1 しかなければ失敗 (rc=$rc)" "$([[ $rc -ne 0 ]] && echo 0 || echo 1)"
+check "OpenSSL 1.1 のとき検証手段なしと伝える" "$(contains "$out" '検証手段なし' && echo 0 || echo 1)"
+
+# 署名が悪いときは do_update も do_install も何も入れ替えず exit 1
+du5=$(mktemp -d)
+out=$( ( set -euo pipefail
+  setup_update_env "$du5"
+  INSTALLED=1; VERSION="v0.2.9"; ASSUME_YES=1; NON_INTERACTIVE=1
+  : "$ASSUME_YES" "$NON_INTERACTIVE"
+  RELEASE_FIXTURE="$sd/badsig"; RELEASE_PUBKEY_HEX="$(cat "$sd/rel.pub")"
+  release_base() { printf '%s' "$RELEASE_FIXTURE"; }
+  download_file() { local name="${1##*/}"; cp "$RELEASE_FIXTURE/$name" "$2"; }
+  systemd_available() { return 1; }
+  stop_service() { echo stop >> "$du5/calls"; return 0; }
+  start_service() { echo start >> "$du5/calls"; return 0; }
+  do_update
+) 2>&1 )
+rc=$?
+check "改ざんされたリリースでは do_update は exit 1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+check "改ざんされたリリースではバイナリを入れ替えない" \
+  "$([[ "$(file_text "$du5/bin/mcphub")" == 'old-mcphub' ]] && echo 0 || echo 1)"
+check "改ざんされたリリースでは DB も変わらない" \
+  "$([[ "$(file_text "$du5/data/mcphub.db")" == 'old-db' ]] && echo 0 || echo 1)"
+check "署名で止まったときはサービスを止めていない" "$([[ ! -e "$du5/calls" ]] && echo 0 || echo 1)"
+rm -rf "$du5"
+
+du6=$(mktemp -d)
+out=$( ( set -euo pipefail
+  INSTALLED=0
+  BIN_DIR="$du6/bin"; ETC_DIR="$du6/etc"; CONF_FILE="$du6/etc/hub.toml"; ENV_FILE="$du6/etc/env"; VERSION_FILE="$du6/etc/VERSION"; UNIT_FILE="$du6/mcphub.service"
+  VERSION="v0.2.9"; NON_INTERACTIVE=1
+  : "$UNIT_FILE" "$NON_INTERACTIVE"
+  RELEASE_FIXTURE="$sd/badsig"; RELEASE_PUBKEY_HEX="$(cat "$sd/rel.pub")"
+  release_base() { printf '%s' "$RELEASE_FIXTURE"; }
+  download_file() { local name="${1##*/}"; cp "$RELEASE_FIXTURE/$name" "$2"; }
+  do_install
+) 2>&1 )
+rc=$?
+check "改ざんされたリリースでは do_install は exit 1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+check "改ざんされたリリースでは install はバイナリを置かない" "$([[ ! -e "$du6/bin/mcphub" ]] && echo 0 || echo 1)"
+rm -rf "$du6" "$sd"
+
 if [[ "$FAILS" -ne 0 ]]; then
   echo "FAILED: $FAILS 件" >&2
   exit 1
