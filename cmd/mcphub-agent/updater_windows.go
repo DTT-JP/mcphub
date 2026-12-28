@@ -6,8 +6,11 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"mcphub/internal/selfupdate"
@@ -30,7 +33,37 @@ type updateState struct {
 
 var updState updateState
 
+// cleanupOldBackups removes leftover *.bak executables created by Windows self-update.
+func cleanupOldBackups(dir string) {
+	matches, err := filepath.Glob(filepath.Join(dir, "mcphub-agent.exe.*.bak"))
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		_ = os.Remove(m)
+	}
+}
+
+func writeVersionFile(dir, ver string) {
+	v := strings.TrimSpace(ver)
+	if v == "" {
+		return
+	}
+	if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	_ = os.WriteFile(filepath.Join(dir, "version.txt"), []byte(v+"\n"), 0o644)
+}
+
+func restartAgentViaTask() error {
+	// Schedule a delayed restart command so this process can exit cleanly first.
+	cmd := exec.Command("cmd.exe", "/C", "timeout /T 2 /NOBREAK >NUL & schtasks /Run /TN MCPHubAgent")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000008 /*CREATE_NO_WINDOW|DETACHED_PROCESS*/}
+	return cmd.Start()
+}
+
 func startPeriodicUpdateCheck(ctx context.Context) {
+	cleanupOldBackups(exeDir())
 	go func() {
 		// Short initial delay so startup UI and pairing/heartbeat settle first.
 		select {
@@ -134,6 +167,12 @@ func applyUpdateAsync() {
 		if err != nil {
 			showBalloon("MCP Hub Agent 更新エラー", "更新の適用に失敗しました: "+err.Error())
 			return
+		}
+		writeVersionFile(exeDir(), targetVer)
+		if err := restartAgentViaTask(); err == nil {
+			showBalloon("MCP Hub Agent 更新完了", fmt.Sprintf("%s に更新しました。自動的に再起動します。", targetVer))
+			time.Sleep(500 * time.Millisecond)
+			os.Exit(0)
 		}
 		showBalloon("MCP Hub Agent 更新完了", fmt.Sprintf("%s に更新しました。エージェントを再起動すると反映されます。", targetVer))
 	}()
