@@ -55,7 +55,9 @@ func (h *Hub) publishAdminEvent(ev adminEvent) {
 	}
 }
 
-// publishTypedEvent は audit 以外の種別イベント (activity / badges / screen_log / job) を配信する。
+// publishTypedEvent は audit 以外の種別イベント (activity / badges / screen_log / job /
+// mail / call / board / file / approval / stop / sign / pairing / principal / settings /
+// ai_task / guide / session / transfer) を配信する。
 func (h *Hub) publishTypedEvent(event string, payload any) {
 	h.publishAdminEvent(adminEvent{Event: event, Payload: payload})
 }
@@ -89,6 +91,9 @@ func (h *Hub) publishBadges() {
 		_ = h.db.QueryRow(`SELECT count(*) FROM calls WHERE target_id=? AND state='pending'`, sub.adminID).Scan(&unread)
 		counts["unread_calls"] = unread
 		counts["unread_threads"] = h.countUnreadBoardThreads(sub.adminID)
+		var unreadMail int64
+		_ = h.db.QueryRow(`SELECT count(*) FROM mail_recipients WHERE principal_id=? AND read_at IS NULL`, sub.adminID).Scan(&unreadMail)
+		counts["unread_mail_owner"] = unreadMail
 		select {
 		case sub.ch <- adminEvent{Event: "badges", Payload: counts}:
 		default:
@@ -115,6 +120,25 @@ func (h *Hub) adminListMail(r *http.Request, s *session) (int, any, *apiError) {
 	where := []string{"1=1"}
 	args := []any{}
 	p.applyCursorWhere("m.seq", "m.created_at", &where, &args)
+	// v0.2.2 #41: フォルダ絞込 (Owner = s.ID 基準)。未指定は従来どおり全件。
+	switch box := strings.ToLower(strings.TrimSpace(q.Get("box"))); box {
+	case "":
+	case "all":
+	case "inbox":
+		where = append(where, "EXISTS(SELECT 1 FROM mail_recipients r WHERE r.mail_id=m.id AND r.principal_id=?)")
+		args = append(args, s.ID)
+	case "sent":
+		where = append(where, "m.sender_id=?")
+		args = append(args, s.ID)
+	case "others":
+		where = append(where, "m.sender_id<>? AND NOT EXISTS(SELECT 1 FROM mail_recipients r WHERE r.mail_id=m.id AND r.principal_id=?)")
+		args = append(args, s.ID, s.ID)
+	case "unread":
+		where = append(where, "EXISTS(SELECT 1 FROM mail_recipients r WHERE r.mail_id=m.id AND r.principal_id=? AND r.read_at IS NULL)")
+		args = append(args, s.ID)
+	default:
+		return 0, nil, failEx(400, "bad_request", "box は inbox, sent, others, all, unread のいずれかを指定してください", false, false, "")
+	}
 	if v := strings.TrimSpace(q.Get("from")); v != "" {
 		if !validateFilterText(v) {
 			return 0, nil, errBad
@@ -204,8 +228,68 @@ func (h *Hub) adminListMail(r *http.Request, s *session) (int, any, *apiError) {
 		}
 		it["recipients"] = recips
 	}
+	h.addAdminMailListExtras(items, s.ID)
 	h.audit(s.ID, "admin.mail.list", "", true, "")
 	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
+}
+
+// addAdminMailListExtras は一覧に read_by_owner / thread_count / has_attachments を付ける (#41)。
+func (h *Hub) addAdminMailListExtras(items []map[string]any, ownerID string) {
+	if len(items) == 0 {
+		return
+	}
+	var mailIDs, threadIDs []string
+	for _, it := range items {
+		if id, _ := it["id"].(string); id != "" {
+			mailIDs = append(mailIDs, id)
+		}
+		if tid, _ := it["thread_id"].(string); tid != "" {
+			threadIDs = append(threadIDs, tid)
+		}
+	}
+	mailIDs = uniqueNonEmpty(mailIDs)
+	threadIDs = uniqueNonEmpty(threadIDs)
+	readByOwner := map[string]bool{}
+	if len(mailIDs) > 0 {
+		args := append([]any{ownerID}, stringArgs(mailIDs)...)
+		if rows, err := h.db.Query(`SELECT mail_id FROM mail_recipients WHERE principal_id=? AND read_at IS NOT NULL AND mail_id IN(`+placeholders(len(mailIDs))+`)`, args...); err == nil {
+			for rows.Next() {
+				var mid string
+				if rows.Scan(&mid) == nil {
+					readByOwner[mid] = true
+				}
+			}
+			rows.Close()
+		}
+	}
+	threadCount := map[string]int64{}
+	if len(threadIDs) > 0 {
+		if rows, err := h.db.Query(`SELECT coalesce(thread_id,id), count(*) FROM mail WHERE coalesce(thread_id,id) IN(`+placeholders(len(threadIDs))+`) GROUP BY coalesce(thread_id,id)`, stringArgs(threadIDs)...); err == nil {
+			for rows.Next() {
+				var tid string
+				var c int64
+				if rows.Scan(&tid, &c) == nil {
+					threadCount[tid] = c
+				}
+			}
+			rows.Close()
+		}
+	}
+	for _, it := range items {
+		id, _ := it["id"].(string)
+		tid, _ := it["thread_id"].(string)
+		it["read_by_owner"] = readByOwner[id]
+		cnt := threadCount[tid]
+		if cnt == 0 {
+			cnt = 1
+		}
+		it["thread_count"] = cnt
+		hasAtt := false
+		if ids, ok := it["attachment_ids"].([]string); ok && len(ids) > 0 {
+			hasAtt = true
+		}
+		it["has_attachments"] = hasAtt
+	}
 }
 
 func (h *Hub) adminGetMail(r *http.Request, s *session) (int, any, *apiError) {
@@ -223,6 +307,27 @@ func (h *Hub) adminGetMail(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	h.audit(s.ID, "admin.mail.read", id, true, "")
 	return 200, item, nil
+}
+
+// adminDeleteMail は管理者によるメール削除 (#41: 削除で SSE mail を配信)。
+func (h *Hub) adminDeleteMail(r *http.Request, s *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	var n int
+	if h.db.QueryRow(`SELECT count(*) FROM mail WHERE id=?`, id).Scan(&n) != nil {
+		return 0, nil, errInternal
+	}
+	if n == 0 {
+		h.audit(s.ID, "admin.mail.delete", id, false, "not_found")
+		return 0, nil, errNotFound
+	}
+	if _, err := h.db.Exec(`DELETE FROM mail WHERE id=?`, id); err != nil {
+		return 0, nil, errInternal
+	}
+	h.audit(s.ID, "admin.mail.delete", id, true, "")
+	h.publishDomainEvent("mail", id, "deleted")
+	h.emit(resMail)
+	h.publishBadges()
+	return 204, nil, nil
 }
 
 func (h *Hub) adminListCalls(r *http.Request, s *session) (int, any, *apiError) {
@@ -317,6 +422,7 @@ func (h *Hub) adminCancelCall(r *http.Request, s *session) (int, any, *apiError)
 	}
 	h.audit(s.ID, "admin.calls.cancel", id, true, "")
 	h.emit(resCalls, creator, target)
+	h.publishDomainEvent("call", id, "cancelled")
 	h.publishBadges()
 	return 200, map[string]any{"id": id, "state": "cancelled"}, nil
 }
@@ -381,6 +487,7 @@ func (h *Hub) adminDeleteFile(r *http.Request, s *session) (int, any, *apiError)
 	}
 	h.audit(s.ID, "admin.files.delete", id, true, "")
 	h.emit(resFiles)
+	h.publishDomainEvent("file", id, "deleted")
 	return 204, nil, nil
 }
 
@@ -593,6 +700,7 @@ func (h *Hub) adminDeleteSign(r *http.Request, s *session) (int, any, *apiError)
 		return 0, nil, errNotFound
 	}
 	h.audit(s.ID, "admin.signs.delete", dev, true, "")
+	h.publishDomainEvent("sign", dev, "cleared")
 	return 204, nil, nil
 }
 
@@ -723,6 +831,7 @@ func (h *Hub) adminCancelAITask(r *http.Request, s *session) (int, any, *apiErro
 	h.cancelAITask(id)
 	h.db.Exec(`UPDATE ai_tasks SET state='cancelled',result='管理者により中止されました' WHERE id=? AND state='running'`, id)
 	h.audit(s.ID, "admin.ai.tasks.cancel", id, true, "")
+	h.publishDomainEvent("ai_task", id, "cancelled")
 	return 200, map[string]any{"id": id, "state": "cancelled"}, nil
 }
 
@@ -903,6 +1012,7 @@ func (h *Hub) adminDeleteSession(r *http.Request, s *session) (int, any, *apiErr
 		return 0, nil, errNotFound
 	}
 	h.audit(s.ID, "admin.sessions.delete", id, true, "")
+	h.publishDomainEvent("session", id, "revoked")
 	return 204, nil, nil
 }
 

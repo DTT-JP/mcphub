@@ -57,6 +57,7 @@ func (h *Hub) startPairing(r *http.Request, _ *session) (int, any, *apiError) {
 		id, hashToken(code), string(data), h.now().Add(h.seconds("pairing_code_sec")).Unix()); err != nil {
 		return 0, nil, errInternal
 	}
+	h.publishDomainEvent("pairing", id, "pending")
 	h.publishBadges()
 	return 201, map[string]any{"id": id, "code": code, "poll_secret": secret}, nil
 }
@@ -142,6 +143,10 @@ func (h *Hub) approvePairing(r *http.Request, s *session) (int, any, *apiError) 
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "pairing.approve", p.PrincipalID, true, p.Kind)
+	h.publishDomainEvent("pairing", id, "approved")
+	if p.Kind == "device" {
+		h.publishDomainEvent("principal", p.PrincipalID, "created")
+	}
 	h.publishBadges()
 	return 204, nil, nil
 }

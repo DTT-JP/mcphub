@@ -429,12 +429,14 @@ func (h *Hub) sendMail(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	h.audit(s.ID, "mail.send", id, true, "") // 件名と本文は残さない
 	h.emitActivityEvents(actEvents)
+	h.publishDomainEvent("mail", id, "sent")
 	for _, rcpt := range notifyTargets {
 		h.emit(resMail, rcpt)
 	}
 	for _, cc := range calls {
 		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
 		h.emit(resCalls, cc.TargetID)
+		h.publishDomainEvent("call", cc.ID, "pending")
 		h.notifyCallTrigger(cc.Seq, cc.ID, cc.TargetID)
 	}
 	if len(calls) > 0 {
@@ -550,12 +552,14 @@ func (h *Hub) sendMailAndCall(r *http.Request, s *session) (int, any, *apiError)
 	}
 	h.audit(s.ID, "mail.send", mailID, true, "with_call")
 	h.emitActivityEvents(actEvents)
+	h.publishDomainEvent("mail", mailID, "sent")
 	for _, target := range notifyTargets {
 		h.emit(resMail, target)
 	}
 	for _, cc := range calls {
 		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
 		h.emit(resCalls, cc.TargetID)
+		h.publishDomainEvent("call", cc.ID, "pending")
 		h.notifyCallTrigger(cc.Seq, cc.ID, cc.TargetID)
 	}
 	callIDs := make([]string, 0, len(calls))
@@ -827,6 +831,7 @@ func (h *Hub) getMailDetail(id, viewerID string, isAdmin, markRead bool) (map[st
 			if res, err := h.db.Exec(`UPDATE mail_recipients SET read_at=? WHERE mail_id=? AND principal_id=? AND read_at IS NULL`, now, id, viewerID); err == nil {
 				if n, _ := res.RowsAffected(); n > 0 {
 					myReadAt = now
+					h.publishDomainEvent("mail", id, "read")
 				}
 			}
 		}

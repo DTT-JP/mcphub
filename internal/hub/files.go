@@ -320,6 +320,7 @@ func (h *Hub) completeUpload(r *http.Request, s *session) (int, any, *apiError) 
 	h.audit(s.ID, "file.upload", id, true, "")
 	h.recordActivity("file", s.ID, "", "共有ファイルアップロード: "+u.Name, "file", id, false, "")
 	h.emit(resFiles)
+	h.publishDomainEvent("file", id, "completed")
 	return 201, out, nil
 }
 
@@ -533,6 +534,7 @@ func (h *Hub) deleteFile(r *http.Request, s *session) (int, any, *apiError) {
 	h.audit(s.ID, "file.delete", id, true, "")
 	h.recordActivity("file", s.ID, "", "共有ファイル削除: "+u.Name, "file", id, true, "file_deleted")
 	h.emit(resFiles)
+	h.publishDomainEvent("file", id, "deleted")
 	return 204, nil, nil
 }
 
@@ -598,7 +600,6 @@ func (h *Hub) cleanupUploads() {
 }
 
 type fileLocks = [32]sync.Mutex
-
 
 // listFileVersions は同じ論理ファイルの版履歴を新しい順で返す。
 func (h *Hub) listFileVersions(r *http.Request, s *session) (int, any, *apiError) {
@@ -822,6 +823,7 @@ func (h *Hub) saveTextVersion(s *session, name, content, mode, ifMatch string) (
 	h.audit(s.ID, "file.text."+mode, newID, true, "")
 	h.recordActivity("file", s.ID, "", "共有テキスト("+mode+"): "+name, "file", newID, false, "")
 	h.emit(resFiles)
+	h.publishDomainEvent("file", newID, "updated")
 	return 201, map[string]any{
 		"id": newID, "name": name, "size": newSize, "sha256": shaHex,
 		"logical_id": logicalID, "version": version, "is_latest": true, "created_at": rfc(now),

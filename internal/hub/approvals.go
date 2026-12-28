@@ -83,6 +83,7 @@ func (h *Hub) requestApproval(requester string, p pending) (string, error) {
 	}
 	h.audit(requester, "approval.request", id, true, p.Permission)
 	h.recordActivity("approval", requester, p.Device, "承認待ち: "+summary, "approval", id, risk == "high" || risk == "critical", "approval_pending_"+risk)
+	h.publishDomainEvent("approval", id, "pending")
 	h.publishBadges()
 	return id, nil
 }
@@ -91,11 +92,24 @@ func (h *Hub) requestApproval(requester string, p pending) (string, error) {
 // 状態が変化したときは SSE の badges を push する。
 func (h *Hub) sweepApprovals() bool {
 	now := h.now().Unix()
+	var expiredIDs []string
+	if rows, err := h.db.Query(`SELECT id FROM approvals WHERE state='pending' AND expires_at<=?`, now); err == nil {
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil {
+				expiredIDs = append(expiredIDs, id)
+			}
+		}
+		rows.Close()
+	}
 	r1, _ := h.db.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE state='awaiting_approval'
 		AND id IN(SELECT job_id FROM approvals WHERE state='pending' AND expires_at<=?)`, now, now)
 	r2, _ := h.db.Exec(`UPDATE approvals SET state='expired' WHERE state='pending' AND expires_at<=?`, now)
 	n1, _ := r1.RowsAffected()
 	n2, _ := r2.RowsAffected()
+	for _, id := range expiredIDs {
+		h.publishDomainEvent("approval", id, "expired")
+	}
 	if n1 > 0 || n2 > 0 {
 		h.publishBadges()
 		return true
@@ -403,8 +417,10 @@ func (h *Hub) decideApproval(r *http.Request, s *session) (int, any, *apiError) 
 			return 0, nil, errInternal
 		}
 		h.emit(resFiles)
+		h.publishDomainEvent("file", file.String, "deleted")
 	}
 	h.audit(s.ID, "approval."+in.Decision, id, true, "")
+	h.publishDomainEvent("approval", id, state)
 	h.recordActivity("approval", s.ID, requester, "承認"+map[string]string{"allow": "許可", "deny": "拒否"}[in.Decision]+": "+id, "approval", id, in.Decision == "deny", map[string]string{"deny": "approval_denied"}[in.Decision])
 	h.publishBadges()
 	return 204, nil, nil

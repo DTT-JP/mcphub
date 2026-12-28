@@ -97,6 +97,11 @@ func (h *Hub) briefing(_ *http.Request, s *session) (int, any, *apiError) {
 		}
 	}
 
+	guides, gerr := h.guideHeadings()
+	if gerr != nil {
+		return 0, nil, errInternal
+	}
+
 	return 200, map[string]any{
 		"me": map[string]any{
 			"id":       s.ID,
@@ -115,6 +120,8 @@ func (h *Hub) briefing(_ *http.Request, s *session) (int, any, *apiError) {
 			"approve": approveList,
 			"deny":    denyList,
 		},
+		"guides":      guides,
+		"guides_hint": guidesHint,
 	}, nil
 }
 

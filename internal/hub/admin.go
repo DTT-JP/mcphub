@@ -151,6 +151,7 @@ func (h *Hub) addPrincipal(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, fail(409, "conflict", "同じ名前があります")
 	}
 	h.audit(s.ID, "principal.create", id, true, in.Kind)
+	h.publishDomainEvent("principal", id, "created")
 	return 201, Principal{ID: id, Name: in.Name, Kind: in.Kind}, nil
 }
 
@@ -179,6 +180,11 @@ func (h *Hub) setDisabled(r *http.Request, s *session) (int, any, *apiError) {
 			return 0, nil, errInternal
 		}
 		h.audit(s.ID, "principal.disable", id, true, strconv.FormatBool(*in.Disabled))
+		st := "enabled"
+		if *in.Disabled {
+			st = "disabled"
+		}
+		h.publishDomainEvent("principal", id, st)
 	}
 	if in.Name != nil {
 		name := strings.TrimSpace(*in.Name)
@@ -189,6 +195,7 @@ func (h *Hub) setDisabled(r *http.Request, s *session) (int, any, *apiError) {
 			return 0, nil, fail(409, "conflict", "同じ名前があります")
 		}
 		h.audit(s.ID, "principal.rename", id, true, "")
+		h.publishDomainEvent("principal", id, "updated")
 	}
 	return 204, nil, nil
 }
@@ -226,6 +233,7 @@ func (h *Hub) setPrincipalNotify(r *http.Request, s *session) (int, any, *apiErr
 		}
 		h.audit(s.ID, "principal.notify_enabled", id, true, strconv.FormatBool(*in.NotifyEnabled))
 	}
+	h.publishDomainEvent("principal", id, "updated")
 	return 204, nil, nil
 }
 
@@ -266,6 +274,7 @@ func (h *Hub) setPrincipalWake(r *http.Request, s *session) (int, any, *apiError
 		}
 		h.audit(s.ID, "principal.wake_detail", id, true, "")
 	}
+	h.publishDomainEvent("principal", id, "updated")
 	return 204, nil, nil
 }
 
@@ -307,6 +316,16 @@ func (h *Hub) deletePrincipal(r *http.Request, s *session) (int, any, *apiError)
 		}
 	}
 	// この主体が待っている承認とジョブを閉じる(消えた依頼者を待ち続けない)。
+	var deniedApprovals []string
+	if rows, qerr := tx.Query(`SELECT id FROM approvals WHERE state='pending' AND (requester_id=? OR device_id=?)`, id, id); qerr == nil {
+		for rows.Next() {
+			var aid string
+			if rows.Scan(&aid) == nil {
+				deniedApprovals = append(deniedApprovals, aid)
+			}
+		}
+		rows.Close()
+	}
 	if _, err := tx.Exec(`UPDATE approvals SET state='denied' WHERE state='pending' AND (requester_id=? OR device_id=?)`, id, id); err != nil {
 		return 0, nil, errInternal
 	}
@@ -328,6 +347,13 @@ func (h *Hub) deletePrincipal(r *http.Request, s *session) (int, any, *apiError)
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "principal.delete", id, true, kind+" "+name)
+	for _, aid := range deniedApprovals {
+		h.publishDomainEvent("approval", aid, "denied")
+	}
+	if kind == "device" {
+		h.publishDomainEvent("sign", id, "cleared")
+	}
+	h.publishDomainEvent("principal", id, "deleted")
 	return 204, nil, nil
 }
 
@@ -401,11 +427,16 @@ func (h *Hub) issueToken(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "token.create", tid, true, "")
+	h.publishDomainEvent("principal", id, "token_created")
 	return 201, map[string]any{"id": tid, "token": tok}, nil
 }
 
 func (h *Hub) revokeToken(r *http.Request, s *session) (int, any, *apiError) {
 	id := r.PathValue("id")
+	var pid, typ string
+	if err := h.db.QueryRow(`SELECT principal_id,type FROM tokens WHERE id=?`, id).Scan(&pid, &typ); err != nil {
+		return 0, nil, errNotFound
+	}
 	res, err := h.db.Exec(`UPDATE tokens SET revoked_at=? WHERE id=? AND revoked_at IS NULL`, h.now().Unix(), id)
 	if err != nil {
 		return 0, nil, errInternal
@@ -414,6 +445,11 @@ func (h *Hub) revokeToken(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errNotFound
 	}
 	h.audit(s.ID, "token.revoke", id, true, "")
+	if typ == "session" {
+		h.publishDomainEvent("session", id, "revoked")
+	} else {
+		h.publishDomainEvent("principal", pid, "token_revoked")
+	}
 	return 204, nil, nil
 }
 
@@ -529,6 +565,7 @@ func (h *Hub) putGrants(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	detail, _ := json.Marshal(list)
 	h.audit(s.ID, "grants.replace", id, true, string(detail))
+	h.publishDomainEvent("principal", id, "grants_updated")
 	return 200, versioned{v + 1, list}, nil
 }
 
@@ -585,6 +622,7 @@ func (h *Hub) addStop(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	h.audit(s.ID, "stop.create", in.ID, true, in.Scope+" "+in.Target)
 	h.recordActivity("stop", s.ID, in.Target, "緊急停止を追加: "+in.Scope+" "+in.Target+" "+in.Reason, "stop", in.ID, true, "emergency_stop")
+	h.publishDomainEvent("stop", in.ID, "created")
 	return 201, in, nil
 }
 
@@ -599,6 +637,7 @@ func (h *Hub) deleteStop(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	h.audit(s.ID, "stop.delete", id, true, "")
 	h.recordActivity("stop", s.ID, "", "緊急停止を解除: "+id, "stop", id, false, "")
+	h.publishDomainEvent("stop", id, "deleted")
 	return 204, nil, nil
 }
 
@@ -642,6 +681,7 @@ func (h *Hub) putSettings(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	detail, _ := json.Marshal(in)
 	h.audit(s.ID, "settings.update", "", true, string(detail))
+	h.publishDomainEvent("settings", "settings", "updated")
 	return h.getSettings(r, s)
 }
 
@@ -1028,6 +1068,13 @@ func (h *Hub) adminRotateBoardID(r *http.Request, s *session) (int, any, *apiErr
 		h.notifyCallTrigger(callSeq, callID, targetID)
 	}
 	h.audit(s.ID, "admin.principal.board.rotate", targetID, true, fmt.Sprintf("mail=%t call=%t", in.NotifyMail, in.NotifyCall))
+	if mailID != "" {
+		h.publishDomainEvent("mail", mailID, "sent")
+	}
+	if callID != "" {
+		h.publishDomainEvent("call", callID, "pending")
+	}
+	h.publishDomainEvent("principal", targetID, "board_rotated")
 	if callID != "" {
 		h.publishBadges()
 	}
@@ -1076,6 +1123,7 @@ func (h *Hub) adminSetDeviceCapabilities(r *http.Request, s *session) (int, any,
 		return 0, nil, errNotFound
 	}
 	h.audit(s.ID, "admin.device.capabilities", id, true, in.OS+"/"+in.Display)
+	h.publishDomainEvent("principal", id, "capabilities_updated")
 	return 200, map[string]any{"id": id, "os": in.OS, "display": in.Display, "capabilities": caps}, nil
 }
 

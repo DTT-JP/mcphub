@@ -124,6 +124,7 @@ func (h *Hub) filePush(r *http.Request, s *session) (int, any, *apiError) {
 		h.db.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE id=?`, h.now().Unix(), id)
 		return 0, nil, errInternal
 	}
+	h.publishDomainEvent("transfer", id, "created")
 	return 202, map[string]any{"job_id": id, "state": state, "approval_id": approval}, nil
 }
 
@@ -170,6 +171,7 @@ func (h *Hub) filePull(r *http.Request, s *session) (int, any, *apiError) {
 		h.db.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE id=?`, h.now().Unix(), id)
 		return 0, nil, errInternal
 	}
+	h.publishDomainEvent("transfer", id, "created")
 	return 202, map[string]any{"job_id": id, "state": state, "approval_id": approval}, nil
 }
 
@@ -237,6 +239,7 @@ func (h *Hub) agentPushContent(r *http.Request, s *session) (int, any, *apiError
 		os.Remove(h.xferPath(id))
 		return 0, nil, fail(409, "conflict", "受信済みです")
 	}
+	h.publishDomainEvent("transfer", id, "received")
 	return 204, nil, nil
 }
 
@@ -360,6 +363,8 @@ func (h *Hub) finishTransfer(job, kind, requester string, reported []byte) (stri
 		}
 		h.audit(requester, "file.upload", id, true, "file_push")
 		h.emit(resFiles)
+		h.publishDomainEvent("file", id, "completed")
+		h.publishDomainEvent("transfer", job, "succeeded")
 		return "succeeded", ""
 	}
 	// file_pull: エージェントが照合した SHA-256 とサイズを、Hubの記録と突き合わせる
@@ -368,6 +373,7 @@ func (h *Hub) finishTransfer(job, kind, requester string, reported []byte) (stri
 	}
 	h.db.Exec(`UPDATE transfers SET received=2 WHERE job_id=?`, job)
 	h.audit(requester, "file.transfer.pull", job, true, t.FileID)
+	h.publishDomainEvent("transfer", job, "succeeded")
 	return "succeeded", ""
 }
 
@@ -379,5 +385,10 @@ func (h *Hub) onTerminalTransfer(job string) {
 	}
 	if t.Kind == "push" && t.Received != 2 {
 		h.dropTransferFile(job)
+	}
+	var st string
+	if h.db.QueryRow(`SELECT state FROM jobs WHERE id=?`, job).Scan(&st) == nil &&
+		(st == "failed" || st == "cancelled" || st == "unknown") {
+		h.publishDomainEvent("transfer", job, st)
 	}
 }
