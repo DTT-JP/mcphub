@@ -70,7 +70,7 @@ func loadConfig(path string) (config, error) {
 
 func saveConfig(path string, c config) error {
 	b, _ := json.MarshalIndent(c, "", "  ")
-	return os.WriteFile(path, b, 0o644)
+	return writeSecretFile(path, b)
 }
 
 func main() {
@@ -134,6 +134,9 @@ func main() {
 		}
 		return
 	}
+	// 旧版が作成した config.json / token.dat / agent.log が Users 読取可のまま
+	// 残っていれば制限し直す (Codex P1: PR #46)。昇格時のみ実際に変更する。
+	hardenStateFiles(*dir)
 	cfgPath := filepath.Join(*dir, "config.json")
 	store := tokenStore{path: filepath.Join(*dir, "token.dat"), seal: dpapiSeal, open: dpapiOpen}
 	if *unpair {
@@ -225,6 +228,11 @@ func main() {
 
 func newFileLogger(dir string) *log.Logger {
 	path := filepath.Join(dir, "agent.log")
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		// 新規作成時はフォルダの Users:(RX) を継承しないよう、ACL を設定した
+		// 空ファイルを先に作る。失敗しても下の OpenFile で作成を試みる。
+		_ = writeSecretFile(path, nil)
+	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return log.New(os.Stderr, "", log.LstdFlags)

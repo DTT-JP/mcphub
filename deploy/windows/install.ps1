@@ -10,8 +10,10 @@
 # やること:
 #   1. 管理者権限の確認
 #   2. インストール先 (既定: C:\Program Files\MCPHubAgent) に配置し、機密ファイルのみ管理者と SYSTEM 限定 ACL にする
-#      (フォルダ・exe・スクリプトは一般ユーザーが起動できるよう Users:(RX) を許可)
-#   3. タスクスケジューラに「ログオン時に最上位の特権で起動」を登録する (実ログオンユーザーを優先)
+#      (フォルダ・exe・スクリプトは一般ユーザーが起動できるよう Users:(RX) を許可。
+#       インストール時点でまだ無い token.dat / config.json / agent.log は、エージェントが作成時に同じ ACL を設定する)
+#   3. タスクスケジューラに「ログオン時に最上位の特権で起動」を登録する (実ログオンユーザーを優先。
+#      ACL 制限時は管理者/SYSTEM 限定の機密ファイルを読めるアカウントに限る)
 #   4. 端末が登録済みなら起動する(未登録なら登録後に起動する)
 #
 # 配置のあと、端末を登録するにはスタートメニューの「MCP Hub Agent」を起動するか、管理者 PowerShell で次を1回だけ実行:
@@ -61,6 +63,43 @@ function Resolve-InteractiveUser {
         }
     } catch {}
     return [Security.Principal.WindowsIdentity]::GetCurrent().Name
+}
+
+# アカウントが管理者 (インストール実行中の昇格アカウント自身、またはローカルの
+# Administrators グループ S-1-5-32-544 のメンバー。入れ子のグループも辿る) かを返す。
+# ACL 制限時 (hardacl) は管理者/SYSTEM 限定の config.json / token.dat を
+# 読めない標準ユーザーに常駐タスクを紐づけないために使う。
+function Test-IsAdministratorUser {
+    param([string]$Account)
+    if ([string]::IsNullOrWhiteSpace($Account)) { return $false }
+    if ($Account -ieq [Security.Principal.WindowsIdentity]::GetCurrent().Name) { return $true }
+    $TargetSid = $null
+    try {
+        $TargetSid = (New-Object System.Security.Principal.NTAccount($Account)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        return $false
+    }
+    if ([string]::IsNullOrWhiteSpace($TargetSid)) { return $false }
+    $Queue = New-Object System.Collections.Queue
+    $Queue.Enqueue('S-1-5-32-544')
+    $Seen = @{}
+    while ($Queue.Count -gt 0) {
+        $GroupSid = [string]$Queue.Dequeue()
+        if ($Seen.ContainsKey($GroupSid)) { continue }
+        $Seen[$GroupSid] = $true
+        try {
+            $GroupSidObj = New-Object System.Security.Principal.SecurityIdentifier($GroupSid)
+            $Members = Get-LocalGroupMember -SID $GroupSidObj -ErrorAction Stop
+        } catch {
+            continue
+        }
+        foreach ($M in $Members) {
+            if ($null -eq $M.SID) { continue }
+            if ($M.SID.Value -eq $TargetSid) { return $true }
+            if ($M.ObjectClass -eq 'Group') { $Queue.Enqueue([string]$M.SID.Value) }
+        }
+    }
+    return $false
 }
 
 # 既存のタスクとプロセスを止める
@@ -114,8 +153,17 @@ if (-not $NoAcl) {
 }
 
 if (-not $NoTask) {
-    # 別管理者の資格情報で UAC 昇格した場合でも、対話ログオン中の実ユーザーにタスクを紐づける
+    # 別管理者の資格情報で UAC 昇格した場合でも、対話ログオン中の実ユーザーにタスクを紐づける。
+    # ただし ACL 制限時 (hardacl) は、管理者/SYSTEM 限定にした config.json / token.dat を
+    # 読めない標準ユーザーに紐づけるとログオン時に読み込みで失敗する (Codex P2: PR #46)。
+    # その場合はインストールに使った管理者アカウントへ紐づける。
     $User = Resolve-InteractiveUser
+    if (-not $NoAcl -and -not (Test-IsAdministratorUser $User)) {
+        $AdminUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        Write-Warning ("ログオン中のユーザー '$User' は管理者ではないため、管理者と SYSTEM だけに制限された config.json / token.dat を読み取れません。")
+        Write-Warning ("タスクの登録先を、インストールに使った管理者アカウント '$AdminUser' に変更します (このアカウントでログオンすると自動起動します)。")
+        $User = $AdminUser
+    }
     $Action = New-ScheduledTaskAction -Execute $Exe -Argument "-dir `"$Dir`""
     $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
     $TaskPrincipal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Highest
