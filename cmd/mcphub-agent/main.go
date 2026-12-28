@@ -82,12 +82,17 @@ func main() {
 	consoleMode := flag.Bool("console", false, "コンソールで実行する (ペアリング画面などの GUI を使わない)")
 	doUpdate := flag.Bool("update", false, "DTT-JP/mcphub Releases から最新版へ自己更新する")
 	checkUpdate := flag.Bool("check-update", false, "DTT-JP/mcphub Releases で更新の有無だけ確認する")
+	elevatedAction := flag.String("elevated", "", "昇格ヘルパーとして実行する管理アクション (register-task / unregister-task / restart)")
+	elevatedLaunch := flag.Bool("elevated-launch", false, "内部用: 自動昇格再起動済みマーカー")
 	manifestURL := flag.String("manifest", os.Getenv("MCPHUB_UPDATE_MANIFEST"), "更新マニフェストの HTTPS URL (省略時は DTT-JP/mcphub Releases)")
 	pubKey := flag.String("pubkey", os.Getenv("MCPHUB_UPDATE_PUBKEY"), "Ed25519 公開鍵 (hex、任意)")
 	flag.Parse()
 	if *version {
 		cliPrint("mcphub-agent "+agentVersion, *consoleMode)
 		return
+	}
+	if *elevatedAction != "" {
+		os.Exit(handleElevatedAction(*dir, *elevatedAction))
 	}
 	if *checkUpdate || *doUpdate {
 		opts := selfupdate.Options{ExpectedPubKey: strings.TrimSpace(*pubKey)}
@@ -110,6 +115,23 @@ func main() {
 			os.Exit(1)
 		}
 		cliPrint(fmt.Sprintf("%s へ更新しました。エージェントを再起動してください。", res.LatestVersion), *consoleMode)
+		return
+	}
+	// 非昇格かつ ACL でフォルダ・設定ファイルを読めない場合は自動で UAC 昇格再起動する (#10)
+	if !*consoleMode && !*elevatedLaunch && !isProcessElevated() && !canReadDirOrConfig(*dir) {
+		extra := []string{"-elevated-launch"}
+		if *pair != "" {
+			extra = append(extra, "-pair", `"`+strings.ReplaceAll(*pair, `"`, `\"`)+`"`)
+		}
+		if *name != "" {
+			extra = append(extra, "-name", `"`+strings.ReplaceAll(*name, `"`, `\"`)+`"`)
+		}
+		if *unpair {
+			extra = append(extra, "-unpair")
+		}
+		if err := relaunchElevated(*dir, extra...); err != nil {
+			showErrorDialog("MCP Hub Agent", "管理者権限での起動がキャンセルされました。必要な場合は再度起動してください。")
+		}
 		return
 	}
 	cfgPath := filepath.Join(*dir, "config.json")
@@ -151,11 +173,17 @@ func main() {
 		pairDevice(ctx, base, n, cfgPath, store)
 		return
 	}
-	// 常駐
+	// 常駐: 多重起動を防ぎ、既起動なら状態画面を前面に出す
+	if !acquireSingleInstance() {
+		return
+	}
 	lg := newFileLogger(*dir)
 	cfg, err := loadConfig(cfgPath)
 	if err != nil {
 		lg.Println("config.json がありません。端末の登録が必要です。")
+		if !*consoleMode && runInitialPairPrompt(*dir, cfg.URL, cfg.Name) {
+			return
+		}
 		cliPrint("まだ端末が登録されていません。スタートメニューから「MCP Hub Agent」を起動するか、管理者権限で `mcphub-agent.exe -pair https://...` を実行して登録してください。", *consoleMode)
 		time.Sleep(3 * time.Second)
 		os.Exit(2)
@@ -163,9 +191,15 @@ func main() {
 	token, err := store.load()
 	if err != nil {
 		lg.Println("端末トークンがありません。端末の再登録が必要です。")
+		if !*consoleMode && runInitialPairPrompt(*dir, cfg.URL, cfg.Name) {
+			return
+		}
 		cliPrint("端末トークンがありません。スタートメニューから「MCP Hub Agent」を起動するか、管理者権限で `mcphub-agent.exe -pair <URL>` を実行して登録してください。", *consoleMode)
 		time.Sleep(3 * time.Second)
 		os.Exit(2)
+	}
+	if !*consoleMode && isProcessElevated() {
+		ensureAutostartTask(*dir)
 	}
 	c := newClient(cfg.URL, token)
 	agent := newAgent(c, newBackend(lg), lg)

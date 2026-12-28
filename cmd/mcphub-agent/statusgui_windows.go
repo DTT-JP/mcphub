@@ -35,12 +35,15 @@ const (
 	idBtnLog          = 217
 	idBtnQuit         = 218
 	idStatusHint      = 219
+	idBtnSettings     = 220
+	idBtnAutostart    = 221
+	idBtnRestartAdmin = 222
 	statusTimerID     = 1
 
-	wmEraseBkgnd    = 0x0014
-	mbYesNo         = 0x00000004
-	mbIconQuestion  = 0x00000020
-	idYes           = 6
+	wmEraseBkgnd   = 0x0014
+	mbYesNo        = 0x00000004
+	mbIconQuestion = 0x00000020
+	idYes          = 6
 )
 
 // winDRAWITEMSTRUCT matches Win32 tagDRAWITEMSTRUCT field order on x64.
@@ -58,11 +61,11 @@ type winDRAWITEMSTRUCT struct {
 }
 
 type paintStruct struct {
-	HDC        uintptr
-	FErase     int32
-	RcPaint    wRECT
-	FRestore   int32
-	FIncUpdate int32
+	HDC         uintptr
+	FErase      int32
+	RcPaint     wRECT
+	FRestore    int32
+	FIncUpdate  int32
 	RGBReserved [32]byte
 }
 
@@ -83,25 +86,28 @@ type statusWindow struct {
 	pcName string
 	quit   func()
 
-	dot            uintptr
-	lblStatus      uintptr
-	lblSubtitle    uintptr
-	lblHubKey      uintptr
-	lblHubVal      uintptr
-	lblPCKey       uintptr
-	lblPCVal       uintptr
-	lblVerKey      uintptr
-	lblVerVal      uintptr
-	lblContactKey  uintptr
-	lblContactVal  uintptr
-	lblUpdTitle    uintptr
-	lblUpdStatus   uintptr
-	btnCheckUpdate uintptr
-	btnApplyUpdate uintptr
-	btnToggle      uintptr
-	btnLog         uintptr
-	btnQuit        uintptr
-	lblHint        uintptr
+	dot             uintptr
+	lblStatus       uintptr
+	lblSubtitle     uintptr
+	lblHubKey       uintptr
+	lblHubVal       uintptr
+	lblPCKey        uintptr
+	lblPCVal        uintptr
+	lblVerKey       uintptr
+	lblVerVal       uintptr
+	lblContactKey   uintptr
+	lblContactVal   uintptr
+	lblUpdTitle     uintptr
+	lblUpdStatus    uintptr
+	btnCheckUpdate  uintptr
+	btnApplyUpdate  uintptr
+	btnToggle       uintptr
+	btnLog          uintptr
+	btnQuit         uintptr
+	btnSettings     uintptr
+	btnAutostart    uintptr
+	btnRestartAdmin uintptr
+	lblHint         uintptr
 
 	fontUI       uintptr
 	fontSmall    uintptr
@@ -121,6 +127,38 @@ type statusWindow struct {
 	updRect  wRECT
 }
 
+func autostartButtonLabel() string {
+	if isAutostartTaskRegistered() {
+		return "自動起動を解除"
+	}
+	return "自動起動を登録"
+}
+
+func toggleAutostartTask(dir string) {
+	action := "register-task"
+	if isAutostartTaskRegistered() {
+		action = "unregister-task"
+	}
+	if err := launchElevatedHelper(dir, action); err != nil {
+		showErrorDialog("MCP Hub Agent", "自動起動の設定を変更できませんでした: "+err.Error())
+	}
+}
+
+func restartAsAdmin(hwnd uintptr, dir string, quit func()) {
+	if err := launchElevatedHelper(dir, "restart"); err != nil {
+		showErrorDialog("MCP Hub Agent", "管理者として再起動できませんでした: "+err.Error())
+		return
+	}
+	if !isProcessElevated() {
+		if quit != nil {
+			quit()
+		}
+		if hwnd != 0 {
+			pDestroyWindow.Call(hwnd)
+		}
+	}
+}
+
 func statusWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 	s := &statusWin
 	switch msg {
@@ -133,6 +171,13 @@ func statusWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 			refreshStatusWindow()
 		case idBtnApplyUpdate:
 			confirmAndApplyUpdate(hwnd)
+		case idBtnSettings:
+			openSettingsDialog(hwnd, s.dir, s.hubURL, s.pcName)
+		case idBtnAutostart:
+			toggleAutostartTask(s.dir)
+			setControlText(s.btnAutostart, autostartButtonLabel())
+		case idBtnRestartAdmin:
+			restartAsAdmin(hwnd, s.dir, s.quit)
 		case idBtnLog:
 			openLogFile(s.dir)
 		case idBtnQuit:
@@ -271,7 +316,7 @@ func createStatusWindow(a *Agent, meta trayInfo, quit func()) uintptr {
 		return 0
 	}
 
-	const w96, h96 = 504, 412
+	const w96, h96 = 504, 456
 	style := uint32(wsOverlapped | wsCaption | wsSysMenu)
 	hwnd, _, _ := pCreateWindowExW.Call(wsExDlgModal,
 		uintptr(unsafe.Pointer(className)),
@@ -343,12 +388,21 @@ func (s *statusWindow) buildControls() {
 	s.btnApplyUpdate = createControl(hwnd, "BUTTON", "アップデート適用", btn, x(152), x(274), x(136), x(26), idBtnApplyUpdate, s.fontSmall)
 
 	// Primary action bar
-	s.btnToggle = createControl(hwnd, "BUTTON", "一時停止する", btn, x(20), x(324), x(132), x(32), idBtnToggle, s.fontUI)
-	s.btnLog = createControl(hwnd, "BUTTON", "ログを開く", btn, x(160), x(324), x(106), x(32), idBtnLog, s.fontUI)
-	s.btnQuit = createControl(hwnd, "BUTTON", "終了", btn, x(372), x(324), x(96), x(32), idBtnQuit, s.fontUI)
+	s.btnToggle = createControl(hwnd, "BUTTON", "一時停止する", btn, x(20), x(322), x(132), x(30), idBtnToggle, s.fontUI)
+	s.btnLog = createControl(hwnd, "BUTTON", "ログを開く", btn, x(160), x(322), x(106), x(30), idBtnLog, s.fontUI)
+	s.btnQuit = createControl(hwnd, "BUTTON", "終了", btn, x(372), x(322), x(96), x(30), idBtnQuit, s.fontUI)
 
-	s.lblHint = createControl(hwnd, "STATIC", "× で閉じても通知領域に常駐します（更新確認は6時間ごと・DTT-JP/mcphub）。",
-		child|ssLeft|ssNoPrefix, x(20), x(364), x(452), x(18), idStatusHint, s.fontSmall)
+	// Secondary management bar (#4 / #10)
+	s.btnSettings = createControl(hwnd, "BUTTON", "設定を変更", btn, x(20), x(360), x(124), x(28), idBtnSettings, s.fontSmall)
+	s.btnAutostart = createControl(hwnd, "BUTTON", autostartButtonLabel(), btn, x(152), x(360), x(132), x(28), idBtnAutostart, s.fontSmall)
+	s.btnRestartAdmin = createControl(hwnd, "BUTTON", "管理者として再起動", btn, x(292), x(360), x(176), x(28), idBtnRestartAdmin, s.fontSmall)
+
+	hint := "× で閉じても通知領域に常駐します（更新確認は6時間ごと・DTT-JP/mcphub）。"
+	if !isProcessElevated() {
+		hint = "現在は標準権限で動作中。管理者コマンドは使えません。"
+	}
+	s.lblHint = createControl(hwnd, "STATIC", hint,
+		child|ssLeft|ssNoPrefix, x(20), x(398), x(452), x(18), idStatusHint, s.fontSmall)
 
 	pSetTimer.Call(hwnd, statusTimerID, 1000, 0)
 }
