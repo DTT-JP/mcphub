@@ -31,24 +31,37 @@ func (s tokenStore) save(token string) error {
 		return errors.New("一時ファイルを作れません")
 	}
 	tmpName := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return errors.New("トークンを書けません")
+	}
 	ok := false
 	defer func() {
 		if !ok {
-			os.Remove(tmpName)
+			_ = os.Remove(tmpName)
 		}
 	}()
-	if _, err := tmp.Write(sealed); err != nil {
-		tmp.Close()
+	// 一時ファイルはフォルダの Users:(RX) を継承するので、暗号文を書く前に
+	// 管理者/SYSTEM 限定 ACL にする (rename 後もその ACL が残る)。
+	if err := restrictSecretFile(tmpName); err != nil {
+		return errors.New("トークンを保護できません")
+	}
+	f, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
 		return errors.New("トークンを書けません")
 	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+	if _, err := f.Write(sealed); err != nil {
+		_ = f.Close()
 		return errors.New("トークンを書けません")
 	}
-	if err := tmp.Close(); err != nil {
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
 		return errors.New("トークンを書けません")
 	}
-	os.Chmod(tmpName, 0o600)
+	if err := f.Close(); err != nil {
+		return errors.New("トークンを書けません")
+	}
+	_ = os.Chmod(tmpName, 0o600)
 	if err := os.Rename(tmpName, s.path); err != nil {
 		return errors.New("トークンを置き換えられません")
 	}

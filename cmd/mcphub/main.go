@@ -107,6 +107,39 @@ func runStatus(cfgPath string) error {
 	return nil
 }
 
+// checkDataDirWritable verifies that data_dir is usable. Normal startup creates
+// it with os.MkdirAll(c.DataDir, 0o700) before opening the database, so when
+// data_dir (or some of its parents) does not exist yet the nearest existing
+// directory is probed instead of failing with ENOENT. Nothing is created.
+func checkDataDirWritable(dataDir string) error {
+	probe := filepath.Clean(dataDir)
+	for {
+		fi, err := os.Stat(probe)
+		if err == nil {
+			if !fi.IsDir() {
+				return fmt.Errorf("%s はディレクトリではありません", probe)
+			}
+			break
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			return err
+		}
+		probe = parent
+	}
+	f, err := os.CreateTemp(probe, ".mcphub-doctor-*")
+	if err != nil {
+		return fmt.Errorf("ディレクトリ %s に書き込めません: %w", probe, err)
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return nil
+}
+
 func runDoctor(cfgPath string) error {
 	fmt.Printf("mcphub doctor (v%s)\n", hubVersion)
 	ok := true
@@ -131,7 +164,7 @@ func runDoctor(cfgPath string) error {
 	if c.DataDir == "" {
 		fmt.Println("[NG] data_dir が空です")
 		ok = false
-	} else if err := selfupdate.CheckWritable(filepath.Join(c.DataDir, "mcphub.db")); err != nil {
+	} else if err := checkDataDirWritable(c.DataDir); err != nil {
 		fmt.Printf("[NG] data_dir 書込不可 (%s): %v\n", c.DataDir, err)
 		ok = false
 	} else {

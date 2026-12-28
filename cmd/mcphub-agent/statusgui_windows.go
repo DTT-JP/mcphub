@@ -465,7 +465,7 @@ func shellExecute(verb, file, args, dir string, show int) error {
 func openLogFile(dir string) {
 	p := filepath.Join(dir, "agent.log")
 	if _, err := os.Stat(p); err != nil {
-		_ = os.WriteFile(p, []byte{}, 0o600)
+		_ = writeSecretFile(p, nil)
 	}
 	if err := shellExecute("open", p, "", dir, swShowNormal); err != nil {
 		_ = shellExecute("open", "notepad.exe", `"`+p+`"`, dir, swShowNormal)
