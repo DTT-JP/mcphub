@@ -434,7 +434,7 @@ func (h *Hub) cors(next http.Handler) http.Handler {
 			head := w.Header()
 			head.Set("Access-Control-Allow-Origin", o)
 			head.Set("Vary", "Origin")
-			head.Set("Access-Control-Expose-Headers", "ETag, Content-Range, Content-Disposition")
+			head.Set("Access-Control-Expose-Headers", "ETag, Content-Range, Content-Disposition, X-Mcphub-Capture-Id, X-Mcphub-Width, X-Mcphub-Height, X-Mcphub-Rect-X, X-Mcphub-Rect-Y, X-Mcphub-Rect-Width, X-Mcphub-Rect-Height, X-Mcphub-Window-Title, X-Mcphub-App")
 			if r.Method == http.MethodOptions {
 				head.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE")
 				head.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Challenge, X-Client-Signature, X-User-Signature, If-Match, Idempotency-Key, Range, X-Poll-Secret, Last-Event-ID, Cache-Control")

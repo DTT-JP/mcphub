@@ -2,11 +2,9 @@
 package hub
 
 import (
-	"bytes"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
-	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -93,7 +91,7 @@ func (h *Hub) submit(s *session, device, kind, summary string, args map[string]a
 }
 
 func (h *Hub) submitWithReason(s *session, device, kind, summary, reason string, args map[string]any, timeout int64, access ...Access) (id, state, approval string, e *apiError) {
-	return h.submitOpts(s, device, kind, summary, reason, args, timeout, false, access...)
+	return h.submitOpts(s, device, kind, summary, reason, args, timeout, false, nil, access...)
 }
 
 // evaluateQuiet は記録なしで権限を判定する (ライブ画面監視用)。判定内容は evaluate と同じ。
@@ -111,7 +109,8 @@ func (h *Hub) evaluateQuiet(p Principal, list ...Access) (ok bool, needApproval 
 
 // submitOpts は quiet=true のとき、権限判定・停止・オンライン確認は同じまま、
 // 監査ログ・アクティビティ記録を省き、承認待ちは作らず承認必須エラーにする (ライブ画面監視用)。
-func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args map[string]any, timeout int64, quiet bool, access ...Access) (id, state, approval string, e *apiError) {
+// liveCh は quiet (ライブ撮影) のとき、ディスパッチ前に登録した待機チャネルの受け取り先。
+func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args map[string]any, timeout int64, quiet bool, liveCh *<-chan liveResult, access ...Access) (id, state, approval string, e *apiError) {
 	h.sweepJobs()
 	var ok bool
 	var need []string
@@ -185,6 +184,16 @@ func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args 
 			h.recordActivity("input", s.ID, device, excerptText(actSummary, 100), "job", id, false, "")
 		}
 	}
+	if quiet {
+		// quiet はライブ画面用。エージェントがディスパッチ後にフレームを push できるよう、
+		// signal の前に待機チャネルを用意し、その実体を呼び出し元へ渡す (取り違え防止)。
+		ch := h.registerLiveWaiter(id)
+		if liveCh != nil {
+			*liveCh = ch
+		}
+		h.signal()
+		return id, state, approval, nil
+	}
 	h.publishJobEvent(id)
 	h.signal()
 	return id, state, approval, nil
@@ -192,12 +201,8 @@ func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args 
 
 // run はすぐ終わる操作を待って、エージェントの結果(JSON)をそのまま返す。
 func (h *Hub) run(r *http.Request, s *session, device, kind, summary string, args map[string]any, access Access) (int, any, *apiError) {
-	return h.runOpts(r, s, device, kind, summary, args, access, false)
-}
-
-func (h *Hub) runOpts(r *http.Request, s *session, device, kind, summary string, args map[string]any, access Access, quiet bool) (int, any, *apiError) {
 	wait := h.setting("agent_request_timeout_sec")
-	id, state, approval, e := h.submitOpts(s, device, kind, summary, "", args, wait, quiet, access)
+	id, state, approval, e := h.submitOpts(s, device, kind, summary, "", args, wait, false, nil, access)
 	if e != nil {
 		return 0, nil, e
 	}
@@ -379,30 +384,18 @@ func (h *Hub) listWindows(r *http.Request, s *session) (int, any, *apiError) {
 
 func (h *Hub) screenshot(r *http.Request, s *session) (int, any, *apiError) {
 	// v0.2.1: ライブ画面監視 (query ?live=1 / body {"live":true})。
-	// 管理者セッションのときだけ有効で、per-frame の screen_logs 画像保存と監査ログを省き、
+	// v0.2.2: format / quality / max_width / binary を追加 (#26, #27)。
+	// ライブは管理者セッションのときだけ有効で、per-frame の screen_logs 画像保存と監査ログを省き、
 	// 監査は live_screenshot_audit_sec 秒ごとに1回だけ記録する。権限・停止・署名確認は通常と同一。
-	live := false
-	if v, present, ok := parseOptionalBool(r.URL.Query().Get("live")); ok && present && v {
-		live = true
-	}
 	body, e := readBody(r)
 	if e != nil {
 		return 0, nil, e
 	}
-	if len(bytes.TrimSpace(body)) > 0 {
-		var in struct {
-			Live bool `json:"live"`
-		}
-		d := json.NewDecoder(bytes.NewReader(body))
-		d.DisallowUnknownFields()
-		if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
-			return 0, nil, errBad
-		}
-		if in.Live {
-			live = true
-		}
+	opts, e := parseScreenshotReqOpts(r, body)
+	if e != nil {
+		return 0, nil, e
 	}
-	honorLive := live && s.Kind == "admin" && s.Type == "session"
+	honorLive := opts.Live && s.Kind == "admin" && s.Type == "session"
 	var dev string
 	if honorLive {
 		dev, e = h.visibleDeviceQuiet(r, s)
@@ -414,14 +407,19 @@ func (h *Hub) screenshot(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	winID := r.PathValue("window_id")
 	if honorLive {
-		code, res, ae := h.runOpts(r, s, dev, "screenshot", "ウィンドウの撮影 (ライブ)", map[string]any{"window_id": winID},
-			Access{Permission: "screen.view", DeviceID: dev}, true)
+		h.applyScreenshotDefaults(&opts, true)
+		code, res, ae := h.runLiveScreenshot(r, s, dev, winID, opts)
 		if code == 200 {
 			h.auditLiveScreenshot(s, dev, winID)
 		}
 		return code, res, ae
 	}
-	code, bodyOut, ae := h.run(r, s, dev, "screenshot", "ウィンドウの撮影", map[string]any{"window_id": winID},
+	// 通常撮影で quality 未指定なら、設定の既定画質を渡す（PNG が上限超過で JPEG へ自動フォールバックする時にも使う）
+	if opts.Quality == 0 {
+		opts.Quality = int(h.setting("screenshot_jpeg_quality"))
+	}
+	args := screenshotJobArgs(winID, opts, false)
+	code, bodyOut, ae := h.run(r, s, dev, "screenshot", "ウィンドウの撮影", args,
 		Access{Permission: "screen.view", DeviceID: dev})
 	if code == 200 {
 		if raw, ok := bodyOut.(json.RawMessage); ok {
@@ -830,8 +828,15 @@ func (h *Hub) dispatch(device string) (jobs []map[string]any, cancel []string) {
 				winTitle, app = h.lookupDeviceWindow(device, wid)
 			}
 			detailJSON := buildJobDetailJSON(q.kind, q.args, winTitle, app)
-			// 本文(書き込むファイルや入力文字)は渡したら消す
-			kept, _ := json.Marshal(jobArgs{Access: a.Access, Timeout: a.Timeout})
+			// 本文(書き込むファイルや入力文字)は渡したら消す。
+			// ライブ画面のジョブだけは、job_output 保存・SSE 省略の判定用に live フラグだけ残す (#27)。
+			var keptArgs map[string]any
+			if q.kind == "screenshot" {
+				if live, _ := a.Args["live"].(bool); live {
+					keptArgs = map[string]any{"live": true}
+				}
+			}
+			kept, _ := json.Marshal(jobArgs{Access: a.Access, Args: keptArgs, Timeout: a.Timeout})
 			res, err := h.db.Exec(`UPDATE jobs SET state='running',args=?,detail=CASE WHEN detail='' THEN ? ELSE detail END,deadline=?,updated_at=? WHERE id=? AND state='queued'`,
 				string(kept), detailJSON, now+a.Timeout+h.setting("agent_offline_stop_sec"), now, q.id)
 			if err != nil {
@@ -883,19 +888,21 @@ func (h *Hub) jobEvent(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errBad
 	}
 	id := r.PathValue("id")
-	var kind, state, requester string
-	if h.db.QueryRow(`SELECT kind,state,requester_id FROM jobs WHERE id=? AND device_id=?`, id, s.ID).Scan(&kind, &state, &requester) != nil {
+	var kind, state, requester, argsRaw string
+	if h.db.QueryRow(`SELECT kind,state,requester_id,coalesce(args,'') FROM jobs WHERE id=? AND device_id=?`, id, s.ID).Scan(&kind, &state, &requester, &argsRaw) != nil {
 		return 0, nil, errNotFound
 	}
 	if state != "running" {
 		return 0, nil, fail(409, "conflict", "実行中ではありません")
 	}
+	// ライブ撮影は stdout の画像 (base64 JSON) を job_output に保存せず、待機中の要求へ直接渡す (#27)
+	live := kind == "screenshot" && jobArgsLive(argsRaw)
 	// コマンドの出力は古い方から捨てる。結果を返す操作は、上限を超えたら失敗にする
 	limit := h.setting("job_output_max_bytes")
 	if kind != "command" {
 		limit = max(h.setting("screenshot_max_bytes"), h.setting("device_file_max_bytes"))*4/3 + 4096
 	}
-	if len(in.Data) > 0 {
+	if len(in.Data) > 0 && !(live && in.Stream == "stdout") {
 		if _, err := h.db.Exec(`INSERT OR IGNORE INTO job_output(job_id,seq,stream,data) VALUES(?,?,?,?)`, id, in.Seq, in.Stream, in.Data); err != nil {
 			return 0, nil, errInternal
 		}
@@ -939,6 +946,17 @@ func (h *Hub) jobEvent(r *http.Request, s *session) (int, any, *apiError) {
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return 0, nil, fail(409, "conflict", "ジョブは既に終了しています")
+		}
+		if live {
+			switch {
+			case in.State == "succeeded" && len(in.Data) > 0:
+				// 旧エージェント (push しない) は JSON で返してくるので、ライブフレームとして直接渡す
+				if f, ok := liveFrameFromJSON(in.Data); ok {
+					h.deliverLiveFrame(id, f)
+				}
+			case in.State == "failed" || in.State == "cancelled" || in.State == "unknown":
+				h.deliverLiveError(id, agentError(in.Data, in.State))
+			}
 		}
 		if in.State == "succeeded" && (kind == "input" || kind == "window_state") {
 			h.applyWindowMetaFromOutput(id, s.ID, "", h.output(id, "stdout"))

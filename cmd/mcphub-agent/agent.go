@@ -462,9 +462,22 @@ func (a *Agent) execute(ctx context.Context, j job, em *emitter) (*execResult, e
 		b, err := json.Marshal(ws)
 		return &execResult{stdout: b}, err
 	case "screenshot":
-		c, err := a.screenshot(strArg(j.Args, "window_id"))
+		opts, je := normalizeCaptureOpts(strArg(j.Args, "format"), int(numArg(j.Args, "quality", 0)), int(numArg(j.Args, "max_width", 0)))
+		if je != nil {
+			return nil, je
+		}
+		c, err := a.screenshotWithOpts(strArg(j.Args, "window_id"), opts)
 		if err != nil {
 			return nil, err
+		}
+		if boolArg(j.Args, "live") {
+			uctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			err := a.c.uploadLive(uctx, j.ID, c)
+			cancel()
+			if err != nil {
+				return nil, asJobError(err)
+			}
+			return &execResult{stdout: []byte("{}")}, nil
 		}
 		b, _ := json.Marshal(c)
 		return &execResult{stdout: b}, nil

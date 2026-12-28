@@ -1091,6 +1091,14 @@ func (h *Hub) jobItemByID(id string) (map[string]any, bool) {
 }
 
 func (h *Hub) publishJobEvent(id string) {
+	// ライブ画面のジョブは毎フレームの SSE 配信を省く (#27)
+	if h.isLiveJob(id) {
+		return
+	}
+	var argsRaw string
+	if h.db.QueryRow(`SELECT coalesce(args,'') FROM jobs WHERE id=?`, id).Scan(&argsRaw) == nil && jobArgsLive(argsRaw) {
+		return
+	}
 	if item, ok := h.jobItemByID(id); ok {
 		h.publishTypedEvent("job", item)
 	}

@@ -383,5 +383,20 @@
     "default": 30,
     "min": 5,
     "max": 300
+  },
+  "live_screenshot_quality": {
+    "default": 70,
+    "min": 1,
+    "max": 100
+  },
+  "live_screenshot_max_width": {
+    "default": 1280,
+    "min": 320,
+    "max": 3840
+  },
+  "screenshot_jpeg_quality": {
+    "default": 80,
+    "min": 1,
+    "max": 100
   }
 }

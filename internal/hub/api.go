@@ -149,6 +149,9 @@ func (h *Hub) wrap(level string, fn handler) http.HandlerFunc {
 			case r.Pattern == eventPattern && s.Kind == "device":
 				large = h.defs["screenshot_max_bytes"].Max * 2
 				readTimeout = h.seconds("upload_part_timeout_sec")
+			case r.Pattern == "POST "+agentLivePattern && s.Kind == "device":
+				large = h.defs["screenshot_max_bytes"].Max
+				readTimeout = h.seconds("upload_part_timeout_sec")
 			case r.Pattern == "PUT "+agentContentPattern && s.Kind == "device":
 				large = h.defs["transfer_max_bytes"].Max
 				readTimeout = h.seconds("transfer_timeout_sec")
@@ -189,6 +192,10 @@ func (h *Hub) wrap(level string, fn handler) http.HandlerFunc {
 				}
 				if d, ok := v.(download); ok {
 					serveFile(w, r, d)
+					return
+				}
+				if f, ok := v.(*liveFrame); ok {
+					serveLiveFrame(w, f)
 					return
 				}
 				write(w, status, v)
@@ -254,6 +261,7 @@ func (h *Hub) Handler() http.Handler {
 		"POST /api/v1/devices/{id}/file-pull":                   {"api", h.filePull},
 		"PUT " + agentContentPattern:                            {"agent", h.agentPushContent},
 		"GET " + agentContentPattern:                            {"agent", h.agentPullContent},
+		"POST " + agentLivePattern:                              {"agent", h.agentPushLiveFrame},
 		"GET /api/v1/jobs/{id}":                                 {"api", h.getJob},
 		"DELETE /api/v1/jobs/{id}":                              {"api", h.cancelJob},
 		"GET /api/v1/devices/{id}/files":                        {"api", h.deviceFile("file.read", "file_read")},
@@ -455,9 +463,10 @@ func isLiveScreenshotRequest(r *http.Request) bool {
 	return screenshotBodyLive(r)
 }
 
-// screenshotBodyLive は screenshot の本文が {"live":true} かを判定する。
+// screenshotBodyLive は screenshot の本文が live 指定かを判定する。
 // 後続のハンドラ (idempotent / screenshot) が同じ本文を読めるよう、読んだ本文はそのまま戻す。
 // 判定できない本文は false を返すだけで、本来の検証は screenshot() に任せる。
+// フィールドは parseScreenshotReqOpts と同じものを受ける (#26 の format/quality/max_width/binary)。
 func screenshotBodyLive(r *http.Request) bool {
 	if r.Body == nil || r.Body == http.NoBody {
 		return false
@@ -478,7 +487,11 @@ func screenshotBodyLive(r *http.Request) bool {
 		return false
 	}
 	var in struct {
-		Live bool `json:"live"`
+		Live     bool   `json:"live"`
+		Binary   bool   `json:"binary"`
+		Format   string `json:"format"`
+		Quality  int    `json:"quality"`
+		MaxWidth int    `json:"max_width"`
 	}
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.DisallowUnknownFields()
