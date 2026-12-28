@@ -211,6 +211,7 @@ func (h *Hub) login(r *http.Request, _ *session) (int, any, *apiError) {
 		return 0, nil, errInternal
 	}
 	tok, now := randString(32), h.now()
+	tid := randString(12)
 	nowUnix := now.Unix()
 	exp := now.Add(h.seconds("admin_session_sec")).Unix()
 	reauthUntil := now.Add(h.seconds("reauth_valid_sec")).Unix()
@@ -224,7 +225,7 @@ func (h *Hub) login(r *http.Request, _ *session) (int, any, *apiError) {
 		return 0, nil, errInternal
 	}
 	if _, err := tx.Exec(`INSERT INTO tokens(id,principal_id,hash,type,client_id,reauth_until,expires_at,created_at)
-		VALUES(?,?,?,'session',?,?,?,?)`, randString(12), owner, hashToken(tok), in.ClientID,
+		VALUES(?,?,?,'session',?,?,?,?)`, tid, owner, hashToken(tok), in.ClientID,
 		reauthUntil, exp, nowUnix); err != nil {
 		return 0, nil, errInternal
 	}
@@ -232,6 +233,7 @@ func (h *Hub) login(r *http.Request, _ *session) (int, any, *apiError) {
 		return 0, nil, errInternal
 	}
 	h.audit(owner, "auth.login", in.ClientID, true, "")
+	h.publishDomainEvent("session", tid, "login")
 	return 200, map[string]any{"token": tok, "expires_at": rfc(exp)}, nil
 }
 
@@ -242,6 +244,7 @@ func (h *Hub) logout(_ *http.Request, s *session) (int, any, *apiError) {
 	if _, err := h.db.Exec(`UPDATE tokens SET revoked_at=? WHERE id=?`, h.now().Unix(), s.TokenID); err != nil {
 		return 0, nil, errInternal
 	}
+	h.publishDomainEvent("session", s.TokenID, "logout")
 	return 204, nil, nil
 }
 
@@ -357,5 +360,6 @@ func (h *Hub) revokeClient(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "client.revoke", id, true, "")
+	h.publishDomainEvent("session", id, "revoked")
 	return 204, nil, nil
 }

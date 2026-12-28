@@ -107,6 +107,27 @@ paths:
   /api/admin/settings:
     get: {summary: 設定値と範囲を取得, x-permission: admin, responses: {'200': {description: OK}}}
     put: {summary: 設定値を変更(本人鍵の署名が必須), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: OK}, '400': {description: 範囲外か不明なキー}}}
+  /api/admin/mail:
+    get:
+      summary: "メール一覧 (box=inbox|sent|others|all|unread。Owner 基準でフォルダ絞込)"
+      description: |
+        v0.2.2 #41: box でフォルダ分け (inbox=to/cc/bcc に Owner、sent=sender=Owner、others=どちらでもない、all=全件、unread=Owner 宛て未読)。
+        box 省略時は従来どおり全件。既存の from / to / thread_id / ai_to_ai / q は維持。
+        一覧の各項目に read_by_owner (mail_recipients.read_at の有無) / thread_count / has_attachments を追加。
+        to_names / cc_names / bcc_names は既存の enrichment のまま。
+      x-permission: admin
+      parameters:
+        - {name: box, in: query, schema: {type: string, enum: [inbox, sent, others, all, unread]}}
+        - {name: from, in: query, schema: {type: string}}
+        - {name: to, in: query, schema: {type: string}}
+        - {name: thread_id, in: query, schema: {type: string}}
+        - {name: ai_to_ai, in: query, schema: {type: boolean}}
+        - {$ref: '#/components/parameters/After'}
+      responses: {'200': {description: OK}, '400': {description: 不正な box 等}}
+  /api/admin/mail/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {summary: "メール1件 (管理者が開いても既読状態は変えない)", x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
+    delete: {summary: "メール削除 (SSE mail deleted を配信)", x-permission: admin, responses: {'204': {description: OK}, '404': {description: 見つかりません}}}
   /api/admin/audit:
     get: {summary: 監査ログ(actor_name/actor_kind/target_type/target_label/read付き), x-permission: admin, parameters: [{$ref: '#/components/parameters/After'}], responses: {'200': {description: OK}}}
   /api/admin/audit/action-types:
@@ -314,15 +335,77 @@ paths:
     get: {summary: "掲示板スレッド1件(creator_name/posts[].author_name付き)", x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
   /api/admin/events:
     get:
-      summary: "管理者向け SSE (event: audit | activity | badges | screen_log | job)"
+      summary: "管理者向け SSE (event: audit | activity | badges | screen_log | job | mail | call | board | file | approval | stop | sign | pairing | principal | settings | ai_task | guide | session | transfer)"
       description: |
         v0.2.1: event 種別を分離。audit は従来どおり id: <audit seq> 付きで Last-Event-ID の再送対象。
         activity / badges / screen_log / job は id を付けず、それぞれ enrichment 済み JSON を data に載せる。
         閲覧系の admin.*.list / admin.*.read / admin.badges / admin.overview / admin.dashboard 等は
         監査 DB には記録するが SSE には流さない。
-        接続直後に現在の badges スナップショットを1回送る。
+        接続直後に現在の badges スナップショットを1回送る (unread_mail_owner を含む)。
+        v0.2.2 #39: 全ドメインの型付きイベントを追加。ペイロードは最小限の {id, state, at} で、
+        詳細はクライアントが該当 GET を1回呼ぶ。
+        - mail: 送信・既読・削除 (送信/既読/削除)
+        - call: 作成・claim/更新・done/failed/cancel/snooze・期限切れ sweep
+        - board: スレッド作成・投稿・ピン/ロック・削除
+        - file: アップロード完了・テキスト更新・削除
+        - approval: 作成・判定・期限切れ
+        - stop / sign / pairing / principal / settings / ai_task / guide / session / transfer
+        サーバーは 15 秒 heartbeat ごとに reauth_until を検証し、無効なら SSE を閉じる。
       x-permission: admin
       responses: {'200': {description: text/event-stream}}
+
+  # ---- v0.2.2 ガイド・変更提案 (#37) ----
+  /api/v1/guides:
+    get:
+      summary: "使い方ガイド一覧 (既定は見出しのみ。include_body=true で全本文一括)"
+      parameters:
+        - {name: include_body, in: query, schema: {type: boolean}}
+      responses: {'200': {description: "{items: [{id,title,summary,when_to_use}]} (include_body=true で body/version 等も)"}, '400': {description: 不正な include_body}}
+  /api/v1/guides/proposals:
+    get:
+      summary: "ガイド変更提案一覧 (?status=&guide_id=)"
+      description: "status は pending|approved|rejected|withdrawn。ai/human/admin トークンで閲覧可。"
+      parameters:
+        - {name: status, in: query, schema: {type: string, enum: [pending, approved, rejected, withdrawn]}}
+        - {name: guide_id, in: query, schema: {type: string}}
+      responses: {'200': {description: "{items: [proposal]}"}, '400': {description: 不正な status}}
+    post:
+      summary: "新規ガイドの create 提案 (ai/human 可)"
+      description: "{guide_id?, title, summary, when_to_use, body, base_version, note, revised_from?} → {id, proposal_id, guide_id, status, action}"
+      requestBody: {$ref: '#/components/requestBodies/Json'}
+      responses: {'201': {description: 提案ID}, '409': {description: 同じIDのガイドが既にある}}
+  /api/v1/guides/proposals/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      summary: "変更提案の詳細 (本文と差分用の current_guide / base_version_stale 付き)"
+      responses: {'200': {description: "proposal + current_guide + base_version_stale"}, '404': {description: 見つかりません}}
+  /api/v1/guides/proposals/{id}/withdraw:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post:
+      summary: "提案の取り下げ (提案者または Owner、pending のみ)"
+      responses: {'200': {description: "{id, status: withdrawn, guide_id}"}, '403': {description: 権限なし}, '409': {description: pending でない}}
+  /api/v1/guides/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      summary: "ガイド本文取得 (id=* または all=true で全ガイドの本文を一括返却)"
+      parameters:
+        - {name: all, in: query, schema: {type: boolean}}
+      responses: {'200': {description: "guide または {items: [...]}"}, '404': {description: 見つかりません}}
+  /api/v1/guides/{id}/proposals:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post:
+      summary: "既存ガイドの update 提案 (ai/human 可)"
+      description: "{title, summary, when_to_use, body, base_version, note, revised_from?} → {id, proposal_id, guide_id, status, action}"
+      requestBody: {$ref: '#/components/requestBodies/Json'}
+      responses: {'201': {description: 提案ID}, '404': {description: ガイドが見つかりません}}
+  /api/admin/guides/proposals/{id}/decision:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post:
+      summary: "変更提案の承認/拒否 (admin のみ。approve で新 version 更新 + audit guide.approve + SSE guide)"
+      description: "{decision: approve|reject, reason?}。reject でも提案は rejected として残り、revised_from 付きで再提出できる。"
+      x-permission: admin
+      requestBody: {$ref: '#/components/requestBodies/Json'}
+      responses: {'200': {description: "{id, status, guide_id, applied_version?}"}, '409': {description: すでに処理済み}}
 
   /mcp:
     post: {summary: MCPの入口(同じ権限チェックを通る。2026-07-28 の subscriptions/listen は SSE を返す), requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: JSON-RPC または text/event-stream}}}

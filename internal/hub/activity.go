@@ -444,12 +444,13 @@ func (h *Hub) adminReviewActivity(r *http.Request, s *session) (int, any, *apiEr
 // badgeCounts は /api/admin/badges と SSE event: badges で共通の件数スナップショット。
 func (h *Hub) badgeCounts(adminID string) map[string]any {
 	now := h.now().Unix()
-	var pendingApprovals, pendingPairings, pendingOAuth, unreadCalls, flaggedActivity, activeStops int64
+	var pendingApprovals, pendingPairings, pendingOAuth, unreadCalls, flaggedActivity, activeStops, unreadMailOwner int64
 	_ = h.db.QueryRow(`SELECT count(*) FROM approvals WHERE state='pending' AND (expires_at IS NULL OR expires_at>?)`, now).Scan(&pendingApprovals)
 	_ = h.db.QueryRow(`SELECT count(*) FROM codes WHERE type='pairing' AND used_at IS NULL AND expires_at>?`, now).Scan(&pendingPairings)
 	_ = h.db.QueryRow(`SELECT count(*) FROM codes WHERE type='oauth_request' AND used_at IS NULL AND expires_at>?`, now).Scan(&pendingOAuth)
 	if adminID != "" {
 		_ = h.db.QueryRow(`SELECT count(*) FROM calls WHERE target_id=? AND state='pending'`, adminID).Scan(&unreadCalls)
+		_ = h.db.QueryRow(`SELECT count(*) FROM mail_recipients WHERE principal_id=? AND read_at IS NULL`, adminID).Scan(&unreadMailOwner)
 	}
 	_ = h.db.QueryRow(`SELECT count(*) FROM activity WHERE flagged=1 AND reviewed=0`).Scan(&flaggedActivity)
 	_ = h.db.QueryRow(`SELECT count(*) FROM stops`).Scan(&activeStops)
@@ -463,6 +464,7 @@ func (h *Hub) badgeCounts(adminID string) map[string]any {
 		"pending_oauth":     pendingOAuth,
 		"unread_calls":      unreadCalls,
 		"unread_threads":    unreadThreads,
+		"unread_mail_owner": unreadMailOwner,
 		"flagged_activity":  flaggedActivity,
 		"active_stops":      activeStops,
 	}

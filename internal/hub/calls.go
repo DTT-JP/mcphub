@@ -154,6 +154,23 @@ func (h *Hub) resolveTarget(id string) string {
 // sweep は期限切れとlease切れを反映する。呼び出しを読み書きする前に必ず通す。
 func (h *Hub) sweep() error {
 	now := h.now().Unix()
+	collectIDs := func(q string, args ...any) []string {
+		rows, err := h.db.Query(q, args...)
+		if err != nil {
+			return nil
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close()
+		return ids
+	}
+	expiredIDs := collectIDs(`SELECT id FROM calls WHERE state IN('pending','claimed') AND expires_at<=?`, now)
+	releasedIDs := collectIDs(`SELECT id FROM calls WHERE state='claimed' AND expires_at>? AND lease_until<=?`, now, now)
 	r1, err := h.db.Exec(`UPDATE calls SET state='expired',claim_id=NULL,lease_until=NULL,updated_at=?
 		WHERE state IN('pending','claimed') AND expires_at<=?`, now, now)
 	if err != nil {
@@ -163,6 +180,12 @@ func (h *Hub) sweep() error {
 		WHERE state='claimed' AND lease_until<=?`, now, now)
 	n1, _ := r1.RowsAffected()
 	n2, _ := r2.RowsAffected()
+	for _, id := range expiredIDs {
+		h.publishDomainEvent("call", id, "expired")
+	}
+	for _, id := range releasedIDs {
+		h.publishDomainEvent("call", id, "pending")
+	}
 	if n1 > 0 || n2 > 0 {
 		h.publishBadges()
 	}
@@ -212,6 +235,7 @@ func (h *Hub) SweepReminders() {
 			seq, _ := insRes.LastInsertId()
 			h.audit(c.creator, "call.remind", c.id, true, remID)
 			h.emit(resCalls, c.creator)
+			h.publishDomainEvent("call", remID, "pending")
 			h.notifyCallTrigger(seq, remID, c.creator)
 			h.publishBadges()
 		}
@@ -361,6 +385,7 @@ func (h *Hub) createCall(r *http.Request, s *session) (int, any, *apiError) {
 	h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
 	h.emitActivityEvents([]activityPendingEvent{ev})
 	h.emit(resCalls, in.TargetID)
+	h.publishDomainEvent("call", cc.ID, "pending")
 	h.notifyCallTrigger(cc.Seq, cc.ID, in.TargetID)
 	out := map[string]any{"id": cc.ID, "call_id": cc.ID, "urgency": cc.Urgency, "expires_at": cc.ExpiresAt}
 	if cc.DowngradedReason != "" {
@@ -448,6 +473,9 @@ func (h *Hub) actCall(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	h.audit(s.ID, "call."+action, id, true, "")
 	h.emit(resCalls, creator, target)
+	if st, ok := out["state"].(string); ok {
+		h.publishDomainEvent("call", id, st)
+	}
 	h.publishBadges()
 	return 200, out, nil
 }

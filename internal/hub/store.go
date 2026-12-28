@@ -247,7 +247,11 @@ func Open(dbPath string) (*Hub, error) {
 		CREATE INDEX IF NOT EXISTS screen_logs_at ON screen_logs(at);
 		CREATE INDEX IF NOT EXISTS screen_logs_device ON screen_logs(device_id,seq);
 		CREATE INDEX IF NOT EXISTS screen_logs_capture ON screen_logs(capture_id);
-		CREATE TABLE IF NOT EXISTS device_windows(device_id TEXT NOT NULL, window_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', app TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY(device_id,window_id));`); err != nil {
+		CREATE TABLE IF NOT EXISTS device_windows(device_id TEXT NOT NULL, window_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', app TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY(device_id,window_id));
+		CREATE TABLE IF NOT EXISTS guides(id TEXT PRIMARY KEY, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', when_to_use TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'builtin', sort_order INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL DEFAULT '');
+		CREATE TABLE IF NOT EXISTS guide_proposals(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, guide_id TEXT NOT NULL, action TEXT NOT NULL, base_version INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', when_to_use TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', author_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, decided_by TEXT, decided_at INTEGER, decision_reason TEXT NOT NULL DEFAULT '', revised_from TEXT NOT NULL DEFAULT '', applied_version INTEGER);
+		CREATE INDEX IF NOT EXISTS guide_proposals_guide ON guide_proposals(guide_id, seq);
+		CREATE INDEX IF NOT EXISTS guide_proposals_status ON guide_proposals(status, seq);`); err != nil {
 		return nil, fmt.Errorf("schema index: %w", err)
 	}
 	// device 以外の主体に個別ボードIDが無ければ割り当てる
@@ -257,6 +261,10 @@ func Open(dbPath string) (*Hub, error) {
 	// 既存DBのadmin(Owner)に未設定の初期許可を補う(既存ルール保持・重複防止・挿入時のみgrants_version加算)
 	if err := h.ensureAdminGrants(); err != nil {
 		return nil, err
+	}
+	// builtin ガイドを冪等に投入する (既存の編集済みガイドは上書きしない)
+	if err := h.seedBuiltinGuides(); err != nil {
+		return nil, fmt.Errorf("guides seed: %w", err)
 	}
 	// 前回の起動で実行中だった依頼は続けられない
 	if _, err := db.Exec(`UPDATE ai_tasks SET state='failed',result='Hubが再起動しました' WHERE state='running'`); err != nil {
@@ -441,6 +449,7 @@ func (h *Hub) Cleanup() {
 	h.db.Exec(`DELETE FROM call_urgency_usage WHERE at<?`, h.now().Unix()-h.defs["call_urgency_window_sec"].Max)
 	h.db.Exec(`DELETE FROM ai_token_usage WHERE at<?`, h.now().AddDate(0, 0, -7).Unix())
 	h.cleanupUploads()
+	h.sweepExpiredSigns()
 	h.sweepJobs()
 	old := h.now().Add(-time.Duration(h.setting("history_retention_hours")) * time.Hour).Unix()
 	h.db.Exec(`DELETE FROM jobs WHERE state IN('succeeded','failed','cancelled','unknown') AND updated_at<?`, old)

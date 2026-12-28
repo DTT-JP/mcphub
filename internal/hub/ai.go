@@ -243,6 +243,7 @@ func (h *Hub) createAITask(r *http.Request, s *session) (int, any, *apiError) {
 		thinkLabel = fmt.Sprintf("budget=%d", *in.ThinkingBudget)
 	}
 	h.audit(s.ID, "ai.invoke", id, true, fmt.Sprintf("model=%s think=%s purpose=%s", in.Model, thinkLabel, in.Purpose))
+	h.publishDomainEvent("ai_task", id, "running")
 	go h.runAI(id, s.ID, candidates, parts, strings.ToLower(in.ThinkingLevel), in.ThinkingBudget, h.seconds("ai_task_timeout_sec"))
 	return 202, map[string]any{"task_id": id, "model": in.Model}, nil
 }
@@ -365,6 +366,7 @@ func (h *Hub) runAI(id, requester string, candidates []string, parts []any, thin
 	h.db.Exec(`UPDATE ai_tasks SET state=?,result=?,request=? WHERE id=? AND state='running'`, state, text, usedModel, id)
 	h.audit(requester, "ai.complete", id, state == "succeeded",
 		fmt.Sprintf("model=%s state=%s tokens=%d", usedModel, state, usage.TotalTokens))
+	h.publishDomainEvent("ai_task", id, state)
 }
 
 func (h *Hub) cancelAITask(id string) bool {

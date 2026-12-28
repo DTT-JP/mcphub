@@ -26,9 +26,12 @@ type tool struct {
 }
 
 var tools = []tool{
-	// ガイド (Skills / 必要なときだけ本文取得)
-	{"guides_list", "使い方ガイド一覧(軽量)", "GET", "/api/v1/guides", ""},
-	{"guide_get", "指定ガイドの本文を取得", "GET", "/api/v1/guides/{id}", "id:s!"},
+	// ガイド (Skills / 必要なときだけ本文取得・変更提案)
+	{"guides_list", "使い方ガイド一覧(軽量。include_body=trueで全本文一括)", "GET", "/api/v1/guides", "include_body:b"},
+	{"guide_get", "指定ガイドの本文を取得(id=\"*\"またはall=trueで全ガイド)", "GET", "/api/v1/guides/{id}", "id:s all:b"},
+	{"guide_propose", "ガイドの変更を提案(guide_idを指定で更新提案、省略で新規ガイド提案)", "POST", "/api/v1/guides/proposals", "guide_id:s title:s! summary:s when_to_use:s body:s! base_version:i note:s revised_from:s"},
+	{"guide_proposals_list", "ガイド変更提案一覧(status / guide_id で絞込)", "GET", "/api/v1/guides/proposals", "status:s guide_id:s"},
+	{"guide_proposal_get", "ガイド変更提案の詳細(差分用に現在のガイド本文も返す)", "GET", "/api/v1/guides/proposals/{id}", "id:s!"},
 	// 状況・事前確認
 	{"briefing", "自分・未読・端末(OS/能力/札)・停止・権限を一括取得", "GET", "/api/v1/briefing", ""},
 	{"check_access", "実行前の権限・承認要否・停止を判定", "POST", "/api/v1/access/check", "permission:s! device_id:s path:s"},
@@ -114,6 +117,22 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 		rest[k] = v
 	}
 	path := t.path
+	if t.name == "guide_propose" {
+		if gid, _ := rest["guide_id"].(string); gid != "" {
+			if gid == "." || gid == ".." {
+				return bad("guide_id が不正です")
+			}
+			path = "/api/v1/guides/" + url.PathEscape(gid) + "/proposals"
+			delete(rest, "guide_id")
+		}
+	}
+	if t.name == "guide_get" {
+		if v, _ := rest["id"].(string); v == "" {
+			if all, _ := rest["all"].(bool); all {
+				rest["id"] = "*"
+			}
+		}
+	}
 	for _, name := range []string{"id", "action", "device_id", "window_id"} {
 		if strings.Contains(path, "{"+name+"}") {
 			v, _ := rest[name].(string)
@@ -143,7 +162,7 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 		body, _ = json.Marshal(rest)
 		rest = map[string]any{}
 	}
-	for _, k := range []string{"order", "limit", "before", "after", "q", "since", "until", "path", "include_history", "box", "thread_id", "unread_only", "status", "pinned", "author", "tag", "owner", "model"} {
+	for _, k := range []string{"order", "limit", "before", "after", "q", "since", "until", "path", "include_history", "include_body", "box", "thread_id", "unread_only", "status", "pinned", "author", "tag", "owner", "model", "all", "guide_id"} {
 		if v := take(k); v != "" {
 			query.Set(k, v)
 		}

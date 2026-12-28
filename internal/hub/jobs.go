@@ -738,7 +738,20 @@ func (h *Hub) cancelJob(r *http.Request, s *session) (int, any, *apiError) {
 	now := h.now().Unix()
 	h.db.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE id=? AND state IN('queued','awaiting_approval')`, now, id)
 	h.db.Exec(`UPDATE jobs SET cancel=1 WHERE id=? AND state='running' AND cancel=0`, id)
+	var expiredApprovals []string
+	if rows, err := h.db.Query(`SELECT id FROM approvals WHERE job_id=? AND state='pending'`, id); err == nil {
+		for rows.Next() {
+			var aid string
+			if rows.Scan(&aid) == nil {
+				expiredApprovals = append(expiredApprovals, aid)
+			}
+		}
+		rows.Close()
+	}
 	h.db.Exec(`UPDATE approvals SET state='expired' WHERE job_id=? AND state='pending'`, id)
+	for _, aid := range expiredApprovals {
+		h.publishDomainEvent("approval", aid, "expired")
+	}
 	h.onTerminalTransfer(id)
 	var requester string
 	h.db.QueryRow(`SELECT requester_id FROM jobs WHERE id=?`, id).Scan(&requester)

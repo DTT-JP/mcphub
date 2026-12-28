@@ -107,5 +107,32 @@ func (h *Hub) putSign(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errInternal
 	}
 	h.audit(s.ID, "sign.set", id, true, in.State)
+	h.publishDomainEvent("sign", id, in.State)
 	return h.getSign(r, s)
+}
+
+// sweepExpiredSigns は期限切れの表札を削除し、SSE sign (expired) を配信する。
+func (h *Hub) sweepExpiredSigns() {
+	now := h.now().Unix()
+	rows, err := h.db.Query(`SELECT device_id FROM signs WHERE expires_at IS NOT NULL AND expires_at<=?`, now)
+	if err != nil {
+		return
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		return
+	}
+	if _, err := h.db.Exec(`DELETE FROM signs WHERE expires_at IS NOT NULL AND expires_at<=?`, now); err != nil {
+		return
+	}
+	for _, id := range ids {
+		h.publishDomainEvent("sign", id, "expired")
+	}
 }

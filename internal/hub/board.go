@@ -286,6 +286,7 @@ func (h *Hub) createBoardThread(r *http.Request, s *session) (int, any, *apiErro
 	for _, cc := range createdCalls {
 		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
 		h.emit(resCalls, cc.TargetID)
+		h.publishDomainEvent("call", cc.ID, "pending")
 		h.notifyCallTrigger(cc.Seq, cc.ID, cc.TargetID)
 	}
 	if len(createdCalls) > 0 {
@@ -373,6 +374,7 @@ func (h *Hub) createBoardPost(r *http.Request, s *session) (int, any, *apiError)
 	for _, cc := range createdCalls {
 		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
 		h.emit(resCalls, cc.TargetID)
+		h.publishDomainEvent("call", cc.ID, "pending")
 		h.notifyCallTrigger(cc.Seq, cc.ID, cc.TargetID)
 	}
 	if len(createdCalls) > 0 {
