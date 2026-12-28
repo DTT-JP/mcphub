@@ -96,7 +96,7 @@ sudo systemctl status mcphub --no-pager
 - `dist/` … ビルド済みバイナリと SHA256SUMS.txt
 - `.github/workflows/ci.yml` … テスト → 4バイナリのビルド → `mcphub-agent-setup.exe` を windows-latest でビルド → v* タグで Release 公開
 
-## ビルド(Go 1.25)
+## ビルド(Go 1.26.12)
 ```bash
 go mod tidy
 go test ./...

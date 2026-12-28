@@ -113,7 +113,7 @@ func TestJobsAndApproval(t *testing.T) {
 		e.want(want, "GET", files+url.QueryEscape(path), tok, "")
 	}
 	// つながっていないPCには依頼できない
-	e.clock = e.clock.Add(time.Minute)
+	e.clock.add(time.Minute)
 	e.want(503, "POST", jobs, tok, `{"command":"dir"}`)
 }
 
@@ -217,7 +217,7 @@ func TestOAuthCORSAndAI(t *testing.T) {
 	e.h.PublicURL, e.h.WebClientURL = "https://hub.test", "https://app.test"
 	h := e.h.Handler()
 	serve := func(method, path, ctype, body string, headers ...string) *httptest.ResponseRecorder {
-		e.clock = e.clock.Add(time.Second)
+		e.clock.add(time.Second)
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		r.Header.Set("Content-Type", ctype)
 		for i := 0; i+1 < len(headers); i += 2 {

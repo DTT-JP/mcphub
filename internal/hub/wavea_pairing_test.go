@@ -16,8 +16,8 @@ func freshHub(t *testing.T) (*env, *Hub) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { h.Close() })
-	e := &env{t: t, h: h, clock: time.Now(), keys: newKeys()}
-	h.now = func() time.Time { return e.clock }
+	e := &env{t: t, h: h, clock: newFakeClock(time.Now()), keys: newKeys()}
+	h.now = e.clock.now
 	return e, h
 }
 
@@ -224,7 +224,7 @@ func TestApprovePairingCodeErrors(t *testing.T) {
 		}
 	}
 	// 期限切れ
-	exp := e.clock.Add(-time.Minute).Unix()
+	exp := e.clock.now().Add(-time.Minute).Unix()
 	if _, err := h.db.Exec(`INSERT INTO codes(id,type,hash,data,expires_at) VALUES(?,?,?,?,?)`,
 		"exp-1", "pairing", hashToken("ABCD1234"), `{"Name":"x","Kind":"device"}`, exp); err != nil {
 		t.Fatal(err)

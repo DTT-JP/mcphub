@@ -156,7 +156,7 @@ func TestV018PairingNormalizeAndErrorCodes(t *testing.T) {
 	}
 
 	// Seed an expired 8-char pairing code using the real codes schema
-	exp := e.clock.Add(-1 * time.Minute).Unix()
+	exp := e.clock.now().Add(-1 * time.Minute).Unix()
 	if _, err := e.h.db.Exec(`INSERT INTO codes(id,type,hash,data,expires_at) VALUES(?,?,?,?,?)`, "c-exp-1", "pairing", hashToken("ABCD1234"), `{"name":"test"}`, exp); err != nil {
 		t.Fatal(err)
 	}

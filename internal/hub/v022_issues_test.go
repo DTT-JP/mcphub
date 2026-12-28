@@ -575,7 +575,7 @@ func TestIssue39SSETypedDomainEvents(t *testing.T) {
 	waitDomain(t, col, "sign", d.id, "cleared")
 	e.want(200, "PUT", "/api/v1/devices/"+d.id+"/sign", e.admin, `{"state":"in_use","reason":"sse2","ttl_sec":5}`)
 	waitDomain(t, col, "sign", d.id, "in_use")
-	e.clock = e.clock.Add(10 * time.Second)
+	e.clock.add(10 * time.Second)
 	e.h.sweepExpiredSigns()
 	waitDomain(t, col, "sign", d.id, "expired")
 

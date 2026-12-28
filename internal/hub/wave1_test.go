@@ -135,7 +135,7 @@ func TestLoginRevokesPreviousSessions(t *testing.T) {
 func TestCleanupDeletesExpiredNonOAuthTokens(t *testing.T) {
 	e := newEnv(t)
 	ownerID := adminID(e)
-	now := e.clock.Unix()
+	now := e.clock.now().Unix()
 	past := now - 10
 	future := now + 3600
 
@@ -179,14 +179,14 @@ func TestCleanupDeletesExpiredNonOAuthTokens(t *testing.T) {
 func TestAdminListSessionsExcludesExpired(t *testing.T) {
 	e := newEnv(t)
 	ownerID := adminID(e)
-	now := e.clock.Unix()
+	now := e.clock.now().Unix()
 	if _, err := e.h.db.Exec(
 		`INSERT INTO tokens(id,principal_id,hash,type,client_id,expires_at,created_at) VALUES(?,?,?,'session',?,?,?)`,
 		"expired-s", ownerID, hashToken("expired-tok"), e.clientID, now-1, now-100,
 	); err != nil {
 		t.Fatal(err)
 	}
-	e.clock = e.clock.Add(time.Second)
+	e.clock.add(time.Second)
 	e.reauth()
 	out := e.want(200, "GET", "/api/admin/sessions", e.admin, "")
 	items, _ := out["items"].([]any)

@@ -48,20 +48,20 @@ func TestCalls(t *testing.T) {
 		t.Fatalf("claim結果: %v", count)
 	}
 
-	e.clock = e.clock.Add(time.Duration(e.h.setting("call_lease_sec")) * time.Second) // lease切れ
+	e.clock.add(time.Duration(e.h.setting("call_lease_sec")) * time.Second) // lease切れ
 	claim := e.want(200, "POST", url+"claim", bTok, `{}`)["claim_id"].(string)
 	e.want(409, "POST", url+"done", bTok, `{"claim_id":"old"}`)
 	e.want(200, "POST", url+"renew", bTok, `{"claim_id":"`+claim+`"}`)
-	later := e.clock.Add(10 * time.Minute).UTC().Format(time.RFC3339)
+	later := e.clock.now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
 	e.want(200, "POST", url+"snooze", bTok, `{"claim_id":"`+claim+`","not_before":"`+later+`"}`)
 	e.want(409, "POST", url+"claim", bTok, `{}`)
-	e.clock = e.clock.Add(11 * time.Minute)
+	e.clock.add(11 * time.Minute)
 	claim = e.want(200, "POST", url+"claim", bTok, `{}`)["claim_id"].(string)
 	e.want(200, "POST", url+"done", bTok, `{"claim_id":"`+claim+`","result_ref":"ok"}`)
 	e.want(409, "POST", url+"cancel", aTok, `{}`)
 
 	id = e.want(201, "POST", "/api/v1/calls", aTok, create)["id"].(string)
-	e.clock = e.clock.Add(time.Duration(e.h.setting("call_expire_normal_sec")+60) * time.Second) // 期限切れ
+	e.clock.add(time.Duration(e.h.setting("call_expire_normal_sec")+60) * time.Second) // 期限切れ
 	e.want(409, "POST", "/api/v1/calls/"+id+"/claim", bTok, `{}`)
 
 	bid := e.want(200, "GET", "/api/v1/whoami", bTok, "")["board_id"].(string)
