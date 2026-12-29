@@ -19,8 +19,8 @@ func (stubBackend) Windows() ([]Window, error) {
 }
 func (stubBackend) WindowRect(string) (Rect, bool)     { return Rect{}, false }
 func (stubBackend) WindowMeta(string) (string, string) { return "", "" }
-func (stubBackend) Capture(string, int64, CaptureOpts) ([]byte, string, Rect, error) {
-	return nil, "", Rect{}, jobErr("unsupported", "この機能は Windows 版だけで動きます")
+func (stubBackend) Capture(string, int64, CaptureOpts) (CaptureFrame, error) {
+	return CaptureFrame{}, jobErr("unsupported", "この機能は Windows 版だけで動きます")
 }
 func (stubBackend) Input(InputOp, Rect) error {
 	return jobErr("unsupported", "この機能は Windows 版だけで動きます")

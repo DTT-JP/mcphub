@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -22,10 +23,6 @@ import (
 )
 
 type winBackend struct{}
-
-// captureHook は Windows.Graphics.Capture (WGC) を使う拡張ポイント。
-// 既定は nil で、PrintWindow / BitBlt を使う。将来 WGC 実装をここに差し込む。
-var captureHook func(hwnd uintptr, rect Rect) (img []byte, mime string, ok bool)
 
 // newBackend は Windows 用のバックエンドを作る。起動時に Per-Monitor DPI Aware v2 にする。
 func newBackend(_ *log.Logger) Backend {
@@ -245,16 +242,20 @@ func (winBackend) WindowMeta(windowID string) (title, app string) {
 
 // ---- 撮影 ----
 
-func (winBackend) Capture(windowID string, maxBytes int64, opts CaptureOpts) ([]byte, string, Rect, error) {
+// Capture はウィンドウ (window_id) または画面全体 (screen / screen:all / monitor:<n>) を撮る。
+// 既定 (opts.Mode == "") は WGC (Windows Graphics Capture) を試し、使えない・失敗したときは
+// 従来の PrintWindow / BitBlt (GDI) に自動でフォールバックする。
+// 実際に使われた方式とフォールバック理由を CaptureFrame.Mode / FallbackReason で返す。
+func (winBackend) Capture(windowID string, maxBytes int64, opts CaptureOpts) (CaptureFrame, error) {
 	if kind, index, special, je := parseScreenTarget(windowID); special {
 		if je != nil {
-			return nil, "", Rect{}, je
+			return CaptureFrame{}, je
 		}
 		return captureScreen(kind, index, maxBytes, opts)
 	}
 	hwnd, ok := hwndFromID(windowID)
 	if !ok {
-		return nil, "", Rect{}, jobErr("not_found", "ウィンドウがありません")
+		return CaptureFrame{}, jobErr("not_found", "ウィンドウがありません")
 	}
 	// 最小化中は復元してから撮る
 	if isIconic(hwnd) {
@@ -263,48 +264,79 @@ func (winBackend) Capture(windowID string, maxBytes int64, opts CaptureOpts) ([]
 	}
 	rect, ok := windowRect(hwnd)
 	if !ok || rect.Width <= 0 || rect.Height <= 0 {
-		return nil, "", Rect{}, jobErr("not_found", "ウィンドウを撮れません")
+		return CaptureFrame{}, jobErr("not_found", "ウィンドウを撮れません")
 	}
 	if rect.Width > 16384 || rect.Height > 16384 || int64(rect.Width)*int64(rect.Height) > 64*1024*1024 {
-		return nil, "", Rect{}, jobErr("too_large", "ウィンドウが大きすぎます")
+		return CaptureFrame{}, jobErr("too_large", "ウィンドウが大きすぎます")
 	}
-	if captureHook != nil { // WGC 拡張ポイント
-		if img, mime, ok := captureHook(hwnd, rect); ok {
-			return img, mime, rect, nil
-		}
-	}
-	rgba, err := grabWindowBGRA(hwnd, rect)
+	plan := newPlatformCapturePlan(opts.Mode, captureTargetWindow)
+	return runCapture(plan,
+		func() (CaptureFrame, error) {
+			// WGC: ウィンドウの合成結果を直接受け取る (重なりの影響を受けない)。
+			rgba, w, h, err := wgcCaptureWindow(hwnd)
+			if err != nil {
+				return CaptureFrame{}, err
+			}
+			return encodeCaptureFrame(rgba, w, h, rect, maxBytes, opts)
+		},
+		func() (CaptureFrame, error) {
+			// 従来の GDI 経路: PrintWindow → (失敗・真っ黒なら) BitBlt。
+			rgba, err := grabWindowBGRA(hwnd, rect)
+			if err != nil {
+				return CaptureFrame{}, err
+			}
+			return encodeCaptureFrame(rgba, rect.Width, rect.Height, rect, maxBytes, opts)
+		})
+}
+
+// encodeCaptureFrame は画素を PNG/JPEG にエンコードして CaptureFrame にする。
+// w, h は画素バッファの実寸法、rect は入力座標に使う元のウィンドウ/画面矩形 (WGC のフレームは
+// 枠を除いた寸法になることがあるので、両者を分けて扱う)。
+func encodeCaptureFrame(rgba []byte, w, h int, rect Rect, maxBytes int64, opts CaptureOpts) (CaptureFrame, error) {
+	img, mime, err := encodeCaptureRGBA(rgba, Rect{Width: w, Height: h}, maxBytes, opts)
 	if err != nil {
-		return nil, "", Rect{}, err
+		return CaptureFrame{}, err
 	}
-	img, mime, err := encodeCaptureRGBA(rgba, rect, maxBytes, opts)
-	if err != nil {
-		return nil, "", Rect{}, err
-	}
-	return img, mime, rect, nil
+	return CaptureFrame{Image: img, MimeType: mime, Rect: rect}, nil
 }
 
 // captureScreen は画面全体を撮る。kind は "screen"(主モニタ) / "all"(全モニタ) / "monitor"(番号指定)。
-func captureScreen(kind string, index int, maxBytes int64, opts CaptureOpts) ([]byte, string, Rect, error) {
+// "all" (仮想デスクトップ全体) は WGC の 1 項目にできないので常に GDI 経路になる。
+func captureScreen(kind string, index int, maxBytes int64, opts CaptureOpts) (CaptureFrame, error) {
 	rect, err := screenRectFor(kind, index)
 	if err != nil {
-		return nil, "", Rect{}, err
+		return CaptureFrame{}, err
 	}
 	if rect.Width <= 0 || rect.Height <= 0 {
-		return nil, "", Rect{}, jobErr("not_found", "撮影できる画面がありません")
+		return CaptureFrame{}, jobErr("not_found", "撮影できる画面がありません")
 	}
 	if rect.Width > 16384 || rect.Height > 16384 || int64(rect.Width)*int64(rect.Height) > 64*1024*1024 {
-		return nil, "", Rect{}, jobErr("too_large", "画面が大きすぎます")
+		return CaptureFrame{}, jobErr("too_large", "画面が大きすぎます")
 	}
-	rgba, err := grabScreenBGRA(rect)
-	if err != nil {
-		return nil, "", Rect{}, err
+	targetKind := captureTargetMonitor
+	if kind == "all" {
+		targetKind = captureTargetAll
 	}
-	img, mime, err := encodeCaptureRGBA(rgba, rect, maxBytes, opts)
-	if err != nil {
-		return nil, "", Rect{}, err
-	}
-	return img, mime, rect, nil
+	plan := newPlatformCapturePlan(opts.Mode, targetKind)
+	return runCapture(plan,
+		func() (CaptureFrame, error) {
+			hmon := monitorHandleFor(kind, index)
+			if hmon == 0 {
+				return CaptureFrame{}, wgcFail(wgcReasonCaptureFailed, errors.New("モニタのハンドルを取得できません"))
+			}
+			rgba, w, h, err := wgcCaptureMonitor(hmon)
+			if err != nil {
+				return CaptureFrame{}, err
+			}
+			return encodeCaptureFrame(rgba, w, h, rect, maxBytes, opts)
+		},
+		func() (CaptureFrame, error) {
+			rgba, err := grabScreenBGRA(rect)
+			if err != nil {
+				return CaptureFrame{}, err
+			}
+			return encodeCaptureFrame(rgba, rect.Width, rect.Height, rect, maxBytes, opts)
+		})
 }
 
 // screenRectFor は撮る画面の矩形を仮想デスクトップ座標で返す(左・上のモニタは負の座標)。

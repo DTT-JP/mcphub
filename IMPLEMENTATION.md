@@ -10,10 +10,10 @@
 - 済: ペアリング(-pair URL → コード表示 → 承認待ち → poll_secret で端末トークン取得)、トークンは DPAPI(`CRYPTPROTECT_LOCAL_MACHINE`)で暗号化保存、ログに出さない
 - 済: トレイアイコン(Shell_NotifyIconW)と「停止/再開」「終了」。停止中は heartbeat の stopped=true。heartbeat 応答の stopped=true、または一定時間 Hub とつながらないときは画面操作を止める
 - 済: heartbeat(`agent_offline_stop_sec` の 1/3 間隔、CPU/メモリ/version/stopped)、poll(25秒ロングポーリング)、events(seq 1〜、state/stdout/stderr/exit_code)、cancel でプロセスツリーごと停止(Job Object)
-- 済: 全 kind: `windows`(EnumWindows/プロセス/矩形/前面/最小化/昇格/モニタ/DPI)、`screenshot`(縮小なし、PrintWindow→BitBlt、最小化は復元、capture_id 発行、WGC 拡張ポイント `captureHook`)、`input`(Per-Monitor DPI Aware v2、capture_id 照合→stale_capture、重なり→obscured、UAC/ロック画面→secure_desktop、SendInput で click/double/right/middle/move/drag/scroll/keys/text)、`window_state`(focus/minimize/maximize/restore/move/resize/close)、`command`(elevated=false は explorer.exe のトークンを複製し CreateProcessWithTokenW。失敗時は昇格せず elevation_failed。elevated=true のみ管理者。タイムアウト・出力ストリーム・Job Object)、`file_read`/`file_write`/`file_delete`/`file_push`/`file_pull`
+- 済: 全 kind: `windows`(EnumWindows/プロセス/矩形/前面/最小化/昇格/モニタ/DPI)、`screenshot`(既定 WGC: Windows Graphics Capture を WinRT/D3D11 の COM を syscall で直接呼んで本実装。Windows 10 1903 未満・IsSupported=false・アクセス拒否・初期化失敗・最初のフレームのタイムアウト時は PrintWindow→BitBlt に自動フォールバック。最小化は復元、capture_id 発行、`capture_mode`(wgc|gdi) と `capture_fallback_reason` を応答 JSON に返す。`capture_mode` 引数 (auto|wgc|gdi) と環境変数 `MCPHUB_AGENT_CAPTURE_MODE` で方式を選べる。screen:all は WGC の1項目にできないため常に GDI。WGC が3回連続で失敗したら60秒休止して GDI を使う)、`input`(Per-Monitor DPI Aware v2、capture_id 照合→stale_capture、重なり→obscured、UAC/ロック画面→secure_desktop、SendInput で click/double/right/middle/move/drag/scroll/keys/text)、`window_state`(focus/minimize/maximize/restore/move/resize/close)、`command`(elevated=false は explorer.exe のトークンを複製し CreateProcessWithTokenW。失敗時は昇格せず elevation_failed。elevated=true のみ管理者。タイムアウト・出力ストリーム・Job Object)、`file_read`/`file_write`/`file_delete`/`file_push`/`file_pull`
 - 済: ファイル操作の安全確認: `GetFinalPathNameByHandleW` で実パスを解決して大文字小文字を除いて一致しなければ `path_mismatch`(リンク・ジャンクション・8.3形式を拒否)。予約名・末尾ドット/空白・ADS(`:`)・`..`・制御文字・ワイルドカードは最初から拒否。`file_write` は if_match 空なら新規作成のみ、あれば SHA-256 一致時のみアトミック置換。`file_delete` は空でないフォルダを削除しない
 - 済: `deploy/windows/install.ps1`(管理者確認→Program Files 配置→ACL を管理者/SYSTEM のみ→タスクスケジューラ「最上位の特権」ログオン時起動)、`uninstall.ps1`、`mcphub-agent.iss`(Inno Setup)
-- 未確認(実機 Windows が必要): WGC 本実装(拡張ポイントのみ)、PrintWindow/BitBlt の見た目、DPI/マルチモニタ、トレイの見た目、DPAPI の実機動作、CreateProcessWithTokenW の実機動作、UAC/ロック画面検出
+- 未確認(実機 Windows が必要): WGC 本実装の実機動作(Linux CI はクロスビルドとフォールバック/選択ロジックの単体テストまで。Windows 実機での WGC 撮影結果・重なり・ライブ fps、PrintWindow/BitBlt の見た目、DPI/マルチモニタ、トレイの見た目、DPAPI の実機動作、CreateProcessWithTokenW の実機動作、UAC/ロック画面検出
 
 ## 手順3(呼び出し・メール・表札)
 - 済: 作成、claim/renew/done/failed/snooze/cancel、lease切れと期限切れ、メール送受信、公開ボード、表札
@@ -163,7 +163,7 @@
 
 ## 未確認(実機が必要なもの)
 - Windows 実機での: トレイアイコンの表示・右クリックメニュー、PrintWindow/BitBlt の撮影結果と見た目、DPI/マルチモニタの座標、SendInput(キー・文字・ドラッグ・スクロール)、CreateProcessWithTokenW による通常権限起動、UAC/ロック画面の検出、DPAPI の暗号化保存、タスクスケジューラ登録、install.ps1/uninstall.ps1/Inno Setup
-- WGC(Windows.Graphics.Capture)の本実装(`captureHook` 拡張ポイントのみ用意)
+- WGC(Windows.Graphics.Capture)本実装の実機での動作確認(コンパイル・クロスビルド・選択/フォールバックの単体テストは Linux CI で確認済み。Windows 実機での撮影結果・重なり耐性・ライブ fps は未確認)
 - 実際の MCP クライアントでの subscriptions/listen(テストは httptest の SSE クライアントと curl 相当)
 - 実際の OAuth CIMD クライアントでの認可(DNS/HTTPS の実取得は自己署名証明書のテストサーバーで検証)
 - 実際の Gemini API、実際の Cloudflare Tunnel(keepalive の実効性は実環境で確認)

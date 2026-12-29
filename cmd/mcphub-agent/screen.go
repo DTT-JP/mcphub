@@ -46,6 +46,11 @@ type Capture struct {
 	// Width/Height はエンコード後の実画像の寸法 (max_width で縮小した値)。Rect は元のウィンドウ矩形。
 	Width  int `json:"width,omitempty"`
 	Height int `json:"height,omitempty"`
+	// CaptureMode は実際に使われた撮影方式 ("wgc" = Windows Graphics Capture / "gdi" = PrintWindow・BitBlt)。
+	// 追加フィールドなので、知らないクライアントは無視してよい。
+	CaptureMode string `json:"capture_mode,omitempty"`
+	// CaptureFallbackReason は WGC を使えず GDI に落ちた理由 (短いコード。例: wgc_unsupported / wgc_timeout)。
+	CaptureFallbackReason string `json:"capture_fallback_reason,omitempty"`
 	// Raw は生の画像バイト列 (JSON には出さない)。ライブ撮影の raw 送信で使う。
 	Raw []byte `json:"-"`
 }
@@ -59,11 +64,12 @@ func imageDimensions(data []byte) (w, h int) {
 	return cfg.Width, cfg.Height
 }
 
-// CaptureOpts は撮影の形式・画質・最大幅の指定 (#26)。
+// CaptureOpts は撮影の形式・画質・最大幅・撮影方式の指定 (#26, #75)。
 type CaptureOpts struct {
 	Format   string // "png" | "jpeg" (空なら PNG 優先、上限超過時のみ JPEG)
 	Quality  int    // JPEG 品質 1..100 (0 なら既定)
 	MaxWidth int    // 320..3840 (0 なら縮小しない)
+	Mode     string // "wgc" | "gdi" (空は auto: WGC を試して駄目なら GDI)
 }
 
 // downscaleNRGBA は幅 maxWidth に収まるよう縦横比を保って縮小する (最近傍サンプリング)。
@@ -91,7 +97,14 @@ func downscaleNRGBA(src *image.NRGBA, maxWidth int) *image.NRGBA {
 }
 
 // normalizeCaptureOpts は要求の format / quality / max_width を検証して正規化する。
+// 撮影方式は指定なし (auto) になる。
 func normalizeCaptureOpts(format string, quality, maxWidth int) (CaptureOpts, error) {
+	return normalizeCaptureOptsMode(format, quality, maxWidth, "")
+}
+
+// normalizeCaptureOptsMode は capture_mode (auto / wgc / gdi) も含めて正規化する。
+// 空文字と "auto" は「指定なし (auto)」として Mode="" になる。
+func normalizeCaptureOptsMode(format string, quality, maxWidth int, mode string) (CaptureOpts, error) {
 	f := strings.ToLower(strings.TrimSpace(format))
 	if f == "jpg" {
 		f = "jpeg"
@@ -105,8 +118,12 @@ func normalizeCaptureOpts(format string, quality, maxWidth int) (CaptureOpts, er
 	if maxWidth != 0 && (maxWidth < 320 || maxWidth > 3840) {
 		return CaptureOpts{}, jobErr("bad_args", "max_width は 320..3840 にしてください")
 	}
+	m, err := normalizeCaptureMode(mode)
+	if err != nil {
+		return CaptureOpts{}, err
+	}
 	// quality 未指定 (0) のときの既定は Hub が settings から決めて引数で渡す
-	return CaptureOpts{Format: f, Quality: quality, MaxWidth: maxWidth}, nil
+	return CaptureOpts{Format: f, Quality: quality, MaxWidth: maxWidth, Mode: m}, nil
 }
 
 type Point struct {
@@ -150,8 +167,9 @@ type Backend interface {
 	// WindowRect は今の見た目の矩形。ウィンドウが無ければ false。
 	WindowRect(windowID string) (Rect, bool)
 	WindowMeta(windowID string) (title, app string)
-	// Capture は撮る。最小化中は戻してから。既定は PNG (大きければJPEG)、opts で形式・画質・最大幅を指定する。
-	Capture(windowID string, maxBytes int64, opts CaptureOpts) (img []byte, mime string, rect Rect, err error)
+	// Capture は撮る。最小化中は戻してから。既定は PNG (大きければJPEG)、opts で形式・画質・最大幅・撮影方式を指定する。
+	// 実際に使われた撮影方式 (WGC / GDI) とフォールバック理由は CaptureFrame で返す。
+	Capture(windowID string, maxBytes int64, opts CaptureOpts) (CaptureFrame, error)
 	Input(op InputOp, rect Rect) error
 	WindowState(op WindowStateOp) error
 	// Obscured は画面上の点がそのウィンドウ(または子)で覆われているか。
@@ -360,10 +378,11 @@ func (a *Agent) screenshotWithOpts(windowID string, opts CaptureOpts) (*Capture,
 		return nil, je
 	}
 	max := a.maxScreenshotBytes()
-	img, mime, rect, err := a.backend.Capture(windowID, max, opts)
+	frame, err := a.backend.Capture(windowID, max, opts)
 	if err != nil {
 		return nil, asJobError(err)
 	}
+	img, mime, rect := frame.Image, frame.MimeType, frame.Rect
 	if int64(len(img)) > max {
 		return nil, jobErr("too_large", "撮影画像が大きすぎます")
 	}
@@ -372,10 +391,14 @@ func (a *Agent) screenshotWithOpts(windowID string, opts CaptureOpts) (*Capture,
 	if _, _, special, _ := parseScreenTarget(windowID); !special {
 		title, app = a.backend.WindowMeta(windowID)
 	}
+	c := &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime, WindowTitle: title, App: app,
+		CaptureMode: frame.Mode, CaptureFallbackReason: frame.FallbackReason, Raw: img}
 	if fw, fh := imageDimensions(img); fw > 0 && fh > 0 {
-		return &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime, WindowTitle: title, App: app, Width: fw, Height: fh, Raw: img}, nil
+		c.Width, c.Height = fw, fh
+	} else {
+		c.Width, c.Height = rect.Width, rect.Height
 	}
-	return &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime, WindowTitle: title, App: app, Width: rect.Width, Height: rect.Height, Raw: img}, nil
+	return c, nil
 }
 
 func (a *Agent) inputOp(op InputOp) error {

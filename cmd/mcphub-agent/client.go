@@ -174,6 +174,9 @@ func (c *client) uploadLive(ctx context.Context, jobID string, cpt *Capture) err
 	if cpt.App != "" {
 		headers["X-Mcphub-App"] = sanitize(cpt.App)
 	}
+	if cpt.CaptureMode != "" {
+		headers["X-Mcphub-Capture-Mode"] = sanitize(cpt.CaptureMode)
+	}
 	body := cpt.Raw
 	if len(body) == 0 && cpt.ImageBase64 != "" {
 		if b, err := base64.StdEncoding.DecodeString(cpt.ImageBase64); err == nil {

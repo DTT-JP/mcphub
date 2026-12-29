@@ -243,6 +243,8 @@ paths:
         通常撮影は PNG 既定のまま (quality 未指定時は screenshot_jpeg_quality 既定80 を JPEG フォールバックに使用)。
         binary=true または Accept: image/* のときは生バイナリ (Content-Type: image/png|image/jpeg) で返し、
         X-Mcphub-Capture-Id / Width / Height / Rect-X / Rect-Y / Rect-Width / Rect-Height / Window-Title / App ヘッダを付ける。
+        #75: 撮影方式は既定で WGC (Windows Graphics Capture)、使えない・失敗したときは従来の GDI (PrintWindow/BitBlt) に自動フォールバック。
+        通常撮影の応答 JSON に capture_mode (wgc|gdi) と capture_fallback_reason (WGC を試して GDI に落ちた理由の短いコード) が付く (空なら省略)。
       x-permission: screen.view
       parameters:
         - {name: live, in: query, required: false, schema: {type: boolean}, description: '1/true でライブ監視モード'}
@@ -521,6 +523,8 @@ components:
         rect: {$ref: '#/components/schemas/Rect'}
         image_base64: {type: string}
         mime_type: {enum: [image/png, image/jpeg]}
+        capture_mode: {type: string, enum: [wgc, gdi], description: '実際に使われた撮影方式 (追加フィールド #75)'}
+        capture_fallback_reason: {type: string, description: 'WGC を試して GDI に落ちた理由の短いコード (例: wgc_unsupported / wgc_timeout / wgc_denied)'}
     Point:
       type: object
       required: [x, y]
