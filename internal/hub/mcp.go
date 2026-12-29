@@ -17,6 +17,14 @@ import (
 
 const mcpModern = "2026-07-28"
 
+// #70: リスト結果のキャッシュヒント (ttlMs)。固定・低頻度更新の一覧だけ正の TTL を返し、
+// 動的な個別データやアクション結果には付けない（キャッシュしない）。
+const (
+	ttlFixedListMs     = int64(3600000) // tools/list, resources/templates/list, server/discover (1時間・固定)
+	ttlPromptsListMs   = int64(300000)  // prompts/list (5分・guides 変更時は list_changed 通知)
+	ttlResourcesListMs = int64(5000)    // resources/list (5秒・呼び出し元ごとに動的)
+)
+
 var mcpLegacy = []string{"2025-11-25", "2025-06-18", "2025-03-26"}
 
 type tool struct {
@@ -306,12 +314,13 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 			}
 		}
 		info := map[string]any{"name": "mcphub", "version": Version}
-		result := func(v map[string]any, cacheable bool) {
+		// resultTTL は modern の応答に ttlMs/cacheScope を付ける。ttlMs<=0 はキャッシュ対象外（ヒントなし）。
+		resultTTL := func(v map[string]any, ttlMs int64, scope string) {
 			if modern {
 				v["resultType"] = "complete"
 				v["_meta"] = map[string]any{"io.modelcontextprotocol/serverInfo": info}
-				if cacheable {
-					v["ttlMs"], v["cacheScope"] = 0, "private"
+				if ttlMs > 0 {
+					v["ttlMs"], v["cacheScope"] = ttlMs, scope
 				}
 			}
 			reply(200, "result", v)
@@ -321,18 +330,18 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 			// 長寿命の SSE ストリーム。ここで応答を返しきる(JSON では返さない)
 			h.serveSubscription(w, r, s, in.ID, in.Params.Notifications)
 		case modern && in.Method == "server/discover":
-			result(map[string]any{"supportedVersions": []string{mcpModern}, "capabilities": map[string]any{
+			resultTTL(map[string]any{"supportedVersions": []string{mcpModern}, "capabilities": map[string]any{
 				"tools": map[string]any{}, "resources": map[string]any{"subscribe": true},
-				"prompts": map[string]any{"listChanged": true}}}, true)
+				"prompts": map[string]any{"listChanged": true}}}, ttlFixedListMs, "public")
 		case !modern && in.Method == "initialize":
 			v := in.Params.Version
 			if !slices.Contains(mcpLegacy, v) {
 				v = mcpLegacy[0]
 			}
-			result(map[string]any{"protocolVersion": v, "capabilities": map[string]any{
-				"tools": map[string]any{}, "prompts": map[string]any{"listChanged": true}}, "serverInfo": info}, false)
+			resultTTL(map[string]any{"protocolVersion": v, "capabilities": map[string]any{
+				"tools": map[string]any{}, "prompts": map[string]any{"listChanged": true}}, "serverInfo": info}, 0, "")
 		case !modern && in.Method == "ping":
-			result(map[string]any{}, false)
+			resultTTL(map[string]any{}, 0, "")
 		case in.Method == "tools/list":
 			list := []any{}
 			for _, t := range tools {
@@ -345,39 +354,39 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 				}
 				list = append(list, item)
 			}
-			result(map[string]any{"tools": list}, true)
+			resultTTL(map[string]any{"tools": list}, ttlFixedListMs, "public")
 		case in.Method == "tools/call":
 			i := slices.IndexFunc(tools, func(t tool) bool { return t.name == in.Params.Name })
 			if i < 0 {
 				rpcErr(200, -32602, "unknown tool", nil)
 				return
 			}
-			result(h.callTool(r, api, tools[i], in.Params.Arguments), false)
+			resultTTL(h.callTool(r, api, tools[i], in.Params.Arguments), 0, "")
 		case in.Method == "resources/list":
-			result(h.mcpResourcesList(s), true)
+			resultTTL(h.mcpResourcesList(s), ttlResourcesListMs, "private")
 		case in.Method == "resources/templates/list":
-			result(h.mcpResourceTemplatesList(), true)
+			resultTTL(h.mcpResourceTemplatesList(), ttlFixedListMs, "public")
 		case in.Method == "resources/read":
 			v, me := h.mcpResourceRead(api, r, s, in.Params.URI)
 			if me != nil {
 				rpcErr(200, me.code, me.msg, nil)
 				return
 			}
-			result(v, false)
+			resultTTL(v, 0, "")
 		case in.Method == "prompts/list":
 			v, me := h.mcpPromptsList()
 			if me != nil {
 				rpcErr(200, me.code, me.msg, nil)
 				return
 			}
-			result(v, true)
+			resultTTL(v, ttlPromptsListMs, "public")
 		case in.Method == "prompts/get":
 			v, me := h.mcpPromptGet(in.Params.Name, in.Params.Arguments)
 			if me != nil {
 				rpcErr(200, me.code, me.msg, nil)
 				return
 			}
-			result(v, false)
+			resultTTL(v, 0, "")
 		default:
 			status := 200
 			if modern {
