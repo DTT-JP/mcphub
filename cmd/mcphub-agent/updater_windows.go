@@ -55,11 +55,43 @@ func writeVersionFile(dir, ver string) {
 	_ = os.WriteFile(filepath.Join(dir, "version.txt"), []byte(v+"\n"), 0o644)
 }
 
+// restartAgentViaTask schedules a delayed restart so this process can exit first.
+//
+// 旧実装の `timeout /T 2 /NOBREAK` は、GUI アプリ (windowsgui) から起動した cmd には
+// コンソール入力が無いため「Input redirection is not supported」で即座に失敗し、
+// 待たずに schtasks /Run を呼んでしまっていた。タスクは複数起動を禁止 (IgnoreNew)
+// しているので、旧プロセスがまだ動いている間の /Run は無視され、終了後は
+// エージェントが上がらないままになる。ここでは一時的な .cmd で、この PID が
+// 消えるまで確実に待ってから、タスクがあり 1 ならタスクを、無ければ exe を起動し直す。
 func restartAgentViaTask() error {
-	// Schedule a delayed restart command so this process can exit cleanly first.
-	cmd := exec.Command("cmd.exe", "/C", "timeout /T 2 /NOBREAK >NUL & schtasks /Run /TN MCPHubAgent")
+	dir := exeDir()
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("mcphub-restart-%d.cmd", os.Getpid()))
+	pid := os.Getpid()
+	script := fmt.Sprintf("@echo off\r\n"+
+		"for /L %%%%i in (1,1,120) do (\r\n"+
+		"  tasklist /FI \"PID eq %d\" /NH 2>NUL | find \"%d\" >NUL\r\n"+
+		"  if errorlevel 1 goto run\r\n"+
+		"  ping -n 2 127.0.0.1 >NUL\r\n"+
+		")\r\n"+
+		":run\r\n"+
+		"schtasks /Run /TN %s >NUL 2>&1\r\n"+
+		"if errorlevel 1 start \"\" \"%s\" -dir \"%s\" -elevated-launch\r\n"+
+		"del \"%%%%~f0\" >NUL 2>&1\r\n",
+		pid, pid, autostartTaskName, exe, dir)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		return err
+	}
+	cmd := exec.Command("cmd.exe", "/C", scriptPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000008 /*CREATE_NO_WINDOW|DETACHED_PROCESS*/}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		_ = os.Remove(scriptPath)
+		return err
+	}
+	return nil
 }
 
 func startPeriodicUpdateCheck(ctx context.Context) {

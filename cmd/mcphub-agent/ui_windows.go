@@ -36,11 +36,13 @@ const (
 	ssNoPrefix   = 0x00000080
 	ssOwnerDraw  = 0x0000000D
 
-	wmCommand  = 0x0111
-	wmTimer    = 0x0113
-	wmPaint    = 0x000F
-	wmClose    = 0x0010
-	wmDestroy  = 0x0002
+	wmCommand         = 0x0111
+	wmTimer           = 0x0113
+	wmPaint           = 0x000F
+	wmClose           = 0x0010
+	wmQueryEndSession = 0x0011
+	wmEndSession      = 0x0016
+	wmDestroy         = 0x0002
 	wmSetFont  = 0x0030
 	wmDrawItem = 0x002B
 	wmCtlColorStatic = 0x0138

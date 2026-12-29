@@ -39,6 +39,46 @@ function Test-Admin {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# ---- 常駐プロセスの停止 (#66) ----
+# Stop-Process -Force を投げっぱなしにせず、タスク停止 → 通常終了 (WM_CLOSE) →
+# taskkill /F /T → プロセスが消えるまで待って確認、を繰り返す。
+# 止められないときは例外にして、ファイルを入れ替えさせない。
+function Test-AgentProcessRunning {
+    return $null -ne (Get-Process -Name 'mcphub-agent' -ErrorAction SilentlyContinue)
+}
+
+function Stop-AgentProcess {
+    param([int]$TimeoutSec = 15)
+    # 1) タスクスケジューラのタスクを先に止める (自動再起動を防ぐ)
+    $task = Get-ScheduledTask -TaskName 'MCPHubAgent' -ErrorAction SilentlyContinue
+    if ($null -ne $task) {
+        Stop-ScheduledTask -TaskName 'MCPHubAgent' -ErrorAction SilentlyContinue | Out-Null
+    }
+    if (-not (Test-AgentProcessRunning)) { return }
+    # 2) まずは通常終了 (WM_CLOSE) を試す
+    try { & taskkill.exe /IM 'mcphub-agent.exe' 2>$null | Out-Null } catch { }
+    $graceDeadline = (Get-Date).AddSeconds([Math]::Max(2, [int]($TimeoutSec / 3)))
+    while ((Get-Date) -lt $graceDeadline) {
+        if (-not (Test-AgentProcessRunning)) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    # 3) 残っていれば強制終了を数回試す
+    for ($i = 0; $i -lt 3; $i++) {
+        if (-not (Test-AgentProcessRunning)) { return }
+        Get-Process -Name 'mcphub-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        try { & taskkill.exe /F /T /IM 'mcphub-agent.exe' 2>$null | Out-Null } catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    $deadline = (Get-Date).AddSeconds([Math]::Max(2, $TimeoutSec))
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Test-AgentProcessRunning)) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    if (Test-AgentProcessRunning) {
+        throw '常駐している mcphub-agent.exe を停止できませんでした。タスク マネージャーまたは管理者 PowerShell で "taskkill /F /T /IM mcphub-agent.exe" を実行してから、もう一度お試しください。'
+    }
+}
+
 # 管理者でなければ UAC で昇格してやり直す (スタートメニューからは通常権限で始まるため)
 if (-not (Test-Admin)) {
     Write-Host '管理者権限が必要です。UAC の確認が出たら「はい」を押してください...'
@@ -52,8 +92,18 @@ if (-not (Test-Admin)) {
         $proc = Start-Process -FilePath $hostExe -Verb RunAs -ArgumentList ($fwd -join ' ') -Wait -PassThru
         exit $proc.ExitCode
     } catch {
-        Write-Host '管理者権限に昇格できませんでした (UAC をキャンセルしたか、許可されませんでした)。'
-        Read-Host 'Enter キーで閉じます' | Out-Null
+        $msg = '管理者権限に昇格できませんでした (UAC をキャンセルしたか、許可されませんでした)。'
+        Write-Host $msg
+        if (-not $NoPause) {
+            # スタートメニューのショートカットは -WindowStyle Hidden で起動するため、
+            # ここで Read-Host をすると見えない窓で固まってしまう。ダイアログで知らせる。
+            try {
+                Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+                [System.Windows.Forms.MessageBox]::Show($msg, 'MCP Hub Agent 更新', 'OK', 'Warning') | Out-Null
+            } catch {
+                Read-Host 'Enter キーで閉じます' | Out-Null
+            }
+        }
         exit 1
     }
 }
@@ -230,6 +280,7 @@ function Get-AgentVersion {
 
 # 同じフォルダに一時ファイルを作ってから入れ替える
 # (フォルダの ACL・継承を引き継ぎ、ほぼ原子的に入れ替わる)
+# ウイルス対策の一時的なロックなどに備えて数回リトライする。
 function Install-Replace {
     param([string]$Src, [string]$Dst)
     $dir = Split-Path -Parent $Dst
@@ -237,13 +288,18 @@ function Install-Replace {
     $tmp = Join-Path $dir ('.' + $leaf + '.new')
     Copy-Item -Path $Src -Destination $tmp -Force
     if (Test-Path $Dst) {
-        try {
-            [System.IO.File]::Replace($tmp, $Dst, $null)
-            return
-        } catch {
-            Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
-            throw ('ファイルを原子的に入れ替えできませんでした: ' + $Dst + ' (' + $_.Exception.Message + ')')
+        $lastErr = ''
+        for ($i = 0; $i -lt 5; $i++) {
+            try {
+                [System.IO.File]::Replace($tmp, $Dst, $null)
+                return
+            } catch {
+                $lastErr = $_.Exception.Message
+                Start-Sleep -Milliseconds 400
+            }
         }
+        Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
+        throw ('ファイルを原子的に入れ替えできませんでした: ' + $Dst + ' (' + $lastErr + ')')
     }
     [System.IO.File]::Move($tmp, $Dst)
 }
@@ -349,13 +405,9 @@ try {
         Write-Host ('[OK] ' + $f + ' の SHA-256 を確認しました (' + $act + ')')
     }
 
-    # タスクとプロセスを止める
+    # タスクとプロセスを止める (終了を確認してから入れ替える)
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($null -ne $task) {
-        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
-    }
-    Get-Process -Name 'mcphub-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 800
+    Stop-AgentProcess
 
     # バックアップ (config.json / token.dat には触れない)
     $backupDir = Join-Path $env:ProgramData ('mcphub-agent-backup\' + $stamp)
@@ -367,8 +419,7 @@ try {
     Write-Host ('今のバイナリをバックアップしました: ' + $backupDir)
 
     function Restore-Backup {
-        Get-Process -Name 'mcphub-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 500
+        try { Stop-AgentProcess } catch { Write-Host ('[注意] ' + $_.Exception.Message) }
         Install-Replace -Src (Join-Path $backupDir 'mcphub-agent.exe') -Dst $Exe
         if ($hasHubctl) {
             Install-Replace -Src (Join-Path $backupDir 'hubctl.exe') -Dst $Hubctl

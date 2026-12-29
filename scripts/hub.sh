@@ -210,6 +210,8 @@ parse_args() {
 # 標準入力が curl パイプのときは fd 3 で /dev/tty から質問を読む (シェル全体の stdin は差し替えない)。
 # TTY がなければ非対話にする。
 TTY_FD=0
+# 質問を読む端末。テストからは MCPHUB_TTY_DEV で差し替えられる。
+TTY_DEV="${MCPHUB_TTY_DEV:-/dev/tty}"
 setup_stdin() {
   TTY_FD=0
   if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
@@ -220,7 +222,11 @@ setup_stdin() {
     INTERACTIVE=1
     return
   fi
-  if [[ -r /dev/tty && -w /dev/tty ]] && exec 3</dev/tty 2>/dev/null; then
+  # 注意: `exec 3<"$TTY_DEV" 2>/dev/null` のようにコマンド無しの exec で 2>/dev/null を
+  # 付けると、stderr の差し替えがシェル全体に残ってしまう。以降の read のプロンプト
+  # (stderr に出る) や warn/err がすべて見えなくなる (#63)。fd 3 を開くときだけ
+  # 一時的に stderr を隠すよう、{ ...; } 2>/dev/null で囲む。
+  if [[ -r "$TTY_DEV" && -w "$TTY_DEV" ]] && { exec 3<"$TTY_DEV"; } 2>/dev/null; then
     TTY_FD=3
     INTERACTIVE=1
   else
@@ -251,6 +257,9 @@ read_version_file() {
 }
 
 # ---------- 質問 ----------
+# プロンプトは read -p に頼らず、こちらから stderr に明示的に出す。
+# そうすれば fd 3 (/dev/tty) やパイプ入力のときでも必ず画面に表示され、
+# テストでも「待機表示が出たか」を確かめられる。
 ask() {  # ask "表示文" "既定値" -> 答えを標準出力へ
   local prompt="$1" def="${2:-}" reply=""
   if [[ "$NON_INTERACTIVE" -eq 1 || "$INTERACTIVE" -eq 0 ]]; then
@@ -258,9 +267,13 @@ ask() {  # ask "表示文" "既定値" -> 答えを標準出力へ
     return 0
   fi
   if [[ -n "$def" ]]; then
-    read -r -u "${TTY_FD:-0}" -p "$prompt [$def]: " reply || reply=""
+    printf '  %s [%s] (Enter だけ押すと既定値): ' "$prompt" "$def" >&2
   else
-    read -r -u "${TTY_FD:-0}" -p "$prompt: " reply || reply=""
+    printf '  %s: ' "$prompt" >&2
+  fi
+  if ! read -r -u "${TTY_FD:-0}" reply; then
+    printf '\n' >&2
+    reply=""
   fi
   if [[ -z "$reply" ]]; then
     reply="$def"
@@ -275,12 +288,16 @@ confirm() {  # confirm "表示文" y|n
     return
   fi
   if [[ "$def" == "y" ]]; then
-    read -r -u "${TTY_FD:-0}" -p "$prompt [Y/n]: " reply || reply=""
-    reply="${reply:-y}"
+    printf '  %s [Y/n] (Enter だけ押すと Y / 中止するなら n を入力して Enter): ' "$prompt" >&2
   else
-    read -r -u "${TTY_FD:-0}" -p "$prompt [y/N]: " reply || reply=""
-    reply="${reply:-n}"
+    printf '  %s [y/N] (Enter だけ押すと N / 続けるなら y を入力して Enter): ' "$prompt" >&2
   fi
+  if ! read -r -u "${TTY_FD:-0}" reply; then
+    printf '\n' >&2
+    reply=""
+  fi
+  reply="${reply//[[:space:]]/}"
+  reply="${reply:-$def}"
   case "$reply" in
     y|Y|yes|YES|Yes) return 0 ;;
     *) return 1 ;;
@@ -294,15 +311,29 @@ ask_secret() {  # ask_secret "表示文" 既定値(環境変数) -> 標準出力
     return 0
   fi
   if [[ -n "$def" ]]; then
-    read -r -u "${TTY_FD:-0}" -s -p "$prompt [入力すると置き換え / 空欄なら既存を保持]: " reply || reply=""
+    printf '  %s [入力すると置き換え / 空欄なら既存を保持]: ' "$prompt" >&2
   else
-    read -r -u "${TTY_FD:-0}" -s -p "$prompt [空欄なら設定しない]: " reply || reply=""
+    printf '  %s [空欄なら設定しない]: ' "$prompt" >&2
+  fi
+  if ! read -r -u "${TTY_FD:-0}" -s reply; then
+    reply=""
   fi
   printf '\n' >&2
   if [[ -z "$reply" ]]; then
     reply="$def"
   fi
   printf '%s' "$reply"
+}
+
+# 端末からの Enter 待ち。待機表示を必ず出してから 1 行読む。
+# 入力が尽きた (EOF) ときは 1 を返す (呼び出し側はそのまま終了してよい)。
+wait_enter() {  # wait_enter "表示文"
+  local msg="${1:-続行するには Enter キーを押してください...}" reply=""
+  printf '  %s\n' "$msg" >&2
+  if ! read -r -u "${TTY_FD:-0}" reply; then
+    return 1
+  fi
+  return 0
 }
 
 # ---------- 検証 ----------
@@ -834,6 +865,9 @@ do_install() {
   echo
   echo "${C_BOLD}== MCP Hub セットアップ ==${C_RESET}"
   echo
+  info "このスクリプトは MCP Hub (mcphub / hubctl) をこのサーバーにインストールして起動します。"
+  info "まずリリースを取得して署名・SHA-256 を確認し、そのあと設定を 6 項目聞きます。"
+  info "質問が出たら、回答を入力して Enter キーを押してください (Enter だけ押すと [ ] の中の既定値になります)。"
 
   local stamp
   stamp=$(date +%Y%m%d-%H%M%S)
@@ -842,14 +876,21 @@ do_install() {
   fetch_release_binaries "$TMP_ROOT"
 
   echo
-  info "設定を決めます (Enter で [ ] の中を使います)"
+  info "設定を決めます (6 項目。各質問は Enter だけ押すと [ ] の中の既定値になります)"
   local public_url web_client_url listen data_dir gemini_model api_key
+  info "[1/6] Hub の公開URL (例: https://mcp.example.com)"
   public_url=$(prompt_public_url)
+  info "[2/6] Web クライアントの URL (OAuth の許可画面と CORS で使います。WebUI を使うまで不要)"
   web_client_url=$(prompt_web_client_url "$public_url")
+  info "[3/6] Hub の待受アドレス (127.0.0.1 などのループバックのみ)"
   listen=$(prompt_listen "$DEFAULT_LISTEN")
+  info "[4/6] データ置き場 (SQLite と共有ファイル)"
   data_dir=$(prompt_data_dir "$DEFAULT_DATA_DIR")
+  info "[5/6] 外部AI(Gemini)の既定モデル"
   gemini_model=$(prompt_gemini_model "$DEFAULT_GEMINI_MODEL")
+  info "[6/6] Gemini API キー (外部AIを使う場合だけ。空欄なら設定しません)"
   api_key=$(prompt_api_key)
+  info "設定の入力が終わりました。次にバイナリを配置してサービスを起動します。"
 
   echo
   info "バイナリを配置します"
@@ -903,6 +944,7 @@ do_configure() {
   fi
   echo
   echo "${C_BOLD}== MCP Hub 設定の変更 ==${C_RESET}"
+  info "いまの設定を表示するので、変更したい項目に入力してください。Enter だけ押すと [ ] の中 (いまの値) のままになります。"
   local cur_public cur_web cur_listen cur_data cur_model
   cur_public=$(toml_get "$CONF_FILE" public_url)
   cur_web=$(toml_get "$CONF_FILE" web_client_url)
@@ -915,15 +957,21 @@ do_configure() {
 
   DEFAULT_PUBLIC_URL="$cur_public"
   local public_url web_client_url listen data_dir gemini_model api_key web_default
+  info "[1/6] Hub の公開URL"
   public_url=$(prompt_public_url)
   web_default="$cur_web"
   if [[ -z "$web_default" || "$web_default" == "$cur_public" || "$web_default" == "${cur_public%/}" ]]; then
     web_default="$public_url"
   fi
+  info "[2/6] Web クライアントの URL"
   web_client_url=$(prompt_web_client_url "$web_default")
+  info "[3/6] Hub の待受アドレス"
   listen=$(prompt_listen "$cur_listen")
+  info "[4/6] データ置き場"
   data_dir=$(prompt_data_dir "$cur_data")
+  info "[5/6] 外部AI(Gemini)の既定モデル"
   gemini_model=$(prompt_gemini_model "$cur_model")
+  info "[6/6] Gemini API キー (空欄なら既存を保持)"
   api_key=$(prompt_api_key)
 
   if [[ "$public_url" == "$cur_public" && "$web_client_url" == "$cur_web" && \
@@ -933,6 +981,7 @@ do_configure() {
     return 0
   fi
 
+  info "続行するには y を入力して Enter、中止するには n を入力して Enter を押してください。"
   if ! confirm "この内容で設定を書き換えて mcphub を再起動しますか?" y; then
     info "中止しました (変更していません)。"
     return 0
@@ -1099,6 +1148,9 @@ do_update() {
     die "$BIN_DIR/mcphub がありません。導入は \`sudo bash install.sh\` です。"
   fi
 
+  info "このスクリプトは MCP Hub を $VERSION に更新して mcphub サービスを再起動します。"
+  info "更新の前に、いまのバイナリ・DB・設定をバックアップします (起動に失敗したら自動で元に戻します)。"
+  info "続行するには y を入力して Enter、中止するには n を入力して Enter を押してください。"
   if ! confirm "いまの版 (${cur:-未記録}) を $VERSION に更新して mcphub を再起動しますか?" y; then
     info "中止しました (何も変更していません)。"
     return 0
@@ -1250,6 +1302,8 @@ do_uninstall() {
     info "まだ入っていません。導入は \`sudo bash install.sh\` です。"
     return 0
   fi
+  info "このスクリプトは mcphub のサービス・systemd ユニット・バイナリ (mcphub / hubctl) を削除します。"
+  info "設定とデータは残します。消すかどうかは、このあと質問します (y を入力して Enter で消す / Enter だけなら残す)。"
   local data_dir="/var/lib/mcphub"
   if [[ -f "$CONF_FILE" ]]; then
     local cur
@@ -1283,6 +1337,7 @@ do_uninstall() {
   if [[ "$purge" -eq 0 && "$NON_INTERACTIVE" -eq 0 && "$INTERACTIVE" -eq 1 && "$ASSUME_YES" -eq 0 ]]; then
     echo
     warn "設定 ($ETC_DIR) とデータ ($data_dir) はまだ残っています。"
+    info "設定とデータも削除するなら y を入力して Enter、残すなら Enter だけ押してください (元に戻せません)。"
     if confirm "設定とデータ(mcphub の DB・トークン・共有ファイル)も削除しますか? 元に戻せません" n; then
       purge=1
     fi
@@ -1520,9 +1575,14 @@ run_menu() {
     echo "    hubctl clients                 # 登録済みクライアント一覧"
     echo "    sudo -u $SERVICE_USER mcphub -config $CONF_FILE recover"
     echo "      ※注意: recover は全クライアント・全端末・全セッションを無効化します (再登録は端末の登録 → mcphub pair XXXX-XXXX)"
+    echo ""
+    echo "  【入力待ち】上の番号を 1 つ入力して Enter キーを押してください (0 または q で終了):"
     local choice=""
-    if ! read -r -u "${TTY_FD:-0}" -p "番号 [0-9] (q で終了): " choice; then
+    printf '  番号 [0-9] (q で終了)> ' >&2
+    if ! read -r -u "${TTY_FD:-0}" choice; then
+      printf '\n' >&2
       echo
+      info "入力が終了しました (EOF)。終了します。"
       return 0
     fi
     # 空白と CR (Windows の CRLF など) を取り除き、大文字小文字をそろえる
@@ -1564,7 +1624,9 @@ run_menu() {
       return 0
     fi
     echo
-    info "メニューに戻りました (終了するには 0)。"
+    if ! wait_enter "Enter キーを押すとメニューに戻ります..."; then
+      return 0
+    fi
   done
 }
 

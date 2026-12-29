@@ -229,8 +229,32 @@ func trayWndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 			updateTrayState()
 		}
 		return 0
+	case wmQueryEndSession:
+		// ログオフ / シャットダウンは止めない
+		return 1
+	case wmEndSession:
+		if wparam != 0 {
+			// ログオフ / シャットダウン時は常駐を終了する
+			trayMu.Lock()
+			q := trayQuit
+			trayMu.Unlock()
+			if q != nil {
+				q()
+			}
+			removeTrayIcon(hwnd)
+			pDestroyWindow.Call(hwnd)
+		}
+		return 0
 	case wmClose:
 		// 常駐の終了 (終了メニュー / quit から)。状態ウィンドウも閉じる。
+		// インストーラーや Restart Manager からの WM_CLOSE でもここに来るので、
+		// ウィンドウを壊すだけでなくエージェント本体 (agent.Run) も終了させる (#65, #66)。
+		trayMu.Lock()
+		q := trayQuit
+		trayMu.Unlock()
+		if q != nil {
+			q()
+		}
 		if statusWin.hwnd != 0 {
 			pDestroyWindow.Call(statusWin.hwnd)
 		}
