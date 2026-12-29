@@ -24,7 +24,7 @@ func TestWindowInputToolSchemaIncludesPasteAndTypeKeys(t *testing.T) {
 			t.Errorf("window_input の定義に %q が無い", want)
 		}
 	}
-	sc := schema(found.args)
+	sc := schema(*found)
 	props, ok := sc["properties"].(map[string]any)
 	if !ok {
 		t.Fatalf("properties が無い: %v", sc)

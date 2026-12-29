@@ -76,20 +76,7 @@ var tools = []tool{
 	{"ai_result", "外部AI依頼の結果取得", "GET", "/api/v1/ai/tasks/{id}", "id:s!"},
 }
 
-func schema(args string) map[string]any {
-	types := map[string]map[string]any{"s": {"type": "string"}, "i": {"type": "integer"}, "b": {"type": "boolean"},
-		"a": {"type": "array", "items": map[string]any{"type": "string"}}, "ao": {"type": "array", "items": map[string]any{"type": "object"}}, "o": {"type": "object"}}
-	props, required := map[string]any{}, []string{}
-	for _, f := range strings.Fields(args) {
-		name, kind, _ := strings.Cut(f, ":")
-		kind, must := strings.CutSuffix(kind, "!")
-		props[name] = types[kind]
-		if must {
-			required = append(required, name)
-		}
-	}
-	return map[string]any{"type": "object", "properties": props, "required": required}
-}
+func schema(t tool) map[string]any { return toolInputSchema(t) }
 
 type recorder struct {
 	head   http.Header
@@ -213,12 +200,13 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 		Image string `json:"image_base64"`
 		Mime  string `json:"mime_type"`
 	}
+	shotImage := t.name == "screenshot" && w.status == 200 && json.Unmarshal(out, &capture) == nil && capture.Image != ""
+	var shotMeta map[string]any
 	switch {
-	case t.name == "screenshot" && w.status == 200 && json.Unmarshal(out, &capture) == nil && capture.Image != "":
-		var meta map[string]any
-		json.Unmarshal(out, &meta)
-		delete(meta, "image_base64")
-		b, _ := json.Marshal(meta)
+	case shotImage:
+		json.Unmarshal(out, &shotMeta)
+		delete(shotMeta, "image_base64")
+		b, _ := json.Marshal(shotMeta)
 		res["content"] = []any{map[string]any{"type": "image", "data": capture.Image, "mimeType": capture.Mime}, textContent(string(b))}
 	case t.name == "file_read" && w.status < 300 && !utf8.Valid(out):
 		res["content"] = []any{textContent("base64:" + base64.StdEncoding.EncodeToString(out))}
@@ -226,6 +214,24 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 		res["content"] = []any{textContent("OK")}
 	default:
 		res["content"] = []any{textContent(string(out))}
+	}
+	// #69: outputSchema を持つツールは structuredContent（JSON オブジェクト）も返す。
+	// 従来の content（テキスト・画像）はそのまま残すので旧クライアントでも動く。
+	if toolOutputSchema(t.name) != nil {
+		var sc map[string]any
+		switch {
+		case shotImage:
+			sc = shotMeta
+		case len(out) > 0:
+			if json.Unmarshal(out, &sc) != nil {
+				sc = nil
+			}
+		case w.status < 300:
+			sc = map[string]any{}
+		}
+		if sc != nil {
+			res["structuredContent"] = sc
+		}
 	}
 	return res
 }
@@ -330,7 +336,14 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 		case in.Method == "tools/list":
 			list := []any{}
 			for _, t := range tools {
-				list = append(list, map[string]any{"name": t.name, "description": t.description, "inputSchema": schema(t.args)})
+				item := map[string]any{
+					"name": t.name, "title": toolTitle[t.name], "description": t.description,
+					"inputSchema": schema(t), "annotations": toolAnnotations(t.name),
+				}
+				if os := toolOutputSchema(t.name); os != nil {
+					item["outputSchema"] = os
+				}
+				list = append(list, item)
 			}
 			result(map[string]any{"tools": list}, true)
 		case in.Method == "tools/call":
