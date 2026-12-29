@@ -173,7 +173,7 @@ func TestPermissionTable(t *testing.T) {
 	human := Principal{ID: "h", Kind: "human"}
 	e.h.db.Exec(`INSERT INTO principals(id,name,kind,created_at) VALUES('h','h','human',0)`)
 	for _, perm := range permissions {
-		for p, allowed := range map[Principal]string{human: "device.view call.create mail.use", ai: "mail.use"} {
+		for p, allowed := range map[Principal]string{human: "device.view mail.use", ai: "mail.use"} {
 			want := Deny
 			if strings.Contains(" "+allowed+" ", " "+perm+" ") {
 				want = Allow
@@ -253,15 +253,15 @@ func TestAIKeyCannotUseAdmin(t *testing.T) {
 func TestSettings(t *testing.T) {
 	e := newEnv(t)
 	e.reauth()
-	for _, body := range []string{`{"call_lease_sec":29}`, `{"call_lease_sec":3601}`, `{"nope":1}`,
-		`{"call_lease_sec":1.5}`, `{"call_lease_sec":null}`, `{"call_lease_sec":60,"nope":1}`} {
+	for _, body := range []string{`{"challenge_sec":9}`, `{"challenge_sec":301}`, `{"nope":1}`,
+		`{"challenge_sec":1.5}`, `{"challenge_sec":null}`, `{"challenge_sec":120,"nope":1}`} {
 		e.want(400, "PUT", "/api/admin/settings", e.admin, body)
 	}
-	if e.h.setting("call_lease_sec") != 300 {
+	if e.h.setting("challenge_sec") != 60 {
 		t.Fatal("拒否したのに値が変わった")
 	}
-	e.want(200, "PUT", "/api/admin/settings", e.admin, `{"call_lease_sec":60}`)
-	if e.h.setting("call_lease_sec") != 60 {
+	e.want(200, "PUT", "/api/admin/settings", e.admin, `{"challenge_sec":120}`)
+	if e.h.setting("challenge_sec") != 120 {
 		t.Fatal("反映されていない")
 	}
 }

@@ -44,19 +44,10 @@ type Hub struct {
 	PublicURL, WebClientURL, GeminiKey, GeminiModel string
 	GeminiFallbackModels                            []string
 	geminiBase                                      string
-	// AI起動用メール通知フック
-	NotifyDriver string
-	NotifyFrom   string
-	ResendAPIKey string
-	SMTPHost     string
-	SMTPPort     int
-	SMTPUser     string
-	SMTPPass     string
-
-	changed   chan struct{}
-	agents    map[string]*agentState
-	filesDir  string
-	fileLocks fileLocks
+	changed                                         chan struct{}
+	agents                                          map[string]*agentState
+	filesDir                                        string
+	fileLocks                                       fileLocks
 
 	// MCP subscriptions/listen の購読者
 	subMu sync.Mutex
@@ -136,14 +127,10 @@ func Open(dbPath string) (*Hub, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
 	}
-	// 手順1の版で作ったDBに列を足す
-	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('calls') WHERE name='result_ref'`).Scan(&n); err != nil {
-		return nil, err
-	}
-	if n == 0 {
-		if _, err := db.Exec(`ALTER TABLE calls ADD COLUMN result_ref TEXT`); err != nil {
-			return nil, err
-		}
+	// #67: AI呼び出し(calls)廃止に伴い、既存DBに残る呼び出し用テーブルを片付ける。
+	// 新規DBの schema.sql には calls / call_urgency_usage を含めない。
+	if _, err := db.Exec(`DROP TABLE IF EXISTS calls; DROP TABLE IF EXISTS call_urgency_usage;`); err != nil {
+		return nil, fmt.Errorf("schema: %w", err)
 	}
 	// 手順4より前のDBに表と列を足す
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS upload_parts(file_id TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(file_id,n));
@@ -171,8 +158,6 @@ func Open(dbPath string) (*Hub, error) {
 		CREATE INDEX IF NOT EXISTS board_posts_thread ON board_posts(thread_id,seq);
 		CREATE TABLE IF NOT EXISTS board_reads(principal_id TEXT NOT NULL, thread_id TEXT NOT NULL REFERENCES board_threads(id) ON DELETE CASCADE,
 			last_read_seq INTEGER NOT NULL DEFAULT 0, read_at INTEGER NOT NULL, PRIMARY KEY(principal_id,thread_id));
-		CREATE TABLE IF NOT EXISTS call_urgency_usage(principal_id TEXT NOT NULL, urgency TEXT NOT NULL, at INTEGER NOT NULL);
-		CREATE INDEX IF NOT EXISTS call_urgency_usage_idx ON call_urgency_usage(principal_id,urgency,at);
 		CREATE TABLE IF NOT EXISTS ai_token_usage(principal_id TEXT NOT NULL, model TEXT NOT NULL, total_tokens INTEGER NOT NULL, at INTEGER NOT NULL);
 		CREATE INDEX IF NOT EXISTS ai_token_usage_idx ON ai_token_usage(principal_id,at);`); err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
@@ -193,10 +178,8 @@ func Open(dbPath string) (*Hub, error) {
 		{"principals", "last_seen_at", "INTEGER"},
 		{"principals", "wake_policy", "TEXT NOT NULL DEFAULT ''"},
 		{"principals", "wake_detail", "TEXT NOT NULL DEFAULT ''"},
-		{"principals", "board_id", "TEXT"},
 		{"principals", "notify_email", "TEXT NOT NULL DEFAULT ''"},
 		{"principals", "notify_enabled", "INTEGER NOT NULL DEFAULT 0"},
-		{"calls", "reminded_at", "INTEGER"},
 		{"files", "logical_id", "TEXT"},
 		{"files", "version", "INTEGER NOT NULL DEFAULT 1"},
 		{"files", "is_latest", "INTEGER NOT NULL DEFAULT 1"},
@@ -224,15 +207,16 @@ func Open(dbPath string) (*Hub, error) {
 			}
 		}
 	}
-	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS principals_board_id ON principals(board_id) WHERE board_id IS NOT NULL;
-		CREATE INDEX IF NOT EXISTS calls_remind ON calls(state,reminded_at,expires_at);
+	if _, err := db.Exec(`DROP INDEX IF EXISTS principals_board_id;
+		DROP INDEX IF EXISTS calls_target;
+		DROP INDEX IF EXISTS calls_remind;
 		CREATE INDEX IF NOT EXISTS files_name_latest ON files(name,is_latest);
 		CREATE INDEX IF NOT EXISTS files_logical ON files(logical_id,version);
 		UPDATE files SET logical_id=id WHERE logical_id IS NULL OR logical_id='';
 		UPDATE mail SET thread_id=id WHERE thread_id IS NULL OR thread_id='';
 		CREATE INDEX IF NOT EXISTS mail_thread ON mail(thread_id,seq);
 		CREATE TABLE IF NOT EXISTS activity(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
-			kind TEXT NOT NULL CHECK(kind IN('mail','call','board','file','cmd','input','approval','stop')),
+			kind TEXT NOT NULL CHECK(kind IN('mail','board','file','cmd','input','approval','stop')),
 			at INTEGER NOT NULL, actor_id TEXT NOT NULL DEFAULT '', target_id TEXT NOT NULL DEFAULT '',
 			ai_to_ai INTEGER NOT NULL DEFAULT 0, flagged INTEGER NOT NULL DEFAULT 0, flag_reason TEXT NOT NULL DEFAULT '',
 			summary TEXT NOT NULL DEFAULT '', ref_type TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '',
@@ -252,10 +236,6 @@ func Open(dbPath string) (*Hub, error) {
 		CREATE INDEX IF NOT EXISTS guide_proposals_guide ON guide_proposals(guide_id, seq);
 		CREATE INDEX IF NOT EXISTS guide_proposals_status ON guide_proposals(status, seq);`); err != nil {
 		return nil, fmt.Errorf("schema index: %w", err)
-	}
-	// device 以外の主体に個別ボードIDが無ければ割り当てる
-	if err := h.ensurePrincipalBoardIDs(); err != nil {
-		return nil, err
 	}
 	// 既存DBのadmin(Owner)に未設定の初期許可を補う(既存ルール保持・重複防止・挿入時のみgrants_version加算)
 	if err := h.ensureAdminGrants(); err != nil {
@@ -321,27 +301,6 @@ func (h *Hub) ensureAdminGrants() error {
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (h *Hub) ensurePrincipalBoardIDs() error {
-	rows, err := h.db.Query(`SELECT id FROM principals WHERE kind<>'device' AND (board_id IS NULL OR board_id='')`)
-	if err != nil {
-		return err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
-	}
-	rows.Close()
-	for _, id := range ids {
-		if _, err := h.db.Exec(`UPDATE principals SET board_id=? WHERE id=? AND (board_id IS NULL OR board_id='')`, randString(24), id); err != nil {
 			return err
 		}
 	}
@@ -427,10 +386,7 @@ func (h *Hub) Cleanup() {
 	h.db.Exec(`DELETE FROM activity WHERE at<?`, h.now().AddDate(0, 0, -int(actDays)).Unix())
 	h.cleanupScreenLogs()
 	h.db.Exec(`DELETE FROM codes WHERE expires_at<?`, h.now().Unix())
-	h.db.Exec(`DELETE FROM calls WHERE state NOT IN('pending','claimed') AND updated_at<?`,
-		h.now().Add(-time.Duration(h.setting("history_retention_hours"))*time.Hour).Unix())
 	h.db.Exec(`DELETE FROM idempotency WHERE expires_at<?`, h.now().Unix())
-	h.db.Exec(`DELETE FROM call_urgency_usage WHERE at<?`, h.now().Unix()-h.defs["call_urgency_window_sec"].Max)
 	h.db.Exec(`DELETE FROM ai_token_usage WHERE at<?`, h.now().AddDate(0, 0, -7).Unix())
 	h.cleanupUploads()
 	h.sweepExpiredSigns()

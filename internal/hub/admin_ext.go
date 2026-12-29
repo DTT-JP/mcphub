@@ -38,7 +38,7 @@ func (ev adminEvent) eventName() string {
 }
 
 // adminSub は SSE 購読者1本。トークンID (同一セッションの接続数制限) と
-// 管理者主体ID (unread_calls などのバッジを購読者ごとに計算するため) を持つ。
+// 管理者主体ID (未読スレッド・未読メールなどのバッジを購読者ごとに計算するため) を持つ。
 type adminSub struct {
 	tokenID string
 	adminID string
@@ -56,7 +56,7 @@ func (h *Hub) publishAdminEvent(ev adminEvent) {
 }
 
 // publishTypedEvent は audit 以外の種別イベント (activity / badges / screen_log / job /
-// mail / call / board / file / approval / stop / sign / pairing / principal / settings /
+// mail / board / file / approval / stop / sign / pairing / principal / settings /
 // ai_task / guide / session / transfer) を配信する。
 func (h *Hub) publishTypedEvent(event string, payload any) {
 	h.publishAdminEvent(adminEvent{Event: event, Payload: payload})
@@ -87,9 +87,6 @@ func (h *Hub) publishBadges() {
 		for k, v := range base {
 			counts[k] = v
 		}
-		var unread int64
-		_ = h.db.QueryRow(`SELECT count(*) FROM calls WHERE target_id=? AND state='pending'`, sub.adminID).Scan(&unread)
-		counts["unread_calls"] = unread
 		counts["unread_threads"] = h.countUnreadBoardThreads(sub.adminID)
 		var unreadMail int64
 		_ = h.db.QueryRow(`SELECT count(*) FROM mail_recipients WHERE principal_id=? AND read_at IS NULL`, sub.adminID).Scan(&unreadMail)
@@ -328,103 +325,6 @@ func (h *Hub) adminDeleteMail(r *http.Request, s *session) (int, any, *apiError)
 	h.emit(resMail)
 	h.publishBadges()
 	return 204, nil, nil
-}
-
-func (h *Hub) adminListCalls(r *http.Request, s *session) (int, any, *apiError) {
-	p, e := h.parseListParams(r, "desc")
-	if e != nil {
-		return 0, nil, e
-	}
-	_ = h.sweep()
-	q := r.URL.Query()
-	where := []string{"1=1"}
-	args := []any{}
-	p.applyCursorWhere("seq", "updated_at", &where, &args)
-	if v := strings.TrimSpace(q.Get("from")); v != "" {
-		where = append(where, "creator_id=?")
-		args = append(args, v)
-	}
-	if v := strings.TrimSpace(q.Get("to")); v != "" {
-		where = append(where, "target_id=?")
-		args = append(args, v)
-	}
-	if v := strings.TrimSpace(q.Get("status")); v != "" {
-		if !slices.Contains([]string{"pending", "claimed", "done", "failed", "cancelled", "expired"}, v) {
-			return 0, nil, failEx(400, "bad_request", "不明な status です: "+v, false, false, "")
-		}
-		where = append(where, "state=?")
-		args = append(args, v)
-	}
-	if p.Q != "" {
-		like := likeContains(p.Q)
-		where = append(where, `(coalesce(detail_ref,'') LIKE ? ESCAPE '\' OR coalesce(result_ref,'') LIKE ? ESCAPE '\' OR kind LIKE ? ESCAPE '\')`)
-		args = append(args, like, like, like)
-	}
-	args = append(args, p.Limit+1)
-	items, err := h.queryCallsLimit(`WHERE `+strings.Join(where, " AND "), p.orderSQL("seq"), args...)
-	if err != nil {
-		return 0, nil, errInternal
-	}
-	h.enrichCallNames(items)
-	h.enrichCallRefs(items)
-	hasMore := len(items) > p.Limit
-	if hasMore {
-		items = items[:p.Limit]
-	}
-	var minSeq, maxSeq int64
-	for i := range items {
-		items[i].ClaimID = ""
-		if minSeq == 0 || items[i].Seq < minSeq {
-			minSeq = items[i].Seq
-		}
-		if items[i].Seq > maxSeq {
-			maxSeq = items[i].Seq
-		}
-	}
-	h.audit(s.ID, "admin.calls.list", "", true, "")
-	return 200, listEnvelope(items, p, hasMore, minSeq, maxSeq), nil
-}
-
-// adminGetCall は単体取得 GET /api/admin/calls/{id} (H5)。
-func (h *Hub) adminGetCall(r *http.Request, s *session) (int, any, *apiError) {
-	id := r.PathValue("id")
-	_ = h.sweep()
-	items, err := h.queryCallsLimit(`WHERE id=?`, "seq ASC", id, 1)
-	if err != nil {
-		return 0, nil, errInternal
-	}
-	if len(items) == 0 {
-		h.audit(s.ID, "admin.calls.read", id, false, "not_found")
-		return 0, nil, errNotFound
-	}
-	h.enrichCallNames(items)
-	h.enrichCallRefs(items)
-	items[0].ClaimID = ""
-	h.audit(s.ID, "admin.calls.read", id, true, "")
-	return 200, items[0], nil
-}
-
-func (h *Hub) adminCancelCall(r *http.Request, s *session) (int, any, *apiError) {
-	id := r.PathValue("id")
-	_ = h.sweep()
-	now := h.now().Unix()
-	var creator, target string
-	if err := h.db.QueryRow(`SELECT creator_id,target_id FROM calls WHERE id=?`, id).Scan(&creator, &target); err != nil {
-		h.audit(s.ID, "admin.calls.cancel", id, false, "not_found")
-		return 0, nil, errNotFound
-	}
-	res, err := h.db.Exec(`UPDATE calls SET state='cancelled',claim_id=NULL,lease_until=NULL,updated_at=? WHERE id=? AND state IN('pending','claimed')`, now, id)
-	if err != nil {
-		return 0, nil, errInternal
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return 0, nil, errConflict
-	}
-	h.audit(s.ID, "admin.calls.cancel", id, true, "")
-	h.emit(resCalls, creator, target)
-	h.publishDomainEvent("call", id, "cancelled")
-	h.publishBadges()
-	return 200, map[string]any{"id": id, "state": "cancelled"}, nil
 }
 
 // ---- 共有ファイル・アップロード ----
@@ -1049,9 +949,8 @@ func (h *Hub) pendingPairingItems() []map[string]any {
 // ---- 概要・SSEイベントストリーム ----
 
 func (h *Hub) overviewCounts() map[string]any {
-	var principals, callsPending, approvalsPending, jobsRunning, aiRunning, filesTotal, uploadsPending, mailTotal, boardThreads int64
+	var principals, approvalsPending, jobsRunning, aiRunning, filesTotal, uploadsPending, mailTotal, boardThreads int64
 	_ = h.db.QueryRow(`SELECT count(*) FROM principals`).Scan(&principals)
-	_ = h.db.QueryRow(`SELECT count(*) FROM calls WHERE state IN('pending','claimed')`).Scan(&callsPending)
 	_ = h.db.QueryRow(`SELECT count(*) FROM approvals WHERE state='pending'`).Scan(&approvalsPending)
 	_ = h.db.QueryRow(`SELECT count(*) FROM jobs WHERE state IN('queued','running','awaiting_approval')`).Scan(&jobsRunning)
 	_ = h.db.QueryRow(`SELECT count(*) FROM ai_tasks WHERE state='running'`).Scan(&aiRunning)
@@ -1061,7 +960,6 @@ func (h *Hub) overviewCounts() map[string]any {
 	_ = h.db.QueryRow(`SELECT count(*) FROM board_threads`).Scan(&boardThreads)
 	return map[string]any{
 		"principals":        principals,
-		"calls_active":      callsPending,
 		"approvals_pending": approvalsPending,
 		"jobs_active":       jobsRunning,
 		"ai_tasks_running":  aiRunning,
@@ -1073,7 +971,6 @@ func (h *Hub) overviewCounts() map[string]any {
 }
 
 func (h *Hub) adminOverview(_ *http.Request, s *session) (int, any, *apiError) {
-	_ = h.sweep()
 	h.sweepApprovals()
 	h.sweepJobs()
 	h.audit(s.ID, "admin.overview", "", true, "")
@@ -1082,7 +979,6 @@ func (h *Hub) adminOverview(_ *http.Request, s *session) (int, any, *apiError) {
 
 // adminDashboard は概要画面が必要とする情報を1JSONにまとめて返す (H6)。
 func (h *Hub) adminDashboard(_ *http.Request, s *session) (int, any, *apiError) {
-	_ = h.sweep()
 	h.sweepApprovals()
 	h.sweepJobs()
 	counts := h.overviewCounts()

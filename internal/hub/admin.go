@@ -1,11 +1,8 @@
 package hub
 
 import (
-	"bytes"
 	"database/sql"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strconv"
@@ -48,7 +45,6 @@ func (h *Hub) listPrincipals(_ *http.Request, s *session) (int, any, *apiError) 
 }
 
 // principalItems は主体一覧・単体取得で共用する enrichment 付きアイテム (H4)。
-// board_id は絶対に含めない。
 func (h *Hub) principalItems(where string, args ...any) ([]map[string]any, error) {
 	rows, err := h.db.Query(`SELECT id,name,kind,disabled,last_seen_at,coalesce(wake_policy,''),coalesce(wake_detail,''),
 		coalesce(notify_email,''),notify_enabled,coalesce(os,''),coalesce(display,''),coalesce(capabilities,'[]')
@@ -142,12 +138,8 @@ func (h *Hub) addPrincipal(r *http.Request, s *session) (int, any, *apiError) {
 		return 0, nil, errBad
 	}
 	id := randString(12)
-	var boardID any
-	if in.Kind != "device" {
-		boardID = randString(24)
-	}
-	if _, err := h.db.Exec(`INSERT INTO principals(id,name,kind,created_at,board_id) VALUES(?,?,?,?,?)`,
-		id, in.Name, in.Kind, h.now().Unix(), boardID); err != nil {
+	if _, err := h.db.Exec(`INSERT INTO principals(id,name,kind,created_at) VALUES(?,?,?,?)`,
+		id, in.Name, in.Kind, h.now().Unix()); err != nil {
 		return 0, nil, fail(409, "conflict", "同じ名前があります")
 	}
 	h.audit(s.ID, "principal.create", id, true, in.Kind)
@@ -857,26 +849,15 @@ func (h *Hub) auditActionTypes(_ *http.Request, s *session) (int, any, *apiError
 	return 200, map[string]any{"items": items}, nil
 }
 
-// whoami は認証された主体自身のID・名前・種別・個別ボードID・起き方を返す。
+// whoami は認証された主体自身のID・名前・種別・起き方を返す。
 func (h *Hub) whoami(_ *http.Request, s *session) (int, any, *apiError) {
 	var lastSeen sql.NullInt64
-	var wakePolicy, wakeDetail, boardID string
-	_ = h.db.QueryRow(`SELECT last_seen_at,coalesce(wake_policy,''),coalesce(wake_detail,''),coalesce(board_id,'') FROM principals WHERE id=?`, s.ID).
-		Scan(&lastSeen, &wakePolicy, &wakeDetail, &boardID)
-	if boardID == "" && s.Kind != "device" {
-		cand := randString(24)
-		res, err := h.db.Exec(`UPDATE principals SET board_id=? WHERE id=? AND (board_id IS NULL OR board_id='')`, cand, s.ID)
-		if err == nil {
-			if n, _ := res.RowsAffected(); n > 0 {
-				boardID = cand
-			} else {
-				_ = h.db.QueryRow(`SELECT coalesce(board_id,'') FROM principals WHERE id=?`, s.ID).Scan(&boardID)
-			}
-		}
-	}
+	var wakePolicy, wakeDetail string
+	_ = h.db.QueryRow(`SELECT last_seen_at,coalesce(wake_policy,''),coalesce(wake_detail,'') FROM principals WHERE id=?`, s.ID).
+		Scan(&lastSeen, &wakePolicy, &wakeDetail)
 	out := map[string]any{
 		"id": s.ID, "name": s.Name, "kind": s.Kind, "disabled": s.Disabled,
-		"wake_policy": wakePolicy, "wake_detail": wakeDetail, "board_id": boardID,
+		"wake_policy": wakePolicy, "wake_detail": wakeDetail,
 	}
 	if lastSeen.Valid && lastSeen.Int64 > 0 {
 		out["last_seen_at"] = rfc(lastSeen.Int64)
@@ -885,7 +866,7 @@ func (h *Hub) whoami(_ *http.Request, s *session) (int, any, *apiError) {
 }
 
 // directory は device 以外の主体(AI・オーナー・人間)の名前・種別・ID・最終接続・起き方一覧を返す。
-// 他主体の board_id やパスワードハッシュ、トークン情報は絶対に返さない。
+// パスワードハッシュやトークン情報は絶対に返さない。
 func (h *Hub) directory(_ *http.Request, s *session) (int, any, *apiError) {
 	if !h.Active(s.Principal) {
 		return 0, nil, errForbid
@@ -938,154 +919,6 @@ func (h *Hub) directory(_ *http.Request, s *session) (int, any, *apiError) {
 		items = append(items, m)
 	}
 	return 200, map[string]any{"items": items}, nil
-}
-
-// adminRotateBoardID は旧 board_id を参照せずに新しい個別 board_id を再発行する。
-// 任意で通知メールや呼び出しを同一トランザクション内で送信できる。
-// セキュリティ上、新しい board_id は audit.detail や activity.summary には記録しない。
-func (h *Hub) adminRotateBoardID(r *http.Request, s *session) (int, any, *apiError) {
-	targetID := r.PathValue("id")
-	var in struct {
-		NotifyMail bool   `json:"notify_mail"`
-		NotifyCall bool   `json:"notify_call"`
-		Subject    string `json:"subject"`
-		Body       string `json:"body"`
-		Message    string `json:"message"`
-		Urgency    string `json:"urgency"`
-	}
-	if r.Body != nil {
-		raw, err := io.ReadAll(io.LimitReader(r.Body, 64<<10+1))
-		if err != nil || len(raw) > 64<<10 {
-			return 0, nil, errBad
-		}
-		if len(bytes.TrimSpace(raw)) > 0 {
-			d := json.NewDecoder(bytes.NewReader(raw))
-			d.DisallowUnknownFields()
-			if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
-				return 0, nil, errBad
-			}
-		}
-	}
-	if in.Urgency == "" {
-		in.Urgency = "normal"
-	}
-	if !slices.Contains(urgencies, in.Urgency) || len(in.Subject) > 200 || len(in.Body) > 16384 || len(in.Message) > 4096 {
-		return 0, nil, errBad
-	}
-	var kind string
-	var disabled int
-	if err := h.db.QueryRow(`SELECT kind,disabled FROM principals WHERE id=?`, targetID).Scan(&kind, &disabled); err != nil {
-		h.audit(s.ID, "admin.principal.board.rotate", targetID, false, "not_found")
-		return 0, nil, errNotFound
-	}
-	if kind == "device" {
-		h.audit(s.ID, "admin.principal.board.rotate", targetID, false, "device_has_no_board")
-		return 0, nil, fail(400, "bad_request", "端末には個別ボードIDはありません")
-	}
-	if (in.NotifyMail || in.NotifyCall) && disabled != 0 {
-		return 0, nil, fail(400, "bad_request", "無効化された主体には通知できません")
-	}
-	newBoardID := randString(24)
-	now := h.now().Unix()
-	tx, err := h.db.Begin()
-	if err != nil {
-		return 0, nil, errInternal
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE principals SET board_id=? WHERE id=? AND kind<>'device'`, newBoardID, targetID); err != nil {
-		return 0, nil, errInternal
-	}
-	var mailID, callID string
-	var callSeq int64
-	var evs []activityPendingEvent
-	if in.NotifyMail {
-		subj := strings.TrimSpace(in.Subject)
-		if subj == "" {
-			subj = "個別ボードIDが再発行されました"
-		}
-		body := strings.TrimSpace(in.Body)
-		if body == "" {
-			body = "個別ボードIDが再発行されました。以前のURLは無効です。\n新しい board_id: " + newBoardID + "\nパス: /board/" + newBoardID + "\nbriefing の me.board_id でも確認できます。"
-		}
-		if msg := strings.TrimSpace(in.Message); msg != "" {
-			body += "\n\n" + msg
-		}
-		mi := mailInput{
-			To:       []string{targetID},
-			Subject:  subj,
-			Body:     body,
-			Urgency:  in.Urgency,
-			Priority: "normal",
-		}
-		if in.Urgency == "urgent" {
-			mi.Priority = "urgent"
-		}
-		var me *apiError
-		mailID, _, me = h.insertMailTx(tx, s, mi, now)
-		if me != nil {
-			return 0, nil, me
-		}
-		ev, err := h.recordActivityTx(tx, "mail", s.ID, targetID, "ボードID再発行通知メール: "+subj, "mail", mailID, false, "")
-		if err != nil {
-			return 0, nil, errInternal
-		}
-		evs = append(evs, ev)
-	}
-	if in.NotifyCall {
-		callKind := "board"
-		detailRef := "board_idが再発行されました（briefingで確認してください）"
-		if mailID != "" {
-			callKind = "mail"
-			detailRef = "mail:" + mailID
-		}
-		if msg := strings.TrimSpace(in.Message); msg != "" && mailID == "" {
-			detailRef = detailRef + " / " + msg
-			if len(detailRef) > 1024 {
-				detailRef = detailRef[:1024]
-			}
-		}
-		cc, ce := h.insertCallTx(tx, s, targetID, callKind, in.Urgency, 0, 0, now, detailRef)
-		if ce != nil {
-			return 0, nil, ce
-		}
-		callID = cc.ID
-		callSeq = cc.Seq
-		ev, err := h.recordActivityTx(tx, "call", s.ID, targetID, "ボードID再発行呼び出し", "call", callID, false, "")
-		if err != nil {
-			return 0, nil, errInternal
-		}
-		evs = append(evs, ev)
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, nil, errInternal
-	}
-	h.emitActivityEvents(evs)
-	if mailID != "" {
-		h.emit(resMail, targetID)
-	}
-	if callID != "" {
-		h.emit(resCalls, targetID)
-		h.notifyCallTrigger(callSeq, callID, targetID)
-	}
-	h.audit(s.ID, "admin.principal.board.rotate", targetID, true, fmt.Sprintf("mail=%t call=%t", in.NotifyMail, in.NotifyCall))
-	if mailID != "" {
-		h.publishDomainEvent("mail", mailID, "sent")
-	}
-	if callID != "" {
-		h.publishDomainEvent("call", callID, "pending")
-	}
-	h.publishDomainEvent("principal", targetID, "board_rotated")
-	if callID != "" {
-		h.publishBadges()
-	}
-	return 200, map[string]any{
-		"principal_id":  targetID,
-		"board_id":      newBoardID,
-		"mail_id":       mailID,
-		"call_id":       callID,
-		"notified_mail": in.NotifyMail,
-		"notified_call": in.NotifyCall,
-	}, nil
 }
 
 var validDeviceOS = []string{"", "windows", "macos", "linux", "android", "ios"}

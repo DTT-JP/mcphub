@@ -14,7 +14,6 @@ import (
 )
 
 const (
-	resCalls   = "mcphub://calls"
 	resMail    = "mcphub://mail"
 	resFiles   = "mcphub://files"
 	resBoard   = "mcphub://board"
@@ -78,7 +77,7 @@ func (h *Hub) subAllowed(p Principal, uri string) bool {
 		return false
 	}
 	switch {
-	case uri == resCalls || uri == resBoard:
+	case uri == resBoard:
 		return true
 	case uri == resMail:
 		return h.decide(p, Access{Permission: "mail.use"}) == Allow

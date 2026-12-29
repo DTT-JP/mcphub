@@ -76,20 +76,10 @@ func TestPathFoldAndWindowsNames(t *testing.T) {
 	}
 }
 
-func TestSnoozeAndMailLimits(t *testing.T) {
+func TestMailLimits(t *testing.T) {
 	e := newEnv(t)
 	a, b := e.principal("a", "ai"), e.principal("b", "ai")
-	aTok, bTok := e.token(a), e.token(b)
-	e.putGrants(a.ID, 1, `[{"permission":"call.create","effect":"allow"}]`)
-	id := e.want(201, "POST", "/api/v1/calls", aTok, `{"target_id":"`+b.ID+`","kind":"task"}`)["id"].(string)
-	claim := e.want(200, "POST", "/api/v1/calls/"+id+"/claim", bTok, `{}`)["claim_id"].(string)
-	far := e.clock.now().Add(time.Duration(e.h.setting("call_expire_normal_sec")+60) * time.Second).UTC().Format(time.RFC3339) // 既定TTLより先
-	e.want(400, "POST", "/api/v1/calls/"+id+"/snooze", bTok, `{"claim_id":"`+claim+`","not_before":"`+far+`"}`)
-	soon := e.clock.now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
-	e.want(200, "POST", "/api/v1/calls/"+id+"/snooze", bTok, `{"claim_id":"`+claim+`","not_before":"`+soon+`"}`)
-	// detail_ref が長すぎる
-	long := strings.Repeat("d", 2000)
-	e.want(400, "POST", "/api/v1/calls", aTok, `{"target_id":"`+b.ID+`","kind":"task","detail_ref":"`+long+`"}`)
+	aTok := e.token(a)
 
 	// メールの上限
 	e.h.db.Exec(`INSERT OR REPLACE INTO settings(key,value,updated_by,updated_at) VALUES('mail_body_max_bytes',1024,'t',0),

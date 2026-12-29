@@ -114,7 +114,7 @@ func TestMcphubPairRoundTrip(t *testing.T) {
 		t.Fatalf("poll = %v", st)
 	}
 
-	// Owner (kind='admin', name=owner) が自動作成され、Owner 権限 (全11) が強制付与されている。
+	// Owner (kind='admin', name=owner) が自動作成され、Owner 権限 (全10) が強制付与されている。
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -130,8 +130,8 @@ func TestMcphubPairRoundTrip(t *testing.T) {
 	if err := db.QueryRow(`SELECT count(*) FROM principals WHERE kind='device' AND name='win-pc'`).Scan(&devices); err != nil {
 		t.Fatal(err)
 	}
-	if owners != 1 || grants != 11 || devices != 1 {
-		t.Errorf("owners=%d grants=%d devices=%d, want 1/11/1", owners, grants, devices)
+	if owners != 1 || grants != 10 || devices != 1 {
+		t.Errorf("owners=%d grants=%d devices=%d, want 1/10/1", owners, grants, devices)
 	}
 
 	// 2) 引数省略 + TTY は対話入力できる。

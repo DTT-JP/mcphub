@@ -625,10 +625,6 @@ func execArgs(a []string) error {
 		return cliLogs(load(), r.args)
 	case "log":
 		return cliLog(load(), r.args)
-	case "calls":
-		return cliCalls(load(), r.args)
-	case "call":
-		return cliCall(load(), r.args)
 	case "files":
 		return cliFiles(load(), r.args)
 	case "settings":
@@ -691,7 +687,7 @@ func parseRoute(a []string) (route, error) {
 		"status", "approve", "devices", "device", "clients", "client", "ai",
 		"grants", "grant", "approvals", "allow", "deny", "audit", "stops", "stop", "resume",
 		"badges", "activity", "board", "screen", "clipboard", "mail", "guides", "guide", "update",
-		"service", "logs", "log", "calls", "call", "files", "settings", "setting", "jobs", "job",
+		"service", "logs", "log", "files", "settings", "setting", "jobs", "job",
 		"ai-tasks", "ai-task", "sessions", "session", "oauth":
 		return route{cmd: head, args: a[1:]}, nil
 	}

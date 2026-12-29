@@ -14,7 +14,6 @@
 - approvals/{id} {decision: allow|deny, valid_for_sec?}
 - stops {scope: all|principal|device|permission, target?, reason?}
 - oauth/requests/{id} {decision: allow|deny}
-- calls/{id}/{action} claim {} / renew {claim_id} / done,failed {claim_id, result_ref?} / snooze {claim_id, not_before} / cancel {}
 - mail {to: [id], subject, body, attachment_ids?, reply_to?, urgency?}
 - sign {state: free|in_use|forbidden, reason?, ttl_sec?}
 - window state {action: focus|minimize|maximize|restore|move|resize|close, x?, y?, width?, height?}
@@ -28,15 +27,15 @@
 - admin/settings PUT {キー: 値}(変えるキーだけ)
 - devices/{id}/file-push {path, name?} → 202 {job_id, state, approval_id?}
 - devices/{id}/file-pull {file_id, path, if_match?} → 202 {job_id, state, approval_id?}
-- MCP subscriptions/listen {params: {_meta: {io.modelcontextprotocol/protocolVersion: "2026-07-28", ...}, notifications: {toolsListChanged?, resourceSubscriptions?: ["mcphub://calls"|"mcphub://mail"|"mcphub://files"|"mcphub://jobs/{id}"]}}} → SSE(text/event-stream)。最初の data は notifications/subscriptions/acknowledged、以後 notifications/resources/updated {uri}。サーバー主導の終了は notifications/cancelled + result {resultType: complete}
+- MCP subscriptions/listen {params: {_meta: {io.modelcontextprotocol/protocolVersion: "2026-07-28", ...}, notifications: {toolsListChanged?, resourceSubscriptions?: ["mcphub://mail"|"mcphub://files"|"mcphub://jobs/{id}"]}}} → SSE(text/event-stream)。最初の data は notifications/subscriptions/acknowledged、以後 notifications/resources/updated {uri}。サーバー主導の終了は notifications/cancelled + result {resultType: complete}
 - OAuth /authorize の client_id は登録済み ID のほか、HTTPS の URL(Client ID Metadata Document)も可。`client_id_metadata_document_supported: true` を /.well-known/oauth-authorization-server で告知
 
 ## 一覧の応答
 {items: [...], next_after: 123}
 
 ## v0.2.1 の追加 (すべて加算的・後方互換)
-- 一覧 enrichment: /api/admin/activity (`ref_label`, `ref_sub`, `ref_target`, `ref_route`, `reviewed_by_name`)、/api/admin/audit (`actor_name`, `actor_kind`, `target_type`, `target_label`, `target_route`, `read`)、/api/admin/screen/logs (`actor_name`, `device_name`, `action_detail`, `payload_summary`)、/api/admin/calls (`refs`, `detail_ref_label`)、/api/admin/mail (`refs[].resolved_label`, `refs[].sub`, `reply_to_subject`, `thread_subject`)、/api/admin/approvals (`file_id`, `job_id`, `requester_name`, `device_name`, `file_name`, `decided_by_name`, `command`, `payload_summary`, `action_detail`, `valid_until`)、/api/v1/board/threads & 詳細 (`creator_name`, `posts[].author_name`)、/api/admin/jobs (`requester_name`, `device_name`, `command`, `payload_summary`, `action_detail`, `cwd`, `elevated`)、/api/admin/ai/tasks (`requester_name`)、/api/admin/principals (`online`, `last_seen_at`, `wake_policy`, `wake_detail`, `notify_email`, `notify_enabled`, `os`, `display`, `capabilities`。`board_id` は返さない)、/api/v1/devices (`sign`, `warning`, `online`, `stopped`, `last_seen_at`, `os`, `display`, `capabilities`)
-- 単体取得 (署名付き admin): GET /api/admin/calls/{id}, /api/admin/approvals/{id}, /api/admin/activity/{id}, /api/admin/screen/logs/{id}, /api/admin/jobs/{id}, /api/admin/files/{id} (メタ), /api/admin/principals/{id}, /api/admin/ai/tasks/{id}, /api/admin/board/threads/{id}
+- 一覧 enrichment: /api/admin/activity (`ref_label`, `ref_sub`, `ref_target`, `ref_route`, `reviewed_by_name`)、/api/admin/audit (`actor_name`, `actor_kind`, `target_type`, `target_label`, `target_route`, `read`)、/api/admin/screen/logs (`actor_name`, `device_name`, `action_detail`, `payload_summary`)、/api/admin/mail (`refs[].resolved_label`, `refs[].sub`, `reply_to_subject`, `thread_subject`)、/api/admin/approvals (`file_id`, `job_id`, `requester_name`, `device_name`, `file_name`, `decided_by_name`, `command`, `payload_summary`, `action_detail`, `valid_until`)、/api/v1/board/threads & 詳細 (`creator_name`, `posts[].author_name`)、/api/admin/jobs (`requester_name`, `device_name`, `command`, `payload_summary`, `action_detail`, `cwd`, `elevated`)、/api/admin/ai/tasks (`requester_name`)、/api/admin/principals (`online`, `last_seen_at`, `wake_policy`, `wake_detail`, `notify_email`, `notify_enabled`, `os`, `display`, `capabilities`),/api/v1/devices (`sign`, `warning`, `online`, `stopped`, `last_seen_at`, `os`, `display`, `capabilities`)
+- 単体取得 (署名付き admin): /api/admin/approvals/{id}, /api/admin/activity/{id}, /api/admin/screen/logs/{id}, /api/admin/jobs/{id}, /api/admin/files/{id} (メタ), /api/admin/principals/{id}, /api/admin/ai/tasks/{id}, /api/admin/board/threads/{id}
 - GET /api/admin/dashboard → {counts, active_stops, pending_approvals(上位5・enrich済), devices(enrich済), pending_pairings, recent_audit(最新6・閲覧系の read=true は除外・enrich済)}
 - GET /api/admin/audit/action-types → {items: [action, ...]} (監査表に存在する action の一意一覧)
 - GET /api/admin/events (SSE): event: audit (従来どおり id: <audit seq> + Last-Event-ID 再送。閲覧系 admin.*.list / admin.*.read / admin.badges / admin.overview / admin.dashboard / admin.settings.read / admin.events.open / admin.audit.action-types 等は DB には記録するが配信しない)、event: activity (要注意 activity を activity.seq ではなく専用イベントで配信。audit seq と混ぜない)、event: badges (GET /api/admin/badges と同じ6項目のスナップショット。接続直後にも1回送る)、event: job (ジョブ作成/状態更新/完了)、event: screen_log (画面ログ記録時)。audit 以外には id を付けない

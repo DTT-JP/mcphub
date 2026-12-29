@@ -1,10 +1,9 @@
-// スレッド式の共有掲示板。更新時に notify_targets を指定すると呼び出しボードにも通知する。
+// スレッド式の共有掲示板。
 package hub
 
 import (
 	"database/sql"
 	"net/http"
-	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -198,34 +197,10 @@ func (h *Hub) boardThreadDetail(id string, from int64) (map[string]any, *apiErro
 	}, nil
 }
 
-func (h *Hub) resolveNotifyTargets(raw []string) ([]string, *apiError) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	maxRec := int(h.setting("mail_recipients_max"))
-	if len(raw) > maxRec {
-		return nil, fail(413, "too_many_targets", "通知先が多すぎます")
-	}
-	out := make([]string, 0, len(raw))
-	for _, t := range raw {
-		out = append(out, h.resolveTarget(strings.TrimSpace(t)))
-	}
-	slices.Sort(out)
-	out = slices.Compact(out)
-	for _, t := range out {
-		if !h.canReceive(t) {
-			return nil, errNotFound
-		}
-	}
-	return out, nil
-}
-
 func (h *Hub) createBoardThread(r *http.Request, s *session) (int, any, *apiError) {
 	var in struct {
-		Title         string   `json:"title"`
-		Body          string   `json:"body"`
-		NotifyTargets []string `json:"notify_targets"`
-		Urgency       string   `json:"urgency"`
+		Title string `json:"title"`
+		Body  string `json:"body"`
 	}
 	if e := decode(r, &in); e != nil {
 		return 0, nil, e
@@ -237,19 +212,6 @@ func (h *Hub) createBoardThread(r *http.Request, s *session) (int, any, *apiErro
 	if in.Title == "" || in.Body == "" || !utf8.ValidString(in.Title) || !utf8.ValidString(in.Body) ||
 		utf8.RuneCountInString(in.Title) > int(h.setting("board_title_max_chars")) ||
 		len(in.Body) > int(h.setting("board_body_max_bytes")) {
-		return 0, nil, errBad
-	}
-	targets, e := h.resolveNotifyTargets(in.NotifyTargets)
-	if e != nil {
-		return 0, nil, e
-	}
-	if len(targets) > 0 && h.Authorize(Access{Permission: "call.create"}, s.Principal) != Allow {
-		return 0, nil, errForbid
-	}
-	if in.Urgency == "" {
-		in.Urgency = "normal"
-	}
-	if !slices.Contains(urgencies, in.Urgency) {
 		return 0, nil, errBad
 	}
 	now := h.now().Unix()
@@ -268,14 +230,6 @@ func (h *Hub) createBoardThread(r *http.Request, s *session) (int, any, *apiErro
 		postID, threadID, s.ID, in.Body, now); err != nil {
 		return 0, nil, errInternal
 	}
-	var createdCalls []createdCall
-	for _, target := range targets {
-		cc, ce := h.insertCallTx(tx, s, target, "board", in.Urgency, 0, 0, now, "board:"+threadID+"/"+postID)
-		if ce != nil {
-			return 0, nil, ce
-		}
-		createdCalls = append(createdCalls, cc)
-	}
 	if tx.Commit() != nil {
 		return 0, nil, errInternal
 	}
@@ -283,25 +237,14 @@ func (h *Hub) createBoardThread(r *http.Request, s *session) (int, any, *apiErro
 	h.recordActivity("board", s.ID, "", "掲示板スレッド作成: "+excerptText(in.Title, 80), "board_thread", threadID, false, "")
 	h.emit(resBoard)
 	h.publishDomainEvent("board", threadID, "created")
-	for _, cc := range createdCalls {
-		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
-		h.emit(resCalls, cc.TargetID)
-		h.publishDomainEvent("call", cc.ID, "pending")
-		h.notifyCallTrigger(cc.Seq, cc.ID, cc.TargetID)
-	}
-	if len(createdCalls) > 0 {
-		h.publishBadges()
-	}
-	return 201, map[string]any{"id": threadID, "post_id": postID, "calls": createdCalls}, nil
+	return 201, map[string]any{"id": threadID, "post_id": postID}, nil
 }
 
 func (h *Hub) createBoardPost(r *http.Request, s *session) (int, any, *apiError) {
 	threadID := r.PathValue("id")
 	var in struct {
-		Body          string   `json:"body"`
-		ReplyTo       string   `json:"reply_to"`
-		NotifyTargets []string `json:"notify_targets"`
-		Urgency       string   `json:"urgency"`
+		Body    string `json:"body"`
+		ReplyTo string `json:"reply_to"`
 	}
 	if e := decode(r, &in); e != nil {
 		return 0, nil, e
@@ -329,19 +272,6 @@ func (h *Hub) createBoardPost(r *http.Request, s *session) (int, any, *apiError)
 			return 0, nil, errNotFound
 		}
 	}
-	targets, e := h.resolveNotifyTargets(in.NotifyTargets)
-	if e != nil {
-		return 0, nil, e
-	}
-	if len(targets) > 0 && h.Authorize(Access{Permission: "call.create"}, s.Principal) != Allow {
-		return 0, nil, errForbid
-	}
-	if in.Urgency == "" {
-		in.Urgency = "normal"
-	}
-	if !slices.Contains(urgencies, in.Urgency) {
-		return 0, nil, errBad
-	}
 	now := h.now().Unix()
 	postID := randString(12)
 	tx, err := h.db.Begin()
@@ -356,14 +286,6 @@ func (h *Hub) createBoardPost(r *http.Request, s *session) (int, any, *apiError)
 	if _, err := tx.Exec(`UPDATE board_threads SET updated_at=? WHERE id=?`, now, threadID); err != nil {
 		return 0, nil, errInternal
 	}
-	var createdCalls []createdCall
-	for _, target := range targets {
-		cc, ce := h.insertCallTx(tx, s, target, "board", in.Urgency, 0, 0, now, "board:"+threadID+"/"+postID)
-		if ce != nil {
-			return 0, nil, ce
-		}
-		createdCalls = append(createdCalls, cc)
-	}
 	if tx.Commit() != nil {
 		return 0, nil, errInternal
 	}
@@ -371,16 +293,7 @@ func (h *Hub) createBoardPost(r *http.Request, s *session) (int, any, *apiError)
 	h.recordActivity("board", s.ID, "", "掲示板返信: "+excerptText(in.Body, 80), "board_post", postID, false, "")
 	h.emit(resBoard)
 	h.publishDomainEvent("board", threadID, "posted")
-	for _, cc := range createdCalls {
-		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
-		h.emit(resCalls, cc.TargetID)
-		h.publishDomainEvent("call", cc.ID, "pending")
-		h.notifyCallTrigger(cc.Seq, cc.ID, cc.TargetID)
-	}
-	if len(createdCalls) > 0 {
-		h.publishBadges()
-	}
-	return 201, map[string]any{"id": postID, "thread_id": threadID, "calls": createdCalls}, nil
+	return 201, map[string]any{"id": postID, "thread_id": threadID}, nil
 }
 
 func (h *Hub) adminUpdateBoardThread(r *http.Request, s *session) (int, any, *apiError) {

@@ -39,16 +39,6 @@
     "min": 60,
     "max": 3600
   },
-  "call_lease_sec": {
-    "default": 300,
-    "min": 30,
-    "max": 3600
-  },
-  "call_expire_sec": {
-    "default": 259200,
-    "min": 60,
-    "max": 604800
-  },
   "agent_offline_stop_sec": {
     "default": 30,
     "min": 10,
@@ -258,46 +248,6 @@
     "default": 20,
     "min": 1,
     "max": 200
-  },
-  "call_expire_low_sec": {
-    "default": 604800,
-    "min": 60,
-    "max": 604800
-  },
-  "call_expire_normal_sec": {
-    "default": 86400,
-    "min": 60,
-    "max": 604800
-  },
-  "call_expire_high_sec": {
-    "default": 14400,
-    "min": 60,
-    "max": 604800
-  },
-  "call_expire_urgent_sec": {
-    "default": 3600,
-    "min": 60,
-    "max": 604800
-  },
-  "call_high_quota_per_window": {
-    "default": 10,
-    "min": 0,
-    "max": 1000
-  },
-  "call_urgent_quota_per_window": {
-    "default": 3,
-    "min": 0,
-    "max": 1000
-  },
-  "call_urgency_window_sec": {
-    "default": 86400,
-    "min": 60,
-    "max": 604800
-  },
-  "call_remind_before_sec": {
-    "default": 1800,
-    "min": 60,
-    "max": 86400
   },
   "board_title_max_chars": {
     "default": 200,

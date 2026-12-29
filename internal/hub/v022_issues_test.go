@@ -193,8 +193,8 @@ func TestIssue37GuidesSeedAndProgressive(t *testing.T) {
 	aiTok := e.token(ai)
 
 	rows := e.want(200, "GET", "/api/v1/guides", aiTok, "")["items"].([]any)
-	if len(rows) < 10 {
-		t.Fatalf("guides count = %d, want >= 10", len(rows))
+	if len(rows) != len(builtinGuides) || len(rows) < 8 {
+		t.Fatalf("guides count = %d, want %d", len(rows), len(builtinGuides))
 	}
 	ids := map[string]bool{}
 	for _, raw := range rows {
@@ -209,21 +209,23 @@ func TestIssue37GuidesSeedAndProgressive(t *testing.T) {
 		}
 		ids[m["id"].(string)] = true
 	}
-	for _, want := range []string{"window_control", "device_ops", "mail", "calls", "board", "files", "ai_tasks", "call_rules", "usage_guide", "registration"} {
+	for _, want := range []string{"window_control", "device_ops", "mail", "board", "files", "ai_tasks", "usage_guide", "registration"} {
 		if !ids[want] {
 			t.Fatalf("seeded guide %s missing", want)
 		}
 	}
 
-	cr := e.want(200, "GET", "/api/v1/guides/call_rules", aiTok, "")
-	body, _ := cr["body"].(string)
-	for _, want := range []string{"1日1回", "最大で1時間に1回", "urgent", "`low`", "call_create"} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("call_rules body missing %q: %.200s", want, body)
+	// #67: 呼び出し(calls / call_rules)ガイドは削除済み
+	e.want(404, "GET", "/api/v1/guides/calls", aiTok, "")
+	e.want(404, "GET", "/api/v1/guides/call_rules", aiTok, "")
+	for _, gone := range []string{"calls", "call_rules"} {
+		if ids[gone] {
+			t.Fatalf("removed guide %s is still seeded", gone)
 		}
 	}
-	if cr["when_to_use"] == "" || cr["when_to_use"] == nil {
-		t.Fatalf("call_rules when_to_use missing: %v", cr)
+	mg := e.want(200, "GET", "/api/v1/guides/mail", aiTok, "")
+	if body, _ := mg["body"].(string); !strings.Contains(body, "mail_send") || strings.Contains(body, "call_create") {
+		t.Fatalf("mail guide body: %.200s", body)
 	}
 	ug := e.want(200, "GET", "/api/v1/guides/usage_guide", aiTok, "")
 	if b, _ := ug["body"].(string); !strings.Contains(b, "掲示板") || !strings.Contains(b, "共有ファイル") {
@@ -326,7 +328,7 @@ func TestIssue37GuideSeedIdempotentAndPreservesEdits(t *testing.T) {
 		t.Fatalf("reopen duplicated guides: %d", count)
 	}
 	// 消した builtin は再投入される
-	if _, err := h2.db.Exec(`DELETE FROM guides WHERE id='call_rules'`); err != nil {
+	if _, err := h2.db.Exec(`DELETE FROM guides WHERE id='registration'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := h2.Close(); err != nil {
@@ -338,7 +340,7 @@ func TestIssue37GuideSeedIdempotentAndPreservesEdits(t *testing.T) {
 	}
 	defer h3.Close()
 	var n int
-	if err := h3.db.QueryRow(`SELECT count(*) FROM guides WHERE id='call_rules'`).Scan(&n); err != nil {
+	if err := h3.db.QueryRow(`SELECT count(*) FROM guides WHERE id='registration'`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 1 {
@@ -507,15 +509,15 @@ func TestIssue37GuideProposalFlow(t *testing.T) {
 	var ga struct {
 		Items []map[string]any `json:"items"`
 	}
-	if json.Unmarshal([]byte(text), &ga) != nil || len(ga.Items) < 10 {
+	if json.Unmarshal([]byte(text), &ga) != nil || len(ga.Items) < 8 {
 		t.Fatalf("mcp guide_get all = %s", text)
 	}
 	failed, text = e.mcpTool(h, aiTok, "guide_get", map[string]any{"id": "*"})
-	if failed || !strings.Contains(text, "call_rules") {
+	if failed || !strings.Contains(text, "usage_guide") {
 		t.Fatalf("mcp guide_get *= %v %.200s", failed, text)
 	}
 	failed, text = e.mcpTool(h, aiTok, "guides_list", map[string]any{"include_body": true})
-	if failed || !strings.Contains(text, "call_rules") || !strings.Contains(text, "1日1回") {
+	if failed || !strings.Contains(text, "usage_guide") || !strings.Contains(text, "使い分けガイド") {
 		t.Fatalf("mcp guides_list include_body: %v %.200s", failed, text)
 	}
 	failed, text = e.mcpTool(h, aiTok, "guide_propose", map[string]any{"title": "MCP新規", "body": "# new via mcp"})
@@ -538,7 +540,7 @@ func TestIssue39SSETypedDomainEvents(t *testing.T) {
 	aiTok := e.token(ai)
 	e.grant(ai.ID, `[{"permission":"device.view","effect":"allow"},`+
 		`{"permission":"cmd.run","effect":"allow"},{"permission":"cmd.admin","effect":"allow"},`+
-		`{"permission":"call.create","effect":"allow"},{"permission":"mail.use","effect":"allow"},`+
+		`{"permission":"mail.use","effect":"allow"},`+
 		`{"permission":"file.write","effect":"allow"},{"permission":"file.read","effect":"allow"},{"permission":"file.delete","effect":"allow"},`+
 		`{"permission":"ai.invoke","effect":"allow"},`+
 		`{"permission":"file.read","effect":"allow","device_id":"`+d.id+`","path_prefix":"C:/work"}]`)
@@ -548,7 +550,7 @@ func TestIssue39SSETypedDomainEvents(t *testing.T) {
 	col.wait(t, 3*time.Second, func(ev sseEvent) bool { return ev.Event == "badges" })
 
 	// settings
-	e.want(200, "PUT", "/api/admin/settings", e.admin, `{"call_lease_sec":60}`)
+	e.want(200, "PUT", "/api/admin/settings", e.admin, `{"challenge_sec":70}`)
 	waitDomain(t, col, "settings", "settings", "updated")
 
 	// principal (create / disable / enable / delete)
@@ -597,23 +599,6 @@ func TestIssue39SSETypedDomainEvents(t *testing.T) {
 	waitDomain(t, col, "mail", mid, "read")
 	e.want(204, "DELETE", "/api/admin/mail/"+mid, e.admin, "")
 	waitDomain(t, col, "mail", mid, "deleted")
-
-	// call (create / cancel / expired sweep)
-	c := e.want(201, "POST", "/api/v1/calls", aiTok, `{"target_id":"`+e.ownerID()+`","kind":"task","detail_ref":"sse call"}`)
-	cid := c["id"].(string)
-	waitDomain(t, col, "call", cid, "pending")
-	e.want(200, "POST", "/api/v1/calls/"+cid+"/cancel", aiTok, `{}`)
-	waitDomain(t, col, "call", cid, "cancelled")
-	c2 := e.want(201, "POST", "/api/v1/calls", aiTok, `{"target_id":"`+e.ownerID()+`","kind":"task","detail_ref":"sse call expire"}`)
-	cid2 := c2["id"].(string)
-	waitDomain(t, col, "call", cid2, "pending")
-	if _, err := e.h.db.Exec(`UPDATE calls SET expires_at=? WHERE id=?`, e.h.now().Unix()-1, cid2); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.h.sweep(); err != nil {
-		t.Fatal(err)
-	}
-	waitDomain(t, col, "call", cid2, "expired")
 
 	// board (create / post / pin / delete)
 	bt := e.want(201, "POST", "/api/v1/board/threads", aiTok, `{"title":"sse board","body":"hello board"}`)

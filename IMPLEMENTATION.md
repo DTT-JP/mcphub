@@ -15,14 +15,10 @@
 - 済: `deploy/windows/install.ps1`(管理者確認→Program Files 配置→ACL を管理者/SYSTEM のみ→タスクスケジューラ「最上位の特権」ログオン時起動)、`uninstall.ps1`、`mcphub-agent.iss`(Inno Setup)
 - 未確認(実機 Windows が必要): WGC 本実装の実機動作(Linux CI はクロスビルドとフォールバック/選択ロジックの単体テストまで。Windows 実機での WGC 撮影結果・重なり・ライブ fps、PrintWindow/BitBlt の見た目、DPI/マルチモニタ、トレイの見た目、DPAPI の実機動作、CreateProcessWithTokenW の実機動作、UAC/ロック画面検出
 
-## 手順3(呼び出し・メール・表札)
-- 済: 作成、claim/renew/done/failed/snooze/cancel、lease切れと期限切れ、メール送受信、公開ボード、表札
-- 同時claimで成功が1件だけになることをテスト済み
-- snooze は呼び出しの期限より先へは延期できない
-- 持ち主が呼び出しやメールを使うには、自分に call.create と mail.use を付与する
-- 公開ボードは GET /board/{board_id}。board_id は data_dir/board_id に自動生成される
-- 呼び出しとメールの宛先は "owner" でも指定できる
-- 一覧の after は作成順なので、pendingに戻った呼び出しは after=0 か公開ボードで確認する
+## 手順3(メール・表札)
+- v0.2.2 #67: AI呼び出し(calls)機能・公開ボード・`call.create` 権限は削除済み(既存DBの calls テーブルは起動時に片付ける)
+- 済: メール送受信(To/CC/BCC・通知制御・添付・refs)、表札
+- 済: メールの宛先は "owner" でも指定できる
 - 済: メールの上限(`mail_subject_max_chars`, `mail_body_max_bytes`, `mail_recipients_max`, `mail_attachments_max`)
 
 ## 手順4(共有ファイル)
@@ -54,7 +50,7 @@
 - 取り決めは docs/AGENT.md
 
 ## 承認・PC操作のHub側・OAuth・CORS・手順5(MCP)・外部AI
-- 済: 承認一覧と許可/拒否(今回だけ、または valid_for_sec の間)、承認待ちは持ち主への呼び出しになる
+- 済: 承認一覧と許可/拒否(今回だけ、または valid_for_sec の間)
 - 済: ウィンドウ一覧、撮影、入力、ウィンドウ操作、コマンド、PCのファイル、ジョブの取得と中止、`/agent/v1`(取り決めは docs/AGENT.md)
 - 済: OAuth(/register、/authorize、/token、PKCE S256、更新トークンの使い捨て、再利用で全失効)、CORS
 - 済: `/mcp`(2026-07-28版と、initialize を使う以前の版)。道具はRESTを内部で呼ぶので拒否結果は同じ
@@ -76,7 +72,6 @@
 ### MCP subscriptions/listen (2026-07-28) — 今回実装
 - 済: `POST /mcp` の `subscriptions/listen` は SSE(`text/event-stream`, `X-Accel-Buffering: no`)で応答。最初に必ず `notifications/subscriptions/acknowledged`(`params._meta.io.modelcontextprotocol/subscriptionId` に JSON-RPC id)を送る
 - 済: 購読できるリソース URI(権限を確認し、権限のない URI は acknowledged に出さない)
-  - `mcphub://calls` … 自分宛の呼び出しの作成・状態変化(有効な主体)
   - `mcphub://mail` … 自分宛のメール受信(`mail.use` が許可)
   - `mcphub://files` … 共有ファイルの確定・削除(`file.read` が許可)
   - `mcphub://jobs/{job_id}` … 自分のジョブの状態変化(承認の可否・完了・中止・不明を含む)

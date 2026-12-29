@@ -87,7 +87,7 @@ paths:
     post: {summary: 主体を追加, x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: OK}}}
   /api/admin/principals/{id}:
     parameters: [{$ref: '#/components/parameters/Id'}]
-    get: {summary: 主体単体(拡張項目と名前付き。board_idは返さない), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
+    get: {summary: 主体単体(拡張項目と名前付き), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
     put: {summary: 無効化と再開(持ち主は不可), x-permission: admin, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'204': {description: OK}}}
     delete: {summary: 完全に削除(端末の抹消。トークン・権限・登録情報も消す。管理者は不可), x-permission: admin, responses: {'204': {description: OK}, '403': {description: 管理者は削除できません}, '404': {description: 見つかりません}}}
   /api/admin/principals/{id}/tokens:
@@ -152,14 +152,14 @@ paths:
         v0.2.2 #25: audit と screen_logs (スクショ・画面入力・action='command' のコマンド実行) を時系列 (新しい順) にマージ。
         行の共通形: id / at / source / kind / summary / actor_id / actor_name / actor_kind / device_id / device_name /
         window_id / window_title / ref / allowed / read / detail / image (ほか cursor, seq, action, target, job_id, window_label, app, has_image)。
-        kind は all|op|command|mail|call|board|file|approval|stop|security|admin。
+        kind は all|op|command|mail|board|file|approval|stop|security|admin。
         既定は閲覧ノイズ (閲覧系の監査 action, read=true) を除く。include_read=1 で含める。
         before= は複合カーソル (時刻 + source + seq)。画像本体は含めず GET /api/admin/screen/logs/{id}/image を参照する。
         jobs.detail (command/cwd/elevated/window) と screen_logs.window_title/app で enrichment する。
         既存の /api/admin/audit と /api/admin/screen/logs は互換のため残す。
       x-permission: admin
       parameters:
-        - {name: kind, in: query, schema: {type: string, enum: [all, op, command, mail, call, board, file, approval, stop, security, admin]}}
+        - {name: kind, in: query, schema: {type: string, enum: [all, op, command, mail, board, file, approval, stop, security, admin]}}
         - {name: result, in: query, schema: {type: string}}
         - {name: actor, in: query, schema: {type: string}}
         - {name: q, in: query, schema: {type: string}}
@@ -189,23 +189,6 @@ paths:
   /authorize:
     get: {summary: 外部Webクライアントの許可画面へ転送, security: [], responses: {'302': {description: 転送}}}
 
-  # ---- 呼び出し ----
-  /board/{board_id}:
-    get:
-      summary: 公開ボード(board_idは推測できない値)
-      security: []
-      parameters:
-        - {name: board_id, in: path, required: true, schema: {type: string}}
-        - {name: If-None-Match, in: header, schema: {type: string}}
-      responses: {'200': {description: seqと呼び出しの最小情報}, '304': {description: 変化なし}}
-  /api/v1/calls:
-    get: {summary: 自分宛の呼び出し, parameters: [{$ref: '#/components/parameters/After'}], responses: {'200': {description: OK}}}
-    post: {summary: 作成, x-permission: call.create, requestBody: {$ref: '#/components/requestBodies/Call'}, responses: {'201': {description: OK}}}
-  /api/v1/calls/{id}/{action}:
-    parameters:
-      - {$ref: '#/components/parameters/Id'}
-      - {name: action, in: path, required: true, schema: {enum: [claim, renew, done, failed, snooze, cancel]}}
-    post: {summary: 状態を変更, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: OK}, '409': {description: claim済み・lease失効}}}
   /api/v1/mail:
     get: {summary: 受信一覧, x-permission: mail.use, parameters: [{$ref: '#/components/parameters/After'}], responses: {'200': {description: OK}}}
     post: {summary: 送信, x-permission: mail.use, requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'201': {description: OK}}}
@@ -351,9 +334,6 @@ paths:
     get: {summary: file_pull の本文(生のバイト列、Range可), responses: {'200': {description: 本文}, '403': {description: 停止・権限なし}, '409': {description: 実行中でない}}}
 
   # ---- v0.2.1 管理系の追加・拡張 (すべて加算的・署名付き admin) ----
-  /api/admin/calls/{id}:
-    parameters: [{$ref: '#/components/parameters/Id'}]
-    get: {summary: 呼び出し1件(detail_ref を refs と detail_ref_label に解決), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
   /api/admin/activity/{id}:
     parameters: [{$ref: '#/components/parameters/Id'}]
     get: {summary: 見守り項目1件(ref_label/ref_sub/ref_target/reviewed_by_name付き), x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
@@ -374,7 +354,7 @@ paths:
     get: {summary: "掲示板スレッド1件(creator_name/posts[].author_name付き)", x-permission: admin, responses: {'200': {description: OK}, '404': {description: 見つかりません}}}
   /api/admin/events:
     get:
-      summary: "管理者向け SSE (event: audit | activity | badges | screen_log | job | mail | call | board | file | approval | stop | sign | pairing | principal | settings | ai_task | guide | session | transfer)"
+      summary: "管理者向け SSE (event: audit | activity | badges | screen_log | job | mail | board | file | approval | stop | sign | pairing | principal | settings | ai_task | guide | session | transfer)"
       description: |
         v0.2.1: event 種別を分離。audit は従来どおり id: <audit seq> 付きで Last-Event-ID の再送対象。
         activity / badges / screen_log / job は id を付けず、それぞれ enrichment 済み JSON を data に載せる。
@@ -384,7 +364,6 @@ paths:
         v0.2.2 #39: 全ドメインの型付きイベントを追加。ペイロードは最小限の {id, state, at} で、
         詳細はクライアントが該当 GET を1回呼ぶ。
         - mail: 送信・既読・削除 (送信/既読/削除)
-        - call: 作成・claim/更新・done/failed/cancel/snooze・期限切れ sweep
         - board: スレッド作成・投稿・ピン/ロック・削除
         - file: アップロード完了・テキスト更新・削除
         - approval: 作成・判定・期限切れ
@@ -463,20 +442,6 @@ components:
     Binary:
       required: true
       content: {application/octet-stream: {schema: {type: string, format: binary}}}
-    Call:
-      required: true
-      content:
-        application/json:
-          schema:
-            type: object
-            required: [target_id, kind]
-            properties:
-              target_id: {type: string}
-              kind: {enum: [mail, task, board, approval, human_call, job_done]}
-              urgency: {enum: [low, normal, high, urgent], default: normal}
-              not_before: {type: string, format: date-time}
-              expires_at: {type: string, format: date-time}
-              detail_ref: {type: string}
   responses:
     Error:
       description: 構造化エラー
@@ -494,7 +459,7 @@ components:
       type: object
       required: [permission, effect]
       properties:
-        permission: {enum: [device.view, screen.view, input.control, file.read, file.write, file.delete, cmd.run, cmd.admin, call.create, mail.use, ai.invoke]}
+        permission: {enum: [device.view, screen.view, input.control, file.read, file.write, file.delete, cmd.run, cmd.admin, mail.use, ai.invoke]}
         effect: {enum: [allow, deny, approve]}
         device_id: {type: string}
         path_prefix: {type: string}

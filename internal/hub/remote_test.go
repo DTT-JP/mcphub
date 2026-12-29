@@ -147,13 +147,13 @@ func TestSyncAndMCP(t *testing.T) {
 		return res["isError"].(bool), res["content"].([]any)
 	}
 	// RESTと同じ拒否
-	failed, content := call("call_create", `{"target_id":"owner","kind":"task"}`)
+	failed, content := call("command_run", `{"device_id":"`+d.id+`","command":"dir"}`)
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("POST", "/api/v1/calls", strings.NewReader(`{"target_id":"owner","kind":"task"}`))
+	r := httptest.NewRequest("POST", "/api/v1/devices/"+d.id+"/jobs", strings.NewReader(`{"device_id":"`+d.id+`","command":"dir"}`))
 	r.Header.Set("Authorization", "Bearer "+tok)
 	h.ServeHTTP(w, r)
-	if !failed || w.Code != 403 || content[0].(map[string]any)["text"] != w.Body.String() {
-		t.Fatal(content, w.Body)
+	if !failed || w.Code < 400 || content[0].(map[string]any)["text"] != w.Body.String() {
+		t.Fatal(content, w.Body, w.Code)
 	}
 	if failed, c := call("mail_send", `{"to":["owner"],"subject":"hi"}`); failed {
 		t.Fatal(c)

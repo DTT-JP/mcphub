@@ -57,8 +57,6 @@ func normRefType(t string) string {
 	switch strings.ToLower(strings.TrimSpace(t)) {
 	case "mail", "email":
 		return "mail"
-	case "call":
-		return "call"
 	case "board", "board_thread", "thread":
 		return "board_thread"
 	case "board_post", "post":
@@ -96,8 +94,6 @@ func missingRefLabel(t string) string {
 	switch normRefType(t) {
 	case "mail":
 		return "削除されたメール"
-	case "call":
-		return "削除された呼び出し"
 	case "board_thread":
 		return "削除されたスレッド"
 	case "board_post":
@@ -244,26 +240,6 @@ func (h *Hub) resolveRefTypeInto(t string, ids []string, out map[refKey]resolved
 			r := out[k]
 			r.Exists, r.Label, r.Sub = true, label, excerptText(oneLine(body), 60)
 			r.Route = "/comms?tab=mail&mail=" + id
-			out[k] = r
-		}
-		rows.Close()
-	case "call":
-		rows, err := h.db.Query(`SELECT id,kind,urgency,state,coalesce(detail_ref,'') FROM calls WHERE id IN(`+ph+`)`, args...)
-		if err != nil {
-			return
-		}
-		for rows.Next() {
-			var id, kind, urgency, state, detailRef string
-			if rows.Scan(&id, &kind, &urgency, &state, &detailRef) != nil {
-				continue
-			}
-			k := refKey{t, id}
-			r := out[k]
-			r.Exists, r.Label, r.Sub = true, "呼び出し ("+kind+"/"+urgency+")", excerptText(oneLine(detailRef), 80)
-			if r.Sub == "" {
-				r.Sub = "状態: " + state
-			}
-			r.Route = "/comms?tab=calls&call=" + id
 			out[k] = r
 		}
 		rows.Close()
@@ -566,10 +542,6 @@ func (h *Hub) resolveAutoRefs(ids []string) map[string]resolvedRef {
 				subject = "(件名なしメール)"
 			}
 			return subject, excerptText(oneLine(body), 60), "/comms?tab=mail&mail=" + id
-		})
-	probeSimple("call", `SELECT id,kind,urgency FROM calls WHERE id IN(`+placeholders(len(rem))+`)`,
-		func(id, kind, urgency string) (string, string, string) {
-			return "呼び出し (" + kind + "/" + urgency + ")", "", "/comms?tab=calls&call=" + id
 		})
 	probeSimple("approval", `SELECT id,summary,coalesce(permission,'') FROM approvals WHERE id IN(`+placeholders(len(rem))+`)`,
 		func(id, summary, perm string) (string, string, string) {
@@ -1073,88 +1045,6 @@ func jobKindLabel(kind string) string {
 	default:
 		return kind
 	}
-}
-
-// parseCallDetailRef は呼び出しの detail_ref (mail:<id> / board:<thread>/<post> /
-// remind:<callid> / 承認ID / 生のID / 自由文) から参照キーを取り出す。
-func parseCallDetailRef(kind, detailRef string) []refKey {
-	s := strings.TrimSpace(detailRef)
-	if s == "" {
-		return nil
-	}
-	if t, rest, ok := strings.Cut(s, ":"); ok && !strings.ContainsAny(t, " /") {
-		switch t {
-		case "mail":
-			if rest != "" && !strings.ContainsAny(rest, " /") {
-				return []refKey{{"mail", rest}}
-			}
-		case "board":
-			thread, post, isPost := strings.Cut(rest, "/")
-			var keys []refKey
-			if thread != "" && !strings.ContainsAny(thread, " ") {
-				keys = append(keys, refKey{"board_thread", thread})
-			}
-			if isPost && post != "" && !strings.ContainsAny(post, " ") {
-				keys = append(keys, refKey{"board_post", post})
-			}
-			return keys
-		case "remind":
-			if rest != "" && !strings.ContainsAny(rest, " /") {
-				return []refKey{{"call", rest}}
-			}
-		case "approval":
-			if rest != "" && !strings.ContainsAny(rest, " /") {
-				return []refKey{{"approval", rest}}
-			}
-		case "job":
-			if rest != "" && !strings.ContainsAny(rest, " /") {
-				return []refKey{{"job", rest}}
-			}
-		case "stop":
-			if rest != "" && !strings.ContainsAny(rest, " /") {
-				return []refKey{{"stop", rest}}
-			}
-		case "file":
-			if rest != "" && !strings.ContainsAny(rest, " /") {
-				return []refKey{{"file", rest}}
-			}
-		}
-	}
-	// 自由文ではなく不透明なID1語なら、呼び出し種別から推定して照合する
-	if strings.ContainsAny(s, " \t\n/") || utf8.RuneCountInString(s) > 128 {
-		return nil
-	}
-	switch kind {
-	case "approval":
-		return []refKey{{"approval", s}}
-	case "mail":
-		return []refKey{{"mail", s}}
-	case "board":
-		return []refKey{{"board_thread", s}}
-	}
-	return []refKey{{"auto", s}}
-}
-
-func (h *Hub) resolveCallDetailRefs(kind, detailRef string) []resolvedRef {
-	keys := parseCallDetailRef(kind, detailRef)
-	if len(keys) == 0 {
-		return nil
-	}
-	if len(keys) == 1 && keys[0].Type == "auto" {
-		m := h.resolveAutoRefs([]string{keys[0].ID})
-		if r, ok := m[keys[0].ID]; ok {
-			return []resolvedRef{r}
-		}
-		return nil
-	}
-	m := h.resolveRefKeys(keys)
-	out := make([]resolvedRef, 0, len(keys))
-	for _, k := range keys {
-		if r, ok := m.lookup(k.Type, k.ID); ok {
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 func refTargetObject(r resolvedRef) map[string]any {

@@ -261,7 +261,7 @@ func TestV021SSEEventSeparationAndBadges(t *testing.T) {
 		t.Fatalf("badges event must not carry id: %+v", initEv)
 	}
 	initCounts := sseJSON(t, initEv)
-	if initCounts["pending_approvals"] == nil || initCounts["active_stops"] == nil || initCounts["unread_calls"] == nil {
+	if initCounts["pending_approvals"] == nil || initCounts["active_stops"] == nil || initCounts["unread_threads"] == nil {
 		t.Fatalf("badges snapshot missing fields: %v", initCounts)
 	}
 
@@ -549,14 +549,14 @@ func TestV021ApprovalEnrichmentAndFileJob(t *testing.T) {
 	}
 }
 
-// ---- H4: activity / audit / calls / mail / board enrichment ----
+// ---- H4: activity / audit / mail / board enrichment ----
 
-func TestV021ActivityAuditCallsMailBoardEnrichment(t *testing.T) {
+func TestV021ActivityAuditMailBoardEnrichment(t *testing.T) {
 	e := newEnv(t)
 	d := e.newPC()
 	a, b := e.principal("act-a", "ai"), e.principal("act-b", "ai")
 	aTok, bTok := e.token(a), e.token(b)
-	e.grant(a.ID, `[{"permission":"call.create","effect":"allow"},{"permission":"file.read","effect":"allow"}]`)
+	e.grant(a.ID, `[{"permission":"file.read","effect":"allow"}]`)
 
 	// AI同士のメール (要注意 activity) + 返信 + refs 付きメール
 	sent := e.want(201, "POST", "/api/v1/mail", aTok,
@@ -566,11 +566,6 @@ func TestV021ActivityAuditCallsMailBoardEnrichment(t *testing.T) {
 	refMail := e.want(201, "POST", "/api/v1/mail", aTok,
 		`{"to":["`+b.ID+`"],"subject":"参照付き","body":"refs","refs":[{"type":"mail","id":"`+mailID+`"},{"type":"device","id":"`+d.id+`"}]}`)
 	refMailID := refMail["id"].(string)
-
-	// 呼び出し (detail_ref = mail:<id>)
-	cOut := e.want(201, "POST", "/api/v1/calls", aTok,
-		`{"target_id":"`+b.ID+`","kind":"mail","detail_ref":"mail:`+mailID+`"}`)
-	callID := cOut["id"].(string)
 
 	// Activity: ref_label / ref_sub / ref_target / reviewed_by_name
 	act := e.want(200, "GET", "/api/admin/activity?kind=mail", e.admin, "")["items"].([]any)
@@ -637,34 +632,6 @@ func TestV021ActivityAuditCallsMailBoardEnrichment(t *testing.T) {
 	sa := stAudit[0].(map[string]any)
 	if sa["target_type"] != "stop" || !strings.Contains(fmt.Sprint(sa["target_label"]), "緊急停止") {
 		t.Fatalf("stop audit target enrichment: %v", sa)
-	}
-
-	// Admin calls: creator_name / target_name / refs / detail_ref_label
-	calls := e.want(200, "GET", "/api/admin/calls?to="+b.ID, e.admin, "")["items"].([]any)
-	var cm map[string]any
-	for _, raw := range calls {
-		m := raw.(map[string]any)
-		if m["id"] == callID {
-			cm = m
-		}
-	}
-	if cm == nil {
-		t.Fatalf("call %s not found in admin calls: %v", callID, calls)
-	}
-	if cm["creator_name"] != "act-a" || cm["target_name"] != "act-b" || cm["detail_ref_label"] != "件名テスト" {
-		t.Fatalf("admin call enrichment: %v", cm)
-	}
-	crefs, ok := cm["refs"].([]any)
-	if !ok || len(crefs) != 1 {
-		t.Fatalf("admin call refs = %v", cm["refs"])
-	}
-	r0 := crefs[0].(map[string]any)
-	if r0["type"] != "mail" || r0["id"] != mailID || r0["label"] != "件名テスト" || r0["exists"] != true {
-		t.Fatalf("admin call ref[0] = %v", r0)
-	}
-	cs := e.want(200, "GET", "/api/admin/calls/"+callID, e.admin, "")
-	if cs["creator_name"] != "act-a" || cs["detail_ref_label"] != "件名テスト" {
-		t.Fatalf("single admin call = %v", cs)
 	}
 
 	// Admin mail: refs[].resolved_label / reply_to_subject / thread_subject
@@ -904,14 +871,7 @@ func TestV021SingleGetsDashboardAndActionTypes(t *testing.T) {
 	d := e.newPC()
 	ai := e.principal("dash-ai", "ai")
 	aiTok := e.token(ai)
-	e.grant(ai.ID, `[{"permission":"call.create","effect":"allow"},{"permission":"device.view","effect":"allow"},{"permission":"cmd.run","effect":"allow"},{"permission":"cmd.admin","effect":"allow"},{"permission":"file.write","effect":"allow"},{"permission":"file.read","effect":"allow"}]`)
-
-	// 主宛ての未読呼び出し → unread_calls
-	e.want(201, "POST", "/api/v1/calls", aiTok, `{"target_id":"owner","kind":"task","detail_ref":"確認してほしい"}`)
-	badges := e.want(200, "GET", "/api/admin/badges", e.admin, "")
-	if badges["unread_calls"] != float64(1) {
-		t.Fatalf("unread_calls = %v, want 1", badges["unread_calls"])
-	}
+	e.grant(ai.ID, `[{"permission":"device.view","effect":"allow"},{"permission":"cmd.run","effect":"allow"},{"permission":"cmd.admin","effect":"allow"},{"permission":"file.write","effect":"allow"},{"permission":"file.read","effect":"allow"}]`)
 
 	// 共有ファイル (アップロードは stop で止まるので停止追加の前に作る)
 	fid := e.uploadSmall(aiTok, "meta.txt", []byte("abc"))
@@ -961,6 +921,7 @@ func TestV021SingleGetsDashboardAndActionTypes(t *testing.T) {
 	}
 
 	// H9: action-types
+	e.want(200, "GET", "/api/admin/badges", e.admin, "")
 	at := e.want(200, "GET", "/api/admin/audit/action-types", e.admin, "")
 	items, _ := at["items"].([]any)
 	hasStop, hasBadges := false, false
@@ -978,7 +939,7 @@ func TestV021SingleGetsDashboardAndActionTypes(t *testing.T) {
 
 	// H5: 存在しない ID は 404 (すべての単体エンドポイント)
 	for _, path := range []string{
-		"/api/admin/calls/nope", "/api/admin/approvals/nope", "/api/admin/activity/nope",
+		"/api/admin/approvals/nope", "/api/admin/activity/nope",
 		"/api/admin/screen/logs/nope", "/api/admin/jobs/nope", "/api/admin/files/nope",
 		"/api/admin/principals/nope", "/api/admin/ai/tasks/nope", "/api/admin/board/threads/nope",
 	} {

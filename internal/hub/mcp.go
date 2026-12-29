@@ -36,19 +36,15 @@ var tools = []tool{
 	{"briefing", "自分・未読・端末(OS/能力/札)・停止・権限を一括取得", "GET", "/api/v1/briefing", ""},
 	{"check_access", "実行前の権限・承認要否・停止を判定", "POST", "/api/v1/access/check", "permission:s! device_id:s path:s"},
 	{"directory_list", "メンバー一覧(owner/ai/device)", "GET", "/api/v1/directory", ""},
-	// メール (sendに通知制御・create_callを統合、urgencyに1本化)
+	// メール (通知制御・urgency)
 	{"mail_list", "メール一覧", "GET", "/api/v1/mail", "order:s limit:i before:s after:s q:s since:s until:s box:s thread_id:s unread_only:b"},
 	{"mail_get", "メール1件取得(自動既読・既読確認)", "GET", "/api/v1/mail/{id}", "id:s!"},
-	{"mail_send", "メール送信・返信(To/CC/BCC/添付/refs/create_call)", "POST", "/api/v1/mail", "to:a cc:a bcc:a subject:s body:s attachment_ids:a refs:ao reply_to:s thread_id:s urgency:s status_tag:s notify_to:b notify_cc:b notify_bcc:b create_call:b not_before:s expires_at:s detail_ref:s"},
-	// 呼び出し (ベル)
-	{"calls_list", "自分宛の呼び出し一覧", "GET", "/api/v1/calls", "order:s limit:i before:s after:s q:s since:s until:s status:s unread_only:b"},
-	{"call_create", "呼び出しを作成", "POST", "/api/v1/calls", "target_id:s! kind:s! urgency:s not_before:s expires_at:s detail_ref:s"},
-	{"call_action", "呼び出し状態変更", "POST", "/api/v1/calls/{id}/{action}", "id:s! action:s! claim_id:s not_before:s result_ref:s"},
+	{"mail_send", "メール送信・返信(To/CC/BCC/添付/refs)", "POST", "/api/v1/mail", "to:a cc:a bcc:a subject:s body:s attachment_ids:a refs:ao reply_to:s thread_id:s urgency:s status_tag:s notify_to:b notify_cc:b notify_bcc:b"},
 	// 掲示板 (全体共有スレッド)
 	{"board_threads_list", "掲示板スレッド一覧", "GET", "/api/v1/board/threads", "order:s limit:i before:s after:s q:s since:s until:s pinned:b author:s"},
 	{"board_thread_get", "掲示板スレッド詳細と投稿", "GET", "/api/v1/board/threads/{id}", "id:s! after:s"},
-	{"board_thread_create", "掲示板スレッド作成", "POST", "/api/v1/board/threads", "title:s! body:s! notify_targets:a urgency:s"},
-	{"board_post_create", "掲示板スレッドへ返信", "POST", "/api/v1/board/threads/{id}/posts", "id:s! body:s! reply_to:s notify_targets:a urgency:s"},
+	{"board_thread_create", "掲示板スレッド作成", "POST", "/api/v1/board/threads", "title:s! body:s!"},
+	{"board_post_create", "掲示板スレッドへ返信", "POST", "/api/v1/board/threads/{id}/posts", "id:s! body:s! reply_to:s"},
 	// 共有ファイル (版履歴は files_list?include_history=true に統合)
 	{"files_list", "共有ファイル一覧(include_historyで旧版も取得)", "GET", "/api/v1/files", "order:s limit:i before:s after:s q:s since:s until:s include_history:b tag:s owner:s"},
 	{"file_read", "共有ファイル読取", "GET", "/api/v1/files/{id}", "id:s! offset:i length:i"},

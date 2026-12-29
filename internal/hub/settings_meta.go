@@ -9,7 +9,7 @@ type settingMeta struct {
 	Deprecated  bool
 }
 
-// settingsMeta は config/settings.json の全 80 キーに対する日本語メタ情報。
+// settingsMeta は config/settings.json の全 70 キーに対する日本語メタ情報。
 var settingsMeta = map[string]settingMeta{
 	// 認証・セッション
 	"challenge_sec": {
@@ -128,68 +128,6 @@ var settingsMeta = map[string]settingMeta{
 		Description: "同時に実行できる CIMD メタデータ取得の最大数。",
 		Unit:        "件",
 		Category:    "oauth",
-	},
-
-	// 呼び出し（ベル）
-	"call_lease_sec": {
-		Title:       "呼び出しリース期間",
-		Description: "claim した呼び出しの排他保持が切れるまでの秒数。",
-		Unit:        "秒",
-		Category:    "calls",
-	},
-	"call_expire_sec": {
-		Title:       "呼び出し最大有効期限",
-		Description: "呼び出し作成時に指定できる有効期限の上限秒数。",
-		Unit:        "秒",
-		Category:    "calls",
-	},
-	"call_expire_low_sec": {
-		Title:       "呼び出し既定期限（low）",
-		Description: "重要度 low の呼び出しに対する既定の有効期限秒数。",
-		Unit:        "秒",
-		Category:    "calls",
-	},
-	"call_expire_normal_sec": {
-		Title:       "呼び出し既定期限（normal）",
-		Description: "重要度 normal の呼び出しに対する既定の有効期限秒数。",
-		Unit:        "秒",
-		Category:    "calls",
-	},
-	"call_expire_high_sec": {
-		Title:       "呼び出し既定期限（high）",
-		Description: "重要度 high の呼び出しに対する既定の有効期限秒数。",
-		Unit:        "秒",
-		Category:    "calls",
-	},
-	"call_expire_urgent_sec": {
-		Title:       "呼び出し既定期限（urgent）",
-		Description: "重要度 urgent の呼び出しに対する既定の有効期限秒数。",
-		Unit:        "秒",
-		Category:    "calls",
-	},
-	"call_high_quota_per_window": {
-		Title:       "重要度 high 呼び出し上限",
-		Description: "判定ウィンドウ内で送信できる high 呼び出しの最大回数（0 で禁止）。",
-		Unit:        "回",
-		Category:    "calls",
-	},
-	"call_urgent_quota_per_window": {
-		Title:       "重要度 urgent 呼び出し上限",
-		Description: "判定ウィンドウ内で送信できる urgent 呼び出しの最大回数（0 で禁止）。",
-		Unit:        "回",
-		Category:    "calls",
-	},
-	"call_urgency_window_sec": {
-		Title:       "呼び出し重要度クォータ期間",
-		Description: "high / urgent 呼び出しの上限回数を集計する時間ウィンドウの秒数。",
-		Unit:        "秒",
-		Category:    "calls",
-	},
-	"call_remind_before_sec": {
-		Title:       "呼び出し期限前リマインド",
-		Description: "期限切れの何秒前に未処理の呼び出しを再通知するか。",
-		Unit:        "秒",
-		Category:    "calls",
 	},
 
 	// 端末・エージェント・ジョブ

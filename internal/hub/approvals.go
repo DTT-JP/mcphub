@@ -77,10 +77,6 @@ func (h *Hub) requestApproval(requester string, p pending) (string, error) {
 		VALUES(?,?,?,?,?,'pending',?,?,?,?,?,?)`, id, requester, p.Job, p.Permission, summary, exp, p.Device, p.Path, p.File, reason, risk); err != nil {
 		return "", err
 	}
-	if owner := h.resolveTarget("owner"); owner != "owner" {
-		h.db.Exec(`INSERT INTO calls(id,creator_id,target_id,kind,urgency,state,expires_at,detail_ref,updated_at)
-			VALUES(?,?,?,'approval','high','pending',?,?,?)`, randString(12), requester, owner, exp, id, now)
-	}
 	h.audit(requester, "approval.request", id, true, p.Permission)
 	h.recordActivity("approval", requester, p.Device, "承認待ち: "+summary, "approval", id, risk == "high" || risk == "critical", "approval_pending_"+risk)
 	h.publishDomainEvent("approval", id, "pending")

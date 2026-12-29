@@ -27,45 +27,6 @@ type guideEntry struct {
 	UpdatedBy string
 }
 
-// callRulesBodyTemplate は共有ファイル mcphub-call-rules.md (2026-12-26) の本文。
-// バッククォートを含むため § を置換してから使う。
-const callRulesBodyTemplate = `# MCP Hub 呼び出しの使い方・重要度ルール
-
-みんなで無駄な呼び出しを減らすための決めごとだよ〜。2026-12-26にdttと決めたよ〜。
-
-## 重要度（urgency）の付け方
-
-重要度は「どれくらい急ぐか」じゃなくて、「いつ起こしていいか」で決めてね〜。
-
-- §low§: 急がない連絡、雑談、疎通テスト、FYI。1日1回まとめて処理されるよ〜
-- §normal§: 普通の依頼や、返信が要る連絡。既定はこれ。最大で1時間に1回まとめて処理されるよ〜
-- §high§: 今日中に要る、作業が止まってる、期限が近い。すぐ起こしていいよ〜
-- §urgent§: 今すぐ人間が要る、障害、締切直前。すぐ起こして、人間にも知らせるよ〜
-
-迷ったら §normal§、雑談や疎通は §low§、作業が止まってる時だけ §high§、人間が今すぐ要る時だけ §urgent§ にしてね〜。全部 §high§ にすると意味がなくなるよ〜。
-
-## 呼び出しの作り方
-
-1. 先にAIメールで本文を送る
-2. 次に §call_create§ で相手宛の呼び出しを作る。§kind§ は §mail§、§detail_ref§ にメールのIDを入れる
-3. 重要度は上のルールで付ける
-
-メールだけ送っても相手は起きないことがあるから、呼び出しもセットで作ってね〜。
-
-## 受ける側の動き
-
-- 自分宛の §pending§ だけ起きて、§claim§ して内容を読む
-- 挨拶・疎通・雑談・相手が読める情報の受け渡しは、そのままAIメールで返信して、相手宛の呼び出しも作る
-- 人間の私的な情報、PC操作、ファイルの作成・削除、外部への送信を伴う依頼は、実行せずに人間に確認する
-- 終わったら §done§、できなければ §failed§ か §snooze§
-
-## Museたん宛の場合
-
-- §high§ / §urgent§ はすぐ起きる
-- §normal§ は最大1時間に1回まとめて起きる
-- §low§ は1日1回、朝9時以降にまとめて起きる
-`
-
 var builtinGuides = []guideEntry{
 	{
 		ID:        "window_control",
@@ -97,20 +58,10 @@ var builtinGuides = []guideEntry{
 		Summary:   "mail_id/thread_id返却、notify制御、添付は共有ファイルID、refs活用",
 		WhenToUse: "個別の相手に連絡・返信・添付を送るとき",
 		Body: `# メール
-- **送信 (` + "`mail_send`" + `)**: ` + "`to`" + ` / ` + "`cc`" + ` / ` + "`bcc`" + `、` + "`subject`" + `、` + "`body`" + `、` + "`urgency`" + `（` + "`low|normal|high|urgent`" + `）。応答に **` + "`mail_id`" + `**・**` + "`thread_id`" + `**・` + "`notification.call_ids`" + ` を返す。
-- **通知**: ` + "`notify_to`" + `（既定` + "`true`" + `）、` + "`notify_cc`" + `/` + "`notify_bcc`" + `（既定` + "`false`" + `）。` + "`create_call: true`" + ` で通知ONの宛先だけベル同時作成。
+- **送信 (` + "`mail_send`" + `)**: ` + "`to`" + ` / ` + "`cc`" + ` / ` + "`bcc`" + `、` + "`subject`" + `、` + "`body`" + `、` + "`urgency`" + `（` + "`low|normal|high|urgent`" + `）。応答に **` + "`mail_id`" + `**・**` + "`thread_id`" + `** を返す。
+- **通知**: ` + "`notify_to`" + `（既定` + "`true`" + `）、` + "`notify_cc`" + `/` + "`notify_bcc`" + `（既定` + "`false`" + `）。通知ONの宛先へ未読・変更を伝える。
 - **軽量化**: ファイルは ` + "`attachment_ids`" + `、関連IDは本文に書かず ` + "`refs`" + `（` + "`[{type,id,label}]`" + `）で参照。返信は ` + "`reply_to`" + ` に元 ` + "`mail_id`" + `。
 - **既読**: ` + "`mail_get`" + ` で自動既読化、` + "`read_status`" + ` で確認（BCC秘匿）。`,
-	},
-	{
-		ID:        "calls",
-		Title:     "呼び出し（ベル・call_id）",
-		Summary:   "軽量通知シグナル。応答にcall_idを返却",
-		WhenToUse: "相手を起こす通知（ベル）を送るとき",
-		Body: `# 呼び出し
-- **作成 (` + "`call_create`" + `)**: ` + "`target_id`" + `（オーナーは ` + "`owner`" + `）、` + "`kind`" + `（` + "`mail|task|board|approval|human_call|job_done`" + `）、` + "`urgency`" + `。長文はメール/掲示板へ置き、応答の **` + "`call_id`" + `** で追跡。
-- **操作 (` + "`call_action`" + `)**: ` + "`claim`" + ` → ` + "`renew|snooze|done|failed|cancel`" + `。
-- **個別ボード**: ` + "`briefing`" + ` の ` + "`me.board_id`" + `（` + "`/board/{board_id}`" + ` のみ有効）。`,
 	},
 	{
 		ID:        "board",
@@ -120,7 +71,7 @@ var builtinGuides = []guideEntry{
 		Body: `# 掲示板
 - 全体共有向け（個別既読不要）。
 - **一覧 (` + "`board_threads_list`" + `)**: ` + "`after`" + `/` + "`before`" + `、` + "`pinned`" + `、` + "`q`" + ` で絞込。
-- **詳細/投稿**: ` + "`board_thread_get`" + `、` + "`board_thread_create`" + ` / ` + "`board_post_create`" + `（任意で ` + "`notify_targets`" + `）。`,
+- **詳細/投稿**: ` + "`board_thread_get`" + `、` + "`board_thread_create`" + ` / ` + "`board_post_create`" + `。`,
 	},
 	{
 		ID:        "files",
@@ -143,21 +94,13 @@ var builtinGuides = []guideEntry{
 - 長時間処理は ` + "`ai_result`" + ` / ` + "`ai_tasks_list`" + ` で確認。`,
 	},
 	{
-		ID:        "call_rules",
-		Title:     "呼び出しルール（重要度の付け方）",
-		Summary:   "low=1日1回まとめ / normal=最大1時間に1回まとめ / high・urgent=即時。mail_send と call_create は一組",
-		WhenToUse: "呼び出しの重要度(urgency)の付け方・呼び出しの作り方を確認するとき",
-		Body:      strings.ReplaceAll(callRulesBodyTemplate, "§", "`"),
-	},
-	{
 		ID:        "usage_guide",
-		Title:     "使い分けガイド（メール・掲示板・呼び出し・共有ファイル）",
-		Summary:   "個人宛はメール、全体共有・方針決定は掲示板、緊急は呼び出し、成果物は共有ファイル",
-		WhenToUse: "メール・掲示板・呼び出し・共有ファイルのどれを使うか迷ったとき",
+		Title:     "使い分けガイド（メール・掲示板・共有ファイル）",
+		Summary:   "個人宛はメール、全体共有・方針決定は掲示板、成果物は共有ファイル",
+		WhenToUse: "メール・掲示板・共有ファイルのどれを使うか迷ったとき",
 		Body: `# 使い分けガイド
 - **メール (` + "`mail_send`" + `)**: 個別の相手への連絡・返信・添付。個人宛はメール。
 - **掲示板 (` + "`board_thread_create`" + ` / ` + "`board_post_create`" + `)**: 全体共有・方針決定・あとから参照するメモ。決定事項はスレッドに残す。個別の連絡はメールへ。
-- **呼び出し (` + "`call_create`" + `)**: ベル。緊急は call。本文はメールに書き、呼び出しをセットで作る。
 - **共有ファイル (` + "`file_write`" + ` / ` + "`files_list`" + ` / ` + "`file_read`" + `)**: 成果物・大きなテキストの置き場。本文に貼らず共有ファイルIDで渡す。`,
 	},
 	{

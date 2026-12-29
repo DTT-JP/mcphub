@@ -105,7 +105,7 @@ var (
 	mailStatusTags = []string{"", "started", "progress", "blocked", "done"}
 )
 
-var mailRefTypes = []string{"file", "device", "call", "mail", "board", "job", "approval", "principal", "other"}
+var mailRefTypes = []string{"file", "device", "mail", "board", "job", "approval", "principal", "other"}
 
 type mailRef struct {
 	Type  string `json:"type"`
@@ -324,6 +324,25 @@ func (h *Hub) insertMailTx(tx *sql.Tx, s *session, in mailInput, now int64) (str
 	return id, threadID, nil
 }
 
+var urgencies = []string{"low", "normal", "high", "urgent"}
+
+// canReceive はメールや掲示板通知の宛先になれるか。PCは宛先にできない。
+func (h *Hub) canReceive(id string) bool {
+	var n int
+	return h.db.QueryRow(`SELECT count(*) FROM principals WHERE id=? AND kind<>'device' AND disabled=0`, id).Scan(&n) == nil && n == 1
+}
+
+// resolveTarget は宛先の "owner" を持ち主のIDにする。AIは宛先の一覧を取れないため。
+func (h *Hub) resolveTarget(id string) string {
+	if id == "owner" {
+		var owner string
+		if h.db.QueryRow(`SELECT id FROM principals WHERE kind='admin'`).Scan(&owner) == nil {
+			return owner
+		}
+	}
+	return id
+}
+
 func (h *Hub) sendMail(r *http.Request, s *session) (int, any, *apiError) {
 	var in struct {
 		To            []string
@@ -340,10 +359,6 @@ func (h *Hub) sendMail(r *http.Request, s *session) (int, any, *apiError) {
 		NotifyCC      *bool     `json:"notify_cc"`
 		NotifyBCC     *bool     `json:"notify_bcc"`
 		Refs          []mailRef `json:"refs"`
-		CreateCall    bool      `json:"create_call"`
-		NotBefore     string    `json:"not_before"`
-		ExpiresAt     string    `json:"expires_at"`
-		DetailRef     string    `json:"detail_ref"`
 	}
 	if e := decode(r, &in); e != nil {
 		return 0, nil, e
@@ -358,28 +373,6 @@ func (h *Hub) sendMail(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	nTo, nCC, nBCC := boolDefault(in.NotifyTo, true), boolDefault(in.NotifyCC, false), boolDefault(in.NotifyBCC, false)
 	notifyTargets := mi.notifyTargets(nTo, nCC, nBCC)
-	// Check call creation prerequisites BEFORE opening tx to avoid SQLite SetMaxOpenConns(1) deadlock.
-	var nb, exp int64
-	if in.CreateCall && len(notifyTargets) > 0 {
-		for _, target := range notifyTargets {
-			tk := h.principalKind(target)
-			if isNonHumanKind(tk) && strings.TrimSpace(mi.Subject) == "" {
-				return 0, nil, failEx(400, "bad_request", "AI等の人間以外への通知付きメールでは subject が必須です", false, false, "件名(subject)を指定してください")
-			}
-		}
-		if h.Authorize(Access{Permission: "call.create"}, s.Principal) != Allow {
-			if h.isStopped(s.Principal, Access{Permission: "call.create"}) {
-				return 0, nil, permissionStoppedError("call.create")
-			}
-			return 0, nil, errForbid
-		}
-		var ok1, ok2 bool
-		nb, ok1 = parseTime(in.NotBefore, 0)
-		exp, ok2 = parseTime(in.ExpiresAt, 0)
-		if !ok1 || !ok2 || len(in.DetailRef) > 1024 {
-			return 0, nil, errBad
-		}
-	}
 	now := h.now().Unix()
 	tx, err := h.db.Begin()
 	if err != nil {
@@ -398,32 +391,6 @@ func (h *Hub) sendMail(r *http.Request, s *session) (int, any, *apiError) {
 		}
 		actEvents = append(actEvents, ev)
 	}
-	// create_call=true の場合は送信と同一Txで呼び出しも作成（旧 mail-and-call の統合）
-	calls := []createdCall{}
-	callIDs := []string{}
-	if in.CreateCall && len(notifyTargets) > 0 {
-		ref := in.DetailRef
-		if ref == "" {
-			ref = "mail:" + id
-		}
-		mailSummary := strings.TrimSpace(mi.Subject)
-		if mailSummary == "" {
-			mailSummary = "通知付きメール"
-		}
-		for _, target := range notifyTargets {
-			cc, ce := h.insertCallTx(tx, s, target, "mail", mi.Urgency, nb, exp, now, ref)
-			if ce != nil {
-				return 0, nil, ce
-			}
-			calls = append(calls, cc)
-			callIDs = append(callIDs, cc.ID)
-			cEv, err := h.recordActivityTx(tx, "call", s.ID, target, "呼び出し(mail/"+cc.Urgency+"): "+excerptText(mailSummary, 80), "call", cc.ID, false, "")
-			if err != nil {
-				return 0, nil, errInternal
-			}
-			actEvents = append(actEvents, cEv)
-		}
-	}
 	if tx.Commit() != nil {
 		return 0, nil, errInternal
 	}
@@ -433,150 +400,13 @@ func (h *Hub) sendMail(r *http.Request, s *session) (int, any, *apiError) {
 	for _, rcpt := range notifyTargets {
 		h.emit(resMail, rcpt)
 	}
-	for _, cc := range calls {
-		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
-		h.emit(resCalls, cc.TargetID)
-		h.publishDomainEvent("call", cc.ID, "pending")
-		h.notifyCallTrigger(cc.Seq, cc.ID, cc.TargetID)
-	}
-	if len(calls) > 0 {
-		h.publishBadges()
-	}
 	return 201, map[string]any{
 		"id": id, "mail_id": id, "thread_id": threadID, "from_id": s.ID, "sent_at": rfc(now),
 		"to": mi.To, "cc": mi.CC, "bcc": mi.BCC,
 		"attachment_ids": mi.Attachments, "refs": parseMailRefs(marshalMailRefs(mi.Refs)),
-		"calls": calls,
 		"notification": map[string]any{
 			"to": nTo, "cc": nCC, "bcc": nBCC,
-			"notified_ids": notifyTargets, "call_ids": callIDs,
-		},
-	}, nil
-}
-
-// sendMailAndCall はメール送信と呼び出し作成を単一トランザクションで原子的に行う。
-// cc / bcc への配信と、notify_to / notify_cc / notify_bcc による呼び出し通知の個別制御に対応。
-func (h *Hub) sendMailAndCall(r *http.Request, s *session) (int, any, *apiError) {
-	var in struct {
-		To            []string
-		CC            []string `json:"cc"`
-		BCC           []string `json:"bcc"`
-		Subject, Body string
-		Attachments   []string `json:"attachment_ids"`
-		ReplyTo       string   `json:"reply_to"`
-		Urgency       string
-		Priority      string    `json:"priority"`
-		ThreadID      string    `json:"thread_id"`
-		StatusTag     string    `json:"status_tag"`
-		NotifyTo      *bool     `json:"notify_to"`
-		NotifyCC      *bool     `json:"notify_cc"`
-		NotifyBCC     *bool     `json:"notify_bcc"`
-		NotBefore     string    `json:"not_before"`
-		ExpiresAt     string    `json:"expires_at"`
-		DetailRef     string    `json:"detail_ref"`
-		Refs          []mailRef `json:"refs"`
-	}
-	if e := decode(r, &in); e != nil {
-		return 0, nil, e
-	}
-	mi := mailInput{
-		To: in.To, CC: in.CC, BCC: in.BCC, Subject: in.Subject, Body: in.Body,
-		Attachments: in.Attachments, ReplyTo: in.ReplyTo, Urgency: in.Urgency,
-		Priority: in.Priority, ThreadID: in.ThreadID, StatusTag: in.StatusTag, Refs: in.Refs,
-	}
-	if e := h.validateMailInput(s, &mi); e != nil {
-		return 0, nil, e
-	}
-	nTo, nCC, nBCC := boolDefault(in.NotifyTo, true), boolDefault(in.NotifyCC, false), boolDefault(in.NotifyBCC, false)
-	notifyTargets := mi.notifyTargets(nTo, nCC, nBCC)
-	if len(notifyTargets) > 0 {
-		if h.Authorize(Access{Permission: "call.create"}, s.Principal) != Allow {
-			if h.isStopped(s.Principal, Access{Permission: "call.create"}) {
-				return 0, nil, permissionStoppedError("call.create")
-			}
-			return 0, nil, errForbid
-		}
-		for _, target := range notifyTargets {
-			tk := h.principalKind(target)
-			if isNonHumanKind(tk) && strings.TrimSpace(mi.Subject) == "" {
-				return 0, nil, failEx(400, "bad_request", "AI等の人間以外への通知付きメールでは subject が必須です", false, false, "件名(subject)を指定してください")
-			}
-		}
-	}
-	nb, ok1 := parseTime(in.NotBefore, 0)
-	exp, ok2 := parseTime(in.ExpiresAt, 0)
-	if !ok1 || !ok2 || len(in.DetailRef) > 1024 {
-		return 0, nil, errBad
-	}
-	now := h.now().Unix()
-	tx, err := h.db.Begin()
-	if err != nil {
-		return 0, nil, errInternal
-	}
-	defer tx.Rollback()
-	mailID, threadID, e := h.insertMailTx(tx, s, mi, now)
-	if e != nil {
-		return 0, nil, e
-	}
-	ref := in.DetailRef
-	if ref == "" {
-		ref = "mail:" + mailID
-	}
-	var actEvents []activityPendingEvent
-	calls := make([]createdCall, 0, len(notifyTargets))
-	mailSummary := strings.TrimSpace(mi.Subject)
-	if mailSummary == "" {
-		mailSummary = "通知付きメール"
-	}
-	for _, rcpt := range mi.allRecipients() {
-		mEv, err := h.recordActivityTx(tx, "mail", s.ID, rcpt, excerptText(mailSummary, 100), "mail", mailID, false, "")
-		if err != nil {
-			return 0, nil, errInternal
-		}
-		actEvents = append(actEvents, mEv)
-	}
-	for _, target := range notifyTargets {
-		cc, ce := h.insertCallTx(tx, s, target, "mail", mi.Urgency, nb, exp, now, ref)
-		if ce != nil {
-			return 0, nil, ce
-		}
-		calls = append(calls, cc)
-		cEv, err := h.recordActivityTx(tx, "call", s.ID, target, "呼び出し(mail/"+cc.Urgency+"): "+excerptText(mailSummary, 80), "call", cc.ID, false, "")
-		if err != nil {
-			return 0, nil, errInternal
-		}
-		actEvents = append(actEvents, cEv)
-	}
-	if tx.Commit() != nil {
-		return 0, nil, errInternal
-	}
-	h.audit(s.ID, "mail.send", mailID, true, "with_call")
-	h.emitActivityEvents(actEvents)
-	h.publishDomainEvent("mail", mailID, "sent")
-	for _, target := range notifyTargets {
-		h.emit(resMail, target)
-	}
-	for _, cc := range calls {
-		h.audit(s.ID, "call.create", cc.ID, true, cc.Urgency)
-		h.emit(resCalls, cc.TargetID)
-		h.publishDomainEvent("call", cc.ID, "pending")
-		h.notifyCallTrigger(cc.Seq, cc.ID, cc.TargetID)
-	}
-	callIDs := make([]string, 0, len(calls))
-	for _, cc := range calls {
-		callIDs = append(callIDs, cc.ID)
-	}
-	if len(calls) > 0 {
-		h.publishBadges()
-	}
-	return 201, map[string]any{
-		"id": mailID, "mail_id": mailID, "thread_id": threadID, "from_id": s.ID, "sent_at": rfc(now),
-		"to": mi.To, "cc": mi.CC, "bcc": mi.BCC,
-		"attachment_ids": mi.Attachments, "refs": parseMailRefs(marshalMailRefs(mi.Refs)),
-		"calls": calls,
-		"notification": map[string]any{
-			"to": nTo, "cc": nCC, "bcc": nBCC,
-			"notified_ids": notifyTargets, "call_ids": callIDs,
+			"notified_ids": notifyTargets,
 		},
 	}, nil
 }

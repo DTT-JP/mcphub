@@ -177,7 +177,6 @@ func TestIssue25UnifiedMergeKindCursorNoise(t *testing.T) {
 	e.h.recordScreenshotLog(sess, d.id, "101", []byte(`{"capture_id":"cap-1","mime_type":"image/png","width":64,"height":32,"window_title":"Notepad","app":"notepad.exe","image_base64":"`+base64.StdEncoding.EncodeToString([]byte("PNGDATA"))+`"}`))
 	e.h.recordScreenActionLogDetail(sess, d.id, "101", "cap-2", "click", "", map[string]any{"action": "click", "x": 10, "y": 20})
 	e.clock.add(10 * time.Second)
-	e.h.audit(ai.ID, "call.create", "c-1", true, "task")
 	e.h.audit(ai.ID, "board.post.create", "p-1", true, "t-1")
 	e.h.audit(ai.ID, "file.upload", "f-1", true, "a.txt")
 	e.clock.add(10 * time.Second)
@@ -277,7 +276,6 @@ func TestIssue25UnifiedMergeKindCursorNoise(t *testing.T) {
 	// kind フィルタ
 	kindWant := map[string][]string{
 		"mail":     {"mail.send"},
-		"call":     {"call.create"},
 		"board":    {"board.post.create"},
 		"file":     {"file.upload"},
 		"approval": {"approval.request"},

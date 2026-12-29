@@ -1,5 +1,5 @@
 // v0.2.2 #40: hubctl の CLI 大幅強化 (WebUI 相当の操作)。
-// 呼び出し・掲示板・共有ファイル・ガイド提案・統合ログ・設定・AI タスク・ジョブ・
+// 掲示板・共有ファイル・ガイド提案・統合ログ・設定・AI タスク・ジョブ・
 // セッション・OAuth 要求・サービス再起動の各サブコマンド。すべて --json 対応。
 package main
 
@@ -139,7 +139,7 @@ type logPage struct {
 }
 
 var logKindJP = map[string]string{
-	"all": "すべて", "op": "PC操作", "command": "コマンド", "mail": "メール", "call": "呼び出し",
+	"all": "すべて", "op": "PC操作", "command": "コマンド", "mail": "メール",
 	"board": "掲示板", "file": "ファイル", "approval": "承認", "stop": "緊急停止", "security": "セキュリティ", "admin": "管理",
 }
 
@@ -204,7 +204,7 @@ func cliLogs(s *state, args []string) error {
 		return err
 	}
 	if len(pos) > 0 {
-		return fmt.Errorf("使い方: hubctl logs [--kind K] [--limit N] [--actor 名前|ID] [--result ok|fail] [--q 語] [--before カーソル] [--include-read] [--json]\n  種別: all, op, command, mail, call, board, file, approval, stop, security, admin")
+		return fmt.Errorf("使い方: hubctl logs [--kind K] [--limit N] [--actor 名前|ID] [--result ok|fail] [--q 語] [--before カーソル] [--include-read] [--json]\n  種別: all, op, command, mail, board, file, approval, stop, security, admin")
 	}
 	limit, err := intFlag(pos, vals, set, "limit", 50, "")
 	if err != nil {
@@ -233,7 +233,7 @@ func cliLogs(s *state, args []string) error {
 	b, _, err := s.api("GET", "/api/admin/logs?"+params.Encode(), nil)
 	if err != nil {
 		if statusOf(err) == 400 {
-			return fmt.Errorf("条件が不正です: %v\n  種別は all|op|command|mail|call|board|file|approval|stop|security|admin、結果は ok|fail です", err)
+			return fmt.Errorf("条件が不正です: %v\n  種別は all|op|command|mail|board|file|approval|stop|security|admin、結果は ok|fail です", err)
 		}
 		return err
 	}
@@ -550,120 +550,6 @@ func sortStrings(a []string) {
 	}
 }
 
-// ---- 呼び出し (calls / call) ----
-
-type adminCall struct {
-	ID          string `json:"id"`
-	CreatorID   string `json:"creator_id"`
-	CreatorName string `json:"creator_name"`
-	TargetID    string `json:"target_id"`
-	TargetName  string `json:"target_name"`
-	Kind        string `json:"kind"`
-	Urgency     string `json:"urgency"`
-	State       string `json:"state"`
-	DetailRef   string `json:"detail_ref"`
-	DetailLabel string `json:"detail_ref_label"`
-	ResultRef   string `json:"result_ref"`
-	UpdatedAt   string `json:"updated_at"`
-	ExpiresAt   string `json:"expires_at"`
-	NotBefore   string `json:"not_before"`
-}
-
-func (s *state) adminCalls(query string) ([]map[string]any, []byte, error) {
-	b, _, err := s.api("GET", "/api/admin/calls"+query, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	var out struct {
-		Items []map[string]any `json:"items"`
-	}
-	if json.Unmarshal(b, &out) != nil {
-		return nil, b, fmt.Errorf("呼び出し一覧の応答を読めません")
-	}
-	return out.Items, b, nil
-}
-
-func callTypeLabel(k string) string {
-	switch k {
-	case "task":
-		return "タスク"
-	case "mail":
-		return "メール"
-	case "board":
-		return "掲示板"
-	case "approval":
-		return "承認"
-	case "human_call":
-		return "人への呼び出し"
-	case "job_done":
-		return "ジョブ完了"
-	}
-	return orDash(k)
-}
-
-func callStateLabel(st string) string {
-	switch st {
-	case "pending":
-		return "待ち"
-	case "claimed":
-		return "対応中"
-	case "done":
-		return "完了"
-	case "failed":
-		return "失敗"
-	case "cancelled":
-		return "取消"
-	case "expired":
-		return "期限切れ"
-	}
-	return orDash(st)
-}
-
-func cliCalls(s *state, args []string) error {
-	wantJSON, args := extractJSONFlag(args)
-	pos, vals, set, err := splitFlags(args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return errors.New("使い方: hubctl calls [--status pending|claimed|done|failed|cancelled|expired] [--limit N] [--q 語] [--json]\n  作成: hubctl call create <宛先> --kind task [--urgency normal]")
-	}
-	limit, err := intFlag(pos, vals, set, "limit", 30, "")
-	if err != nil {
-		return err
-	}
-	params := url.Values{}
-	params.Set("limit", strconv.Itoa(limit))
-	for _, k := range []string{"status", "q"} {
-		if v := strings.TrimSpace(vals[k]); v != "" {
-			params.Set(k, v)
-		}
-	}
-	items, raw, err := s.adminCalls("?" + params.Encode())
-	if err != nil {
-		return err
-	}
-	if wantJSON {
-		return printRawJSON(raw)
-	}
-	if len(items) == 0 {
-		fmt.Println("呼び出しはありません。")
-		return nil
-	}
-	rows := make([][]string, len(items))
-	for i, it := range items {
-		rows[i] = []string{
-			strField(it, "id"), callStateLabel(strField(it, "state")), strField(it, "urgency"),
-			orDash(strField(it, "creator_name")), orDash(strField(it, "target_name")),
-			callTypeLabel(strField(it, "kind")), truncateWidth(orDash(firstNonEmpty(strField(it, "detail_ref_label"), strField(it, "detail_ref"))), 40),
-			fmtTime(strField(it, "updated_at")),
-		}
-	}
-	printTable([]string{"ID", "状態", "緊急度", "依頼元", "宛先", "種類", "参照", "更新"}, rows)
-	fmt.Println("\n  操作: hubctl call <ID> claim|done|cancel|snooze   新規: hubctl call create <宛先> --kind task")
-	return nil
-}
-
 func strField(m map[string]any, k string) string {
 	v, _ := m[k].(string)
 	return v
@@ -676,187 +562,6 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func resolveCallPrefix(items []map[string]any, id string) (string, error) {
-	id = strings.TrimSpace(id)
-	for _, it := range items {
-		if strField(it, "id") == id {
-			return id, nil
-		}
-	}
-	var hits []string
-	for _, it := range items {
-		if cid := strField(it, "id"); cid != "" && strings.HasPrefix(cid, id) {
-			hits = append(hits, cid)
-		}
-	}
-	if len(hits) == 1 {
-		return hits[0], nil
-	}
-	if len(hits) > 1 {
-		return "", fmt.Errorf("呼び出しID %q が複数に一致します: %s", id, strings.Join(hits, ", "))
-	}
-	return "", fmt.Errorf("呼び出し %s は見つかりません。\n  次: hubctl calls で一覧を確認してください", id)
-}
-
-func parseDurationOrTime(s string) (time.Time, error) {
-	s = strings.TrimSpace(s)
-	if d, err := time.ParseDuration(s); err == nil {
-		return time.Now().Add(d), nil
-	}
-	if t, err := time.Parse(time.RFC3339, s); err == nil {
-		return t, nil
-	}
-	return time.Time{}, fmt.Errorf("時刻は 15m のような期間か RFC3339 (2026-01-02T15:04:05+09:00) で指定してください")
-}
-
-func cliCall(s *state, args []string) error {
-	wantJSON, args := extractJSONFlag(args)
-	if len(args) < 1 {
-		return errors.New("使い方:\n  hubctl call create <宛先ID|名前> [--kind task] [--urgency normal] [--detail-ref 参照] [--not-before 時刻] [--expires 時刻]\n  hubctl call <ID> claim|done|cancel|snooze ...")
-	}
-	if args[0] == "create" {
-		return cliCallCreate(s, args[1:], wantJSON)
-	}
-	items, _, err := s.adminCalls("?limit=200")
-	if err != nil {
-		return err
-	}
-	id, err := resolveCallPrefix(items, args[0])
-	if err != nil {
-		return err
-	}
-	if len(args) < 2 {
-		return fmt.Errorf("操作を指定してください: hubctl call %s claim|done|cancel|snooze ...", id)
-	}
-	action := args[1]
-	pos, vals, _, err := splitFlags(args[2:])
-	if err != nil {
-		return err
-	}
-	body := map[string]any{}
-	var uri string
-	switch action {
-	case "claim":
-		uri = "/api/v1/calls/" + url.PathEscape(id) + "/claim"
-	case "done", "failed":
-		claim := firstNonEmpty(vals["claim"], firstArg(pos))
-		if claim == "" {
-			return errors.New("done には claim のときの claim_id が必要です: hubctl call <ID> done --claim <claim_id> [--result 結果]")
-		}
-		body["claim_id"] = claim
-		if r := vals["result"]; r != "" {
-			body["result_ref"] = r
-		}
-		uri = "/api/v1/calls/" + url.PathEscape(id) + "/" + action
-	case "snooze":
-		nb := vals["until"]
-		if nb == "" {
-			if vals["in"] == "" {
-				return errors.New("snooze には --in 15m か --until <RFC3339> を指定してください")
-			}
-			t, err := parseDurationOrTime(vals["in"])
-			if err != nil {
-				return err
-			}
-			nb = t.Format(time.RFC3339)
-		} else if t, err := parseDurationOrTime(nb); err == nil {
-			nb = t.Format(time.RFC3339)
-		}
-		claim := firstNonEmpty(vals["claim"], firstArg(pos))
-		if claim == "" {
-			return errors.New("snooze には claim のときの claim_id が必要です: hubctl call <ID> snooze --in 15m --claim <claim_id>")
-		}
-		body["claim_id"] = claim
-		body["not_before"] = nb
-		uri = "/api/v1/calls/" + url.PathEscape(id) + "/snooze"
-	case "cancel":
-		uri = "/api/admin/calls/" + url.PathEscape(id) + "/cancel"
-	default:
-		return fmt.Errorf("不明な操作です: %s\n  使い方: hubctl call <ID> claim|done|cancel|snooze ...", action)
-	}
-	b, _, err := s.api("POST", uri, body)
-	if err != nil {
-		return fmt.Errorf("%v\n  ヒント: claim/done/snooze は宛先本人のセッションが必要です（管理者は cancel できます）", err)
-	}
-	if wantJSON {
-		return printRawJSON(b)
-	}
-	var out map[string]any
-	_ = json.Unmarshal(b, &out)
-	fmt.Printf("呼び出し %s を %s にしました。\n", id, callStateLabel(firstNonEmpty(strField(out, "state"), action)))
-	if claim, _ := out["claim_id"].(string); claim != "" {
-		fmt.Printf("  claim_id: %s\n", claim)
-	}
-	return nil
-}
-
-func firstArg(pos []string) string {
-	if len(pos) > 0 {
-		return pos[0]
-	}
-	return ""
-}
-
-func cliCallCreate(s *state, args []string, wantJSON bool) error {
-	pos, vals, set, err := splitFlags(args)
-	if err != nil {
-		return err
-	}
-	if len(pos) != 1 {
-		return errors.New("使い方: hubctl call create <宛先ID|名前> [--kind task|mail|board|approval|human_call|job_done] [--urgency low|normal|high|urgent] [--detail-ref 参照] [--not-before 時刻] [--expires 時刻] [--json]")
-	}
-	all, err := s.listPrincipals()
-	if err != nil {
-		return err
-	}
-	target, err := resolvePrincipal(all, pos[0])
-	if err != nil {
-		return err
-	}
-	kind := strings.TrimSpace(vals["kind"])
-	if kind == "" {
-		kind = "task"
-	}
-	urgency := strings.TrimSpace(vals["urgency"])
-	if urgency == "" {
-		urgency = "normal"
-	}
-	body := map[string]any{"target_id": target.ID, "kind": kind, "urgency": urgency}
-	if v := strings.TrimSpace(vals["detail-ref"]); v != "" {
-		body["detail_ref"] = v
-	}
-	for _, k := range []string{"not-before", "expires"} {
-		if v, ok := vals[k]; ok && strings.TrimSpace(v) != "" {
-			t, err := parseDurationOrTime(v)
-			if err != nil {
-				return err
-			}
-			body[strings.ReplaceAll(k, "-", "_")] = t.Format(time.RFC3339)
-		}
-	}
-	_ = set
-	b, _, err := s.api("POST", "/api/v1/calls", body)
-	if err != nil {
-		if statusOf(err) == 403 {
-			return fmt.Errorf("呼び出しを作成する権限 call.create がありません: %v\n  次: hubctl grant <自分の名前> call,all ... で権限を確認してください", err)
-		}
-		return err
-	}
-	if wantJSON {
-		return printRawJSON(b)
-	}
-	var out map[string]any
-	_ = json.Unmarshal(b, &out)
-	fmt.Printf("呼び出しを作成しました: %s → %s (%s, %s)\n", kind, principalLabel(target), urgency, orDash(strField(out, "id")))
-	if exp := strField(out, "expires_at"); exp != "" {
-		fmt.Printf("  期限: %s\n", fmtTime(exp))
-	}
-	if reason := strField(out, "downgraded_reason"); reason != "" {
-		fmt.Printf("  ※ 緊急度が %s に調整されました: %s\n", orDash(strField(out, "urgency")), reason)
-	}
-	return nil
 }
 
 // ---- 共有ファイル (files) ----

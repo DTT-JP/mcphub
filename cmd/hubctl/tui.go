@@ -20,14 +20,13 @@ import (
 
 type screenID int
 
-// v0.2.2 #40: 14 タブ。
+// v0.2.2 #40: 13 タブ。
 const (
 	scrStatus screenID = iota
 	scrDevices
 	scrOps
 	scrAI
 	scrMail
-	scrCalls
 	scrBoard
 	scrFiles
 	scrGrants
@@ -40,13 +39,13 @@ const (
 )
 
 var screenNames = [numScreens]string{
-	"概要", "PC", "操作", "AI", "メール", "呼び出し", "掲示板", "共有ファイル",
+	"概要", "PC", "操作", "AI", "メール", "掲示板", "共有ファイル",
 	"権限", "承認待ち", "緊急停止", "監査ログ", "ブリーフィング・ガイド", "設定・端末・セッション",
 }
 
 // screenShortNames はタブ行に並べる短い名前 (幅に収めるため)。
 var screenShortNames = [numScreens]string{
-	"概要", "PC", "操作", "AI", "メール", "呼出", "掲示板", "ファイル",
+	"概要", "PC", "操作", "AI", "メール", "掲示板", "ファイル",
 	"権限", "承認", "停止", "監査", "ガイド", "設定",
 }
 
@@ -180,7 +179,6 @@ type tuiModel struct {
 	ops              []logRow
 	mails            []mailRow
 	mailBox          string
-	calls            []map[string]any
 	threads          []map[string]any
 	files            []map[string]any
 	fileStats        map[string]any
@@ -642,8 +640,6 @@ func (m *tuiModel) runConfirm(c *confirmState) tea.Cmd {
 			err = st.decideApproval(c.id, "deny")
 		case "stop.delete":
 			err = st.deleteStop(c.id)
-		case "call.cancel":
-			_, _, err = st.api("POST", "/api/admin/calls/"+url.PathEscape(c.id)+"/cancel", map[string]any{})
 		case "session.delete":
 			_, _, err = st.api("DELETE", "/api/admin/sessions/"+url.PathEscape(c.id), nil)
 		}
@@ -858,8 +854,6 @@ func (m *tuiModel) keyNormal(msg tea.KeyMsg, k string) (tea.Model, tea.Cmd) {
 		return m.keyOps(k)
 	case scrMail:
 		return m.keyMail(k)
-	case scrCalls:
-		return m.keyCalls(k)
 	case scrBoard:
 		return m.keyBoard(k)
 	case scrFiles:
@@ -890,8 +884,6 @@ func (m *tuiModel) itemCount(s screenID) int {
 		return len(m.ops)
 	case scrMail:
 		return len(m.mails)
-	case scrCalls:
-		return len(m.calls)
 	case scrBoard:
 		return len(m.threads)
 	case scrFiles:
@@ -1365,8 +1357,6 @@ func (m *tuiModel) bodyLines(w, avail int) []string {
 		return m.opsLines(w, avail)
 	case scrMail:
 		return m.mailLines(w, avail)
-	case scrCalls:
-		return m.callsLines(w, avail)
 	case scrBoard:
 		return m.boardLines(w, avail)
 	case scrFiles:

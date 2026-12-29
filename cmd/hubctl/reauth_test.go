@@ -158,7 +158,7 @@ func TestCallFullReauthThenWriteWithFreshChallenge(t *testing.T) {
 		t.Fatalf("GET callFull = %d %s %v", code, b, err)
 	}
 	// 続けて PUT (本人鍵署名あり) も通る。
-	code, b, _, err := s.callFull("PUT", "/api/admin/settings", []byte(`{"call_lease_sec":60}`), nil)
+	code, b, _, err := s.callFull("PUT", "/api/admin/settings", []byte(`{"challenge_sec":70}`), nil)
 	if err != nil {
 		t.Fatalf("PUT callFull: %v", err)
 	}

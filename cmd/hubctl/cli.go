@@ -402,7 +402,7 @@ func defaultPermNote(kind string) string {
 	case "ai":
 		return "初期値: mail.use"
 	case "human":
-		return "初期値: device.view, call.create, mail.use"
+		return "初期値: device.view, mail.use"
 	case "admin":
 		return "初期値: なし（管理者も付与した権限だけ使えます）"
 	}

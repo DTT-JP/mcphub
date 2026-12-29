@@ -6,14 +6,5 @@ web_client_url = "https://app.example.com"   # OAuth承認画面に必須(適合
 gemini_model = "gemini-3.8-flash"            # 依頼で指定がないときのモデル
 gemini_fallback_models = []                  # 既定モデル失敗時の代替モデル候補
 
-# AI起動用メール通知フック(任意: "resend" または "smtp"、空で無効)
-notify_driver = ""
-notify_from = ""                             # 固定送信元アドレス
-smtp_host = ""
-smtp_port = 587
-smtp_user = ""
-
 # 秘密情報は環境変数で渡す(ここに書かない):
 # - GEMINI_API_KEY
-# - RESEND_API_KEY
-# - SMTP_PASS
