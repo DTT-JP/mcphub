@@ -32,11 +32,14 @@ func TestV020GuidesAndBriefingCapabilities(t *testing.T) {
 		t.Fatalf("expected body from guide_get, got %v", gg)
 	}
 
-	// Briefing includes me.board_id and device os/display/capabilities
+	// Briefing includes me and device os/display/capabilities (board_id was removed with calls)
 	br := e.want(200, "GET", "/api/v1/briefing", aiTok, "")
 	me := br["me"].(map[string]any)
-	if me["board_id"] == "" || me["board_id"] == nil {
-		t.Fatalf("expected me.board_id in briefing, got %v", me)
+	if me["id"] == "" || me["kind"] != "ai" {
+		t.Fatalf("expected me id/kind in briefing, got %v", me)
+	}
+	if _, has := me["board_id"]; has {
+		t.Fatalf("me.board_id must not be present anymore: %v", me)
 	}
 	devs := br["devices"].([]any)
 	if len(devs) != 1 {
@@ -116,17 +119,21 @@ func TestV020ScreenLogsAndSecurity(t *testing.T) {
 	}
 }
 
-func TestV020MailSendCreateCallUnified(t *testing.T) {
+func TestV020MailSendNoCalls(t *testing.T) {
 	e := newEnv(t)
 	a := e.principal("a-v2", "ai")
 	b := e.principal("b-v2", "ai")
 	aTok := e.token(a)
-	e.grant(a.ID, `[{"permission":"call.create","effect":"allow"}]`)
 
 	res := e.want(201, "POST", "/api/v1/mail", aTok,
-		`{"to":["`+b.ID+`"],"subject":"hello","body":"world","urgency":"high","create_call":true,"notify_to":true}`)
-	calls := res["calls"].([]any)
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 call created via unified mail_send, got %v", res)
+		`{"to":["`+b.ID+`"],"subject":"hello","body":"world","urgency":"high","notify_to":true}`)
+	if _, has := res["calls"]; has {
+		t.Fatalf("mail response must not contain calls: %v", res)
 	}
+	if notif := res["notification"].(map[string]any); notif["call_ids"] != nil {
+		t.Fatalf("notification must not contain call_ids: %v", notif)
+	}
+	// #67: create_call は削除済みなので未知の引数として 400 になる
+	e.want(400, "POST", "/api/v1/mail", aTok,
+		`{"to":["`+b.ID+`"],"subject":"hello","body":"world","create_call":true}`)
 }

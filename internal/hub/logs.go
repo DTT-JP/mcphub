@@ -20,7 +20,7 @@ import (
 const logCursorPrefix = "lcur_"
 
 // logKinds は kind= に指定できる値。all 以外は行の kind と一致するものだけ返す。
-var logKinds = []string{"all", "op", "command", "mail", "call", "board", "file", "approval", "stop", "security", "admin"}
+var logKinds = []string{"all", "op", "command", "mail", "board", "file", "approval", "stop", "security", "admin"}
 
 // logCursor は複合カーソル (時刻 + source + seq)。
 // 同じ時刻に audit と op が並んでも、source と seq の組で一意に位置を指せる。
@@ -61,7 +61,6 @@ func decodeLogCursor(raw string) (logCursor, bool) {
 const auditKindSQL = `CASE
  WHEN action='job.command' THEN 'command'
  WHEN action LIKE 'mail.%' THEN 'mail'
- WHEN action LIKE 'call.%' THEN 'call'
  WHEN action LIKE 'board.%' THEN 'board'
  WHEN action LIKE 'file.%' THEN 'file'
  WHEN action LIKE 'approval.%' THEN 'approval'
@@ -71,15 +70,13 @@ const auditKindSQL = `CASE
  ELSE 'admin'
 END`
 
-// auditLogKind は監査 action を kind の語彙 (op/command/mail/call/board/file/approval/stop/security/admin) に写す。
+// auditLogKind は監査 action を kind の語彙 (op/command/mail/board/file/approval/stop/security/admin) に写す。
 func auditLogKind(action string) string {
 	switch {
 	case action == "job.command":
 		return "command"
 	case strings.HasPrefix(action, "mail."):
 		return "mail"
-	case strings.HasPrefix(action, "call."):
-		return "call"
 	case strings.HasPrefix(action, "board."):
 		return "board"
 	case strings.HasPrefix(action, "file."):
@@ -128,8 +125,6 @@ var auditSummaryJP = map[string]string{
 	"ai.complete":           "AI完了",
 	"idempotency.save":      "冪等記録",
 	"mail.send":             "メール送信",
-	"call.create":           "呼び出し作成",
-	"call.remind":           "呼び出し再通知",
 	"board.thread.create":   "掲示板スレッド作成",
 	"board.post.create":     "掲示板投稿",
 	"file.upload":           "ファイルアップロード",
@@ -154,8 +149,6 @@ func auditLogLabel(action string) string {
 	switch {
 	case strings.HasPrefix(action, "job."):
 		return jobKindLabel(strings.TrimPrefix(action, "job."))
-	case strings.HasPrefix(action, "call."):
-		return "呼び出し: " + strings.TrimPrefix(action, "call.")
 	case strings.HasPrefix(action, "admin."):
 		return "管理: " + action
 	}
@@ -276,7 +269,7 @@ func (h *Hub) adminListLogs(r *http.Request, s *session) (int, any, *apiError) {
 		kind = "all"
 	}
 	if !slices.Contains(logKinds, kind) {
-		return 0, nil, failEx(400, "bad_request", "kind は all|op|command|mail|call|board|file|approval|stop|security|admin のいずれかを指定してください", false, false, "")
+		return 0, nil, failEx(400, "bad_request", "kind は all|op|command|mail|board|file|approval|stop|security|admin のいずれかを指定してください", false, false, "")
 	}
 	resFilter := strings.ToLower(strings.TrimSpace(q.Get("result")))
 	allowedFilter := -1 // -1: 絞らない, 1: 許可/成功, 0: 拒否/失敗

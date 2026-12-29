@@ -71,7 +71,7 @@ func permissionStoppedError(perm string) *apiError {
 	if perm != "" {
 		msg = "現在 " + perm + " は緊急停止中です"
 	}
-	return failEx(403, "permission_stopped", msg, false, false, "別の手段を使うか、オーナーへ呼び出し付きメールで相談してください")
+	return failEx(403, "permission_stopped", msg, false, false, "別の手段を使うか、オーナーへメールで相談してください")
 }
 
 var (
@@ -80,6 +80,7 @@ var (
 	errForbid   = fail(403, "forbidden", "権限がありません")
 	errNotFound = fail(404, "not_found", "見つかりません")
 	errInternal = fail(500, "internal", "内部エラー")
+	errConflict = fail(409, "conflict", "状態が競合しました")
 )
 
 type handler func(r *http.Request, s *session) (int, any, *apiError)
@@ -240,9 +241,6 @@ func (h *Hub) Handler() http.Handler {
 		"POST /api/v1/auth/reauth":                                 {"unlock", h.reauth},
 		"GET /api/admin/clients":                                   {"admin", h.listClients},
 		"DELETE /api/admin/clients/{id}":                           {"admin", h.revokeClient},
-		"GET /api/v1/calls":                                        {"api", h.listCalls},
-		"POST /api/v1/calls":                                       {"api", h.createCall},
-		"POST /api/v1/calls/{id}/{action}":                         {"api", h.actCall},
 		"GET /api/v1/mail":                                         {"api", h.listMail},
 		"POST /api/v1/mail":                                        {"api", h.sendMail},
 		"GET /api/v1/mail/{id}":                                    {"api", h.getMail},
@@ -310,9 +308,6 @@ func (h *Hub) Handler() http.Handler {
 		"GET /api/admin/mail":                                   {"admin", h.adminListMail},
 		"GET /api/admin/mail/{id}":                              {"admin", h.adminGetMail},
 		"DELETE /api/admin/mail/{id}":                           {"admin", h.adminDeleteMail},
-		"GET /api/admin/calls":                                  {"admin", h.adminListCalls},
-		"GET /api/admin/calls/{id}":                             {"admin", h.adminGetCall},
-		"POST /api/admin/calls/{id}/cancel":                     {"admin", h.adminCancelCall},
 		"GET /api/admin/files":                                  {"admin", h.adminListFiles},
 		"GET /api/admin/files/stats":                            {"admin", h.adminFileStats},
 		"GET /api/admin/files/{id}":                             {"admin", h.adminGetFile},
@@ -331,7 +326,6 @@ func (h *Hub) Handler() http.Handler {
 		"GET /api/admin/devices/{id}/transfers":                 {"admin", h.adminDeviceTransfers},
 		"GET /api/admin/tokens":                                 {"admin", h.adminListTokens},
 		"GET /api/admin/principals/{id}/tokens":                 {"admin", h.adminListPrincipalTokens},
-		"POST /api/admin/principals/{id}/board/rotate":          {"admin", h.adminRotateBoardID},
 		"GET /api/admin/oauth/requests":                         {"admin", h.adminListOAuthRequests},
 		"GET /api/admin/oauth/clients":                          {"admin", h.adminListOAuthClients},
 		"DELETE /api/admin/oauth/clients/{id}":                  {"admin", h.adminDeleteOAuthClient},
@@ -344,7 +338,6 @@ func (h *Hub) Handler() http.Handler {
 		"DELETE /api/admin/board/posts/{id}":                    {"admin", h.adminDeleteBoardPost},
 		"GET /api/v1/whoami":                                    {"api", h.whoami},
 		"GET /api/v1/directory":                                 {"api", h.directory},
-		"POST /api/v1/mail-and-call":                            {"api", h.sendMailAndCall},
 		"GET /api/v1/board/threads":                             {"api", h.listBoardThreads},
 		"POST /api/v1/board/threads":                            {"api", h.createBoardThread},
 		"GET /api/v1/board/threads/{id}":                        {"api", h.getBoardThread},
@@ -380,7 +373,6 @@ func (h *Hub) Handler() http.Handler {
 	} {
 		m.HandleFunc(pattern, h.wrap(rt.level, rt.fn))
 	}
-	m.HandleFunc("GET /board/{board_id}", h.board)
 	m.HandleFunc("GET /.well-known/oauth-protected-resource", h.resourceMetadata)
 	m.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", h.resourceMetadata)
 	m.HandleFunc("GET /.well-known/oauth-authorization-server", h.serverMetadata)

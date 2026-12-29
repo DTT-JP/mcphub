@@ -29,11 +29,6 @@ type config struct {
 	WebClientURL         string   `toml:"web_client_url"`
 	GeminiModel          string   `toml:"gemini_model"`
 	GeminiFallbackModels []string `toml:"gemini_fallback_models"`
-	NotifyDriver         string   `toml:"notify_driver"`
-	NotifyFrom           string   `toml:"notify_from"`
-	SMTPHost             string   `toml:"smtp_host"`
-	SMTPPort             int      `toml:"smtp_port"`
-	SMTPUser             string   `toml:"smtp_user"`
 }
 
 const hubVersion = hub.Version
@@ -276,26 +271,10 @@ func main() {
 	h.WebClientURL = strings.TrimRight(c.WebClientURL, "/")
 	h.GeminiKey, h.GeminiModel = os.Getenv("GEMINI_API_KEY"), c.GeminiModel
 	h.GeminiFallbackModels = c.GeminiFallbackModels
-	h.NotifyDriver = strings.TrimSpace(strings.ToLower(c.NotifyDriver))
-	h.NotifyFrom = strings.TrimSpace(c.NotifyFrom)
-	h.ResendAPIKey = os.Getenv("RESEND_API_KEY")
-	h.SMTPHost = strings.TrimSpace(c.SMTPHost)
-	h.SMTPPort = c.SMTPPort
-	if h.SMTPPort <= 0 {
-		h.SMTPPort = 587
-	}
-	h.SMTPUser = c.SMTPUser
-	h.SMTPPass = os.Getenv("SMTP_PASS")
 	go func() {
 		for {
 			h.Cleanup()
 			time.Sleep(time.Hour)
-		}
-	}()
-	go func() {
-		for {
-			time.Sleep(time.Minute)
-			h.SweepReminders()
 		}
 	}()
 	srv := &http.Server{Addr: c.Listen, Handler: h.Handler(), ReadHeaderTimeout: 10 * time.Second,

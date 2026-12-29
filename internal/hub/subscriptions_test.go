@@ -104,7 +104,6 @@ func TestSubscriptionsListen(t *testing.T) {
 	e := newEnv(t)
 	a, b, c := e.principal("a", "ai"), e.principal("b", "ai"), e.principal("c", "ai")
 	aTok, bTok, cTok := e.token(a), e.token(b), e.token(c)
-	e.putGrants(b.ID, 1, `[{"permission":"call.create","effect":"allow"}]`)
 	srv := httptest.NewServer(e.h.Handler())
 	t.Cleanup(func() {
 		e.h.ShutdownSubscribers("test_end")
@@ -115,7 +114,7 @@ func TestSubscriptionsListen(t *testing.T) {
 	// 1. 購読開始: 権限のあるものだけ acknowledged に載る
 	res, st := openListen(t, srv.URL, aTok, listenBody("7",
 		map[string]any{"toolsListChanged": true, "resourceSubscriptions": []string{
-			"mcphub://calls", "mcphub://mail", "mcphub://files", "mcphub://jobs/xyz", "http://evil/x"}}), modern...)
+			"mcphub://mail", "mcphub://files", "mcphub://jobs/xyz", "http://evil/x"}}), modern...)
 	if st == nil {
 		t.Fatalf("not SSE: %d", res.StatusCode)
 	}
@@ -128,7 +127,7 @@ func TestSubscriptionsListen(t *testing.T) {
 	}
 	notif := ack["params"].(map[string]any)["notifications"].(map[string]any)
 	uris := notif["resourceSubscriptions"].([]any)
-	if len(uris) != 2 || uris[0] != "mcphub://calls" || uris[1] != "mcphub://mail" || notif["toolsListChanged"] != true {
+	if len(uris) != 1 || uris[0] != "mcphub://mail" || notif["toolsListChanged"] != true {
 		t.Fatalf("ack: %v", notif)
 	}
 	e.clock.add(time.Minute)
@@ -139,17 +138,6 @@ func TestSubscriptionsListen(t *testing.T) {
 	if ev["method"] != "notifications/resources/updated" || ev["params"].(map[string]any)["uri"] != "mcphub://mail" || subID(ev) != float64(7) {
 		t.Fatal(ev)
 	}
-	// 3. 呼び出し → mcphub://calls
-	e.clock.add(time.Minute)
-	e.want(201, "POST", "/api/v1/calls", bTok, `{"target_id":"`+a.ID+`","kind":"task"}`)
-	ev = st.next(t)
-	if ev["params"].(map[string]any)["uri"] != "mcphub://calls" {
-		t.Fatal(ev)
-	}
-	if subID(ev) != float64(7) {
-		t.Fatal("subscriptionId", ev)
-	}
-
 	// 4. ジョブは依頼した本人のものだけ購読できる(文字列ID)
 	e.h.db.Exec(`INSERT INTO jobs(id,device_id,requester_id,kind,args,state,created_at,updated_at) VALUES('jobtest1','devX',?,'command','{}','queued',1,1)`, a.ID)
 	e.clock.add(time.Minute)
@@ -212,13 +200,13 @@ func TestSubscriptionsLimitsAndShutdown(t *testing.T) {
 	// 同時接続の上限(1人あたり)
 	e.h.db.Exec(`INSERT OR REPLACE INTO settings(key,value,updated_by,updated_at) VALUES('mcp_listen_max_per_principal',1,'t',0)`)
 	e.clock.add(time.Minute)
-	_, st := openListen(t, srv.URL, aTok, listenBody("1", map[string]any{"resourceSubscriptions": []string{"mcphub://calls"}}), modern...)
+	_, st := openListen(t, srv.URL, aTok, listenBody("1", map[string]any{"resourceSubscriptions": []string{"mcphub://mail"}}), modern...)
 	if st == nil {
 		t.Fatal("1本目が張れない")
 	}
 	st.next(t)
 	e.clock.add(time.Minute)
-	res, _ := openListen(t, srv.URL, aTok, listenBody("2", map[string]any{"resourceSubscriptions": []string{"mcphub://calls"}}), modern...)
+	res, _ := openListen(t, srv.URL, aTok, listenBody("2", map[string]any{"resourceSubscriptions": []string{"mcphub://mail"}}), modern...)
 	if res.StatusCode != 429 {
 		t.Fatalf("上限を超えた: %d", res.StatusCode)
 	}
@@ -229,7 +217,7 @@ func TestSubscriptionsLimitsAndShutdown(t *testing.T) {
 
 	// Hubの停止で丁寧に閉じる
 	e.clock.add(time.Minute)
-	_, st4 := openListen(t, srv.URL, aTok, listenBody("4", map[string]any{"resourceSubscriptions": []string{"mcphub://calls"}}), modern...)
+	_, st4 := openListen(t, srv.URL, aTok, listenBody("4", map[string]any{"resourceSubscriptions": []string{"mcphub://mail"}}), modern...)
 	st4.next(t)
 	e.h.ShutdownSubscribers("server_shutdown")
 	ev := st4.next(t)
@@ -245,11 +233,11 @@ func TestSubscriptionsLimitsAndShutdown(t *testing.T) {
 
 	// 無効化された購読者は次の変化で閉じられる
 	e.clock.add(time.Minute)
-	_, st5 := openListen(t, srv.URL, aTok, listenBody("5", map[string]any{"resourceSubscriptions": []string{"mcphub://calls"}}), modern...)
+	_, st5 := openListen(t, srv.URL, aTok, listenBody("5", map[string]any{"resourceSubscriptions": []string{"mcphub://mail"}}), modern...)
 	st5.next(t)
 	e.reauth()
 	e.want(204, "PUT", "/api/admin/principals/"+a.ID, e.admin, `{"disabled":true}`)
-	e.h.emit(resCalls, a.ID)
+	e.h.emit(resMail, a.ID)
 	ev = st5.next(t)
 	if ev["method"] != "notifications/cancelled" || ev["params"].(map[string]any)["reason"] != "principal_inactive" {
 		t.Fatal(ev)
@@ -273,7 +261,7 @@ func TestListenKeepaliveAndErrors(t *testing.T) {
 
 	// ヘッダーの食い違いは 400 -32020
 	e.clock.add(time.Minute)
-	bad := strings.NewReader(listenBody("1", map[string]any{"resourceSubscriptions": []string{"mcphub://calls"}}))
+	bad := strings.NewReader(listenBody("1", map[string]any{"resourceSubscriptions": []string{"mcphub://mail"}}))
 	req, _ := http.NewRequest("POST", srv.URL+"/mcp", bad)
 	req.Header.Set("Authorization", "Bearer "+aTok)
 	req.Header.Set("MCP-Protocol-Version", "2026-07-28")
@@ -288,7 +276,7 @@ func TestListenKeepaliveAndErrors(t *testing.T) {
 	}
 	// 以前の版(_meta もヘッダーも無い)では subscriptions/listen は無い
 	e.clock.add(time.Minute)
-	legacyBody := `{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notifications":{"resourceSubscriptions":["mcphub://calls"]}}}`
+	legacyBody := `{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notifications":{"resourceSubscriptions":["mcphub://mail"]}}}`
 	req, _ = http.NewRequest("POST", srv.URL+"/mcp", strings.NewReader(legacyBody))
 	req.Header.Set("Authorization", "Bearer "+aTok)
 	res2, err := http.DefaultClient.Do(req)
@@ -305,7 +293,7 @@ func TestListenKeepaliveAndErrors(t *testing.T) {
 	// keepalive(コメント行)
 	e.h.db.Exec(`INSERT OR REPLACE INTO settings(key,value,updated_by,updated_at) VALUES('mcp_listen_keepalive_sec',5,'t',0)`)
 	e.clock.add(time.Minute)
-	_, st := openListen(t, srv.URL, aTok, listenBody("9", map[string]any{"resourceSubscriptions": []string{"mcphub://calls"}}), modern...)
+	_, st := openListen(t, srv.URL, aTok, listenBody("9", map[string]any{"resourceSubscriptions": []string{"mcphub://mail"}}), modern...)
 	st.next(t) // ack
 	start := time.Now()
 	got := false

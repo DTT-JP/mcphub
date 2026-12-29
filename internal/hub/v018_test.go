@@ -54,26 +54,23 @@ func TestV018ListEnvelopeAndValidation(t *testing.T) {
 	e.want(400, "GET", "/api/v1/mail?order=sideways", bTok, "")
 	e.want(400, "GET", "/api/v1/mail?limit=999", bTok, "")
 	e.want(400, "GET", "/api/admin/audit?allowed=maybe", e.admin, "")
-	e.want(400, "GET", "/api/admin/calls?status=bogus", e.admin, "")
 }
 
 func TestV018ActivityBadgesAndReview(t *testing.T) {
 	e := newEnv(t)
 	a, b := e.principal("ai1", "ai"), e.principal("ai2", "ai")
 	aTok, bTok := e.token(a), e.token(b)
-	e.grant(a.ID, `[{"permission":"call.create","effect":"allow"}]`)
-
-	// Mail-and-call records both mail and call activity atomically
-	res := e.want(201, "POST", "/api/v1/mail-and-call", aTok, `{"to":["`+b.ID+`"],"subject":"handoff","body":"secret body","priority":"urgent","status_tag":"blocked"}`)
-	if res["mail_id"] == "" || res["calls"] == nil {
-		t.Fatalf("expected mail_id and calls, got %v", res)
+	// Mail records activity and does not leak mail body
+	res := e.want(201, "POST", "/api/v1/mail", aTok, `{"to":["`+b.ID+`"],"subject":"handoff","body":"secret body","priority":"urgent","status_tag":"blocked"}`)
+	if res["mail_id"] == "" {
+		t.Fatalf("expected mail_id, got %v", res)
 	}
 
-	// Verify activity timeline has both kinds and does not leak mail body
+	// Verify activity timeline has the mail kind and does not leak mail body
 	act := e.want(200, "GET", "/api/admin/activity", e.admin, "")
 	items := act["items"].([]any)
-	if len(items) < 2 {
-		t.Fatalf("expected at least 2 activity entries, got %d", len(items))
+	if len(items) < 1 {
+		t.Fatalf("expected at least 1 activity entry, got %d", len(items))
 	}
 	kinds := map[string]bool{}
 	var firstID string
@@ -84,8 +81,8 @@ func TestV018ActivityBadgesAndReview(t *testing.T) {
 			firstID = m["id"].(string)
 		}
 	}
-	if !kinds["mail"] || !kinds["call"] {
-		t.Fatalf("expected both mail and call activity kinds, got %v", kinds)
+	if !kinds["mail"] {
+		t.Fatalf("expected mail activity kind, got %v", kinds)
 	}
 	var leaked int
 	e.h.db.QueryRow(`SELECT count(*) FROM activity WHERE summary LIKE '%secret body%'`).Scan(&leaked)
@@ -104,7 +101,7 @@ func TestV018ActivityBadgesAndReview(t *testing.T) {
 
 	// Briefing endpoint works for AI principal
 	br := e.want(200, "GET", "/api/v1/briefing", bTok, "")
-	if br["unread_mail"] == nil || br["unread_calls"] == nil || br["me"] == nil {
+	if br["unread_mail"] == nil || br["me"] == nil || br["unread_calls"] != nil {
 		t.Fatalf("unexpected briefing payload: %v", br)
 	}
 }
@@ -139,9 +136,8 @@ func TestV018AccessCheckAndPermissionStopped(t *testing.T) {
 	}
 
 	// Permission stop returns structured 403 permission_stopped
-	e.grant(a.ID, `[{"permission":"call.create","effect":"allow"}]`)
-	e.want(201, "POST", "/api/admin/stops", e.admin, `{"scope":"permission","target":"call.create","reason":"paused"}`)
-	errOut := e.want(403, "POST", "/api/v1/calls", aTok, `{"target_id":"`+a.ID+`","kind":"task"}`)
+	e.want(201, "POST", "/api/admin/stops", e.admin, `{"scope":"permission","target":"mail.use","reason":"paused"}`)
+	errOut := e.want(403, "POST", "/api/v1/mail", aTok, `{"to":["`+a.ID+`"],"subject":"s","body":"b"}`)
 	if errOut["error"] != "permission_stopped" {
 		t.Fatalf("expected permission_stopped, got %v", errOut["error"])
 	}
@@ -202,73 +198,22 @@ func TestV018OAuthLongStateAllowedAndBounded(t *testing.T) {
 	}
 }
 
-func TestV018BoardRotateAndMailEnrichment(t *testing.T) {
+func TestV018MailEnrichment(t *testing.T) {
 	e := newEnv(t)
 	a := e.principal("worker-ai", "ai")
 	aTok := e.token(a)
 
-	// Get initial board_id via whoami
-	me1 := e.want(200, "GET", "/api/v1/whoami", aTok, "")
-	oldBID, _ := me1["board_id"].(string)
-	if oldBID == "" {
-		t.Fatal("expected initial board_id")
-	}
-
-	// Blind rotate with both mail and call notifications + free-form message
-	rot := e.want(200, "POST", "/api/admin/principals/"+a.ID+"/board/rotate", e.admin,
-		`{"notify_mail":true,"notify_call":true,"message":"運用変更のため更新をお願いします"}`)
-	newBID, _ := rot["board_id"].(string)
-	if newBID == "" || newBID == oldBID {
-		t.Fatalf("expected new distinct board_id, old=%q new=%q", oldBID, newBID)
-	}
-	if rot["mail_id"] == "" || rot["call_id"] == "" {
-		t.Fatalf("expected mail_id and call_id, got %v", rot)
-	}
-
-	// Old board URL is now 404, new board URL is 200
-	e.want(404, "GET", "/board/"+oldBID, "", "")
-	e.want(200, "GET", "/board/"+newBID, "", "")
-
-	// New board_id must NEVER leak into audit or activity summary
-	var leakedAudit, leakedAct int
-	e.h.db.QueryRow(`SELECT count(*) FROM audit WHERE detail LIKE ?`, "%"+newBID+"%").Scan(&leakedAudit)
-	e.h.db.QueryRow(`SELECT count(*) FROM activity WHERE summary LIKE ?`, "%"+newBID+"%").Scan(&leakedAct)
-	if leakedAudit != 0 || leakedAct != 0 {
-		t.Fatalf("board_id leaked: audit=%d activity=%d", leakedAudit, leakedAct)
-	}
+	e.want(201, "POST", "/api/v1/mail", e.admin, `{"to":["`+a.ID+`"],"subject":"hi","body":"hello"}`)
 
 	// Mail list includes human-readable sender_name
 	mails := e.want(200, "GET", "/api/v1/mail", aTok, "")["items"].([]any)
 	if len(mails) == 0 {
-		t.Fatal("expected rotation notification mail")
+		t.Fatal("expected mail")
 	}
 	firstMail := mails[0].(map[string]any)
 	if firstMail["sender_name"] == "" || firstMail["sender_name"] == nil {
 		t.Fatalf("expected sender_name in mail list, got %v", firstMail)
 	}
-
-	// Calls list includes human-readable creator_name and target_name
-	calls := e.want(200, "GET", "/api/v1/calls", aTok, "")["items"].([]any)
-	if len(calls) == 0 {
-		t.Fatal("expected rotation notification call")
-	}
-	firstCall := calls[0].(map[string]any)
-	if firstCall["creator_name"] == "" || firstCall["target_name"] != "worker-ai" {
-		t.Fatalf("expected creator_name/target_name in calls list, got %v", firstCall)
-	}
-
-	// Public board must NOT leak creator_name or target_name
-	pub := e.want(200, "GET", "/board/"+newBID, "", "")["items"].([]any)
-	if len(pub) > 0 {
-		p0 := pub[0].(map[string]any)
-		if p0["creator_name"] != nil || p0["target_name"] != nil {
-			t.Fatalf("public board leaked names: %v", p0)
-		}
-	}
-
-	// Device principal cannot rotate board_id
-	dev := e.principal("my-pc", "device")
-	e.want(400, "POST", "/api/admin/principals/"+dev.ID+"/board/rotate", e.admin, `{}`)
 }
 
 func TestV018MailCCBCCAndNotifyControl(t *testing.T) {
@@ -278,14 +223,14 @@ func TestV018MailCCBCCAndNotifyControl(t *testing.T) {
 	claude := e.principal("Claude", "ai")
 	otherBcc := e.principal("OtherBCC", "ai")
 	sTok, mTok, cTok := e.token(sender), e.token(muse), e.token(claude)
-	e.grant(sender.ID, `[{"permission":"call.create","effect":"allow"}]`)
 
-	// Send mail-and-call with To=owner, CC=Muse (no notify), BCC=Claude & OtherBCC (no notify)
-	res := e.want(201, "POST", "/api/v1/mail-and-call", sTok,
+	// Send mail with To=owner, CC=Muse (no notify), BCC=Claude & OtherBCC (no notify)
+	res := e.want(201, "POST", "/api/v1/mail", sTok,
 		`{"to":["owner"],"cc":["`+muse.ID+`"],"bcc":["`+claude.ID+`","`+otherBcc.ID+`"],"subject":"こんにちは","body":"こんにちは！","notify_to":true,"notify_cc":false,"notify_bcc":false}`)
-	calls := res["calls"].([]any)
-	if len(calls) != 1 {
-		t.Fatalf("expected call only for owner (to), got %d calls: %v", len(calls), calls)
+	notif := res["notification"].(map[string]any)
+	notified := notif["notified_ids"].([]any)
+	if len(notified) != 1 {
+		t.Fatalf("expected notification only for owner (to), got %v", notified)
 	}
 
 	// CC recipient (Muse) sees to & cc, does NOT see bcc
@@ -324,11 +269,11 @@ func TestV018MailCCBCCAndNotifyControl(t *testing.T) {
 		t.Fatalf("expected 2 bcc entries for admin, got %v", am["bcc"])
 	}
 
-	// Enabling notify_cc creates call for CC too (while notify_bcc=false skips BCC)
-	res2 := e.want(201, "POST", "/api/v1/mail-and-call", sTok,
+	// Enabling notify_cc notifies CC too (while notify_bcc=false skips BCC)
+	res2 := e.want(201, "POST", "/api/v1/mail", sTok,
 		`{"to":["owner"],"cc":["`+muse.ID+`"],"bcc":["`+claude.ID+`"],"subject":"CCにも通知","body":"test","notify_to":true,"notify_cc":true,"notify_bcc":false}`)
-	if len(res2["calls"].([]any)) != 2 {
-		t.Fatalf("expected 2 calls (to+cc), got %v", res2["calls"])
+	if len(res2["notification"].(map[string]any)["notified_ids"].([]any)) != 2 {
+		t.Fatalf("expected 2 notified ids (to+cc), got %v", res2["notification"])
 	}
 }
 

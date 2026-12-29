@@ -8,7 +8,7 @@ import (
 // allPermissions は Hub が扱う権限の全部 (internal/hub/authz.go の permissions と同じ順)。
 var allPermissions = []string{
 	"device.view", "screen.view", "input.control", "file.read", "file.write", "file.delete",
-	"cmd.run", "cmd.admin", "call.create", "mail.use", "ai.invoke",
+	"cmd.run", "cmd.admin", "mail.use", "ai.invoke",
 }
 
 // permissionDesc は権限の短い説明 (TUIとヘルプ用)。
@@ -21,7 +21,6 @@ var permissionDesc = map[string]string{
 	"file.delete":   "ファイルを消す",
 	"cmd.run":       "コマンドを実行する",
 	"cmd.admin":     "管理者コマンド (AIでは実行時に承認必須)",
-	"call.create":   "呼び出しを行う",
 	"mail.use":      "Hub のメール機能を使う",
 	"ai.invoke":     "外部AI (Gemini) を呼ぶ",
 }
@@ -39,7 +38,7 @@ var presets = []preset{
 	{"files", "ファイルの読み書き・削除", []string{"file.read", "file.write", "file.delete"}},
 	{"mail", "Hub のメール機能", []string{"mail.use"}},
 	{"none", "権限をすべて外す", []string{}},
-	{"all", "すべての権限 (11種類)", allPermissions},
+	{"all", "すべての権限 (10種類)", allPermissions},
 }
 
 func presetByName(name string) (preset, bool) {

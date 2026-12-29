@@ -188,26 +188,6 @@ func boardThreadLines(it map[string]any) (id, title, creator, state, updated str
 	return
 }
 
-func resolveNotifyList(s *state, csv string) ([]string, error) {
-	raw := splitCSV(csv)
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	all, err := s.listPrincipals()
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	for _, r := range raw {
-		p, err := resolvePrincipal(all, r)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, p.ID)
-	}
-	return out, nil
-}
-
 func cliBoard(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) == 0 {
@@ -306,7 +286,7 @@ func cliBoard(s *state, args []string) error {
 			return err
 		}
 		if len(pos) < 1 {
-			return errors.New("使い方: hubctl board new \"タイトル\" --body \"本文\" [--notify 名前,名前] [--urgency normal] [--json]")
+			return errors.New("使い方: hubctl board new \"タイトル\" --body \"本文\" [--json]")
 		}
 		title := strings.Join(pos, " ")
 		body := vals["body"]
@@ -321,18 +301,6 @@ func cliBoard(s *state, args []string) error {
 			return errors.New("本文がありません。--body \"本文\" か --body-file <ファイル> を指定してください。")
 		}
 		payload := map[string]any{"title": title, "body": body}
-		if v := strings.TrimSpace(vals["urgency"]); v != "" {
-			payload["urgency"] = v
-		} else {
-			payload["urgency"] = "normal"
-		}
-		if n := vals["notify"]; n != "" {
-			ids, err := resolveNotifyList(s, n)
-			if err != nil {
-				return err
-			}
-			payload["notify_targets"] = ids
-		}
 		b, _, err := s.api("POST", "/api/v1/board/threads", payload)
 		if err != nil {
 			return boardError(err)
@@ -351,7 +319,7 @@ func cliBoard(s *state, args []string) error {
 			return err
 		}
 		if len(pos) < 1 {
-			return errors.New("使い方: hubctl board post <スレッドID> [--body \"本文\" | 本文...] [--reply-to 投稿ID] [--notify 名前] [--urgency normal] [--json]")
+			return errors.New("使い方: hubctl board post <スレッドID> [--body \"本文\" | 本文...] [--reply-to 投稿ID] [--json]")
 		}
 		tid := strings.TrimSpace(pos[0])
 		body := vals["body"]
@@ -371,16 +339,6 @@ func cliBoard(s *state, args []string) error {
 		payload := map[string]any{"body": body}
 		if v := vals["reply-to"]; v != "" {
 			payload["reply_to"] = v
-		}
-		if v := vals["urgency"]; v != "" {
-			payload["urgency"] = v
-		}
-		if n := vals["notify"]; n != "" {
-			ids, err := resolveNotifyList(s, n)
-			if err != nil {
-				return err
-			}
-			payload["notify_targets"] = ids
 		}
 		b, _, err := s.api("POST", "/api/v1/board/threads/"+url.PathEscape(tid)+"/posts", payload)
 		if err != nil {
@@ -478,46 +436,8 @@ func cliBoard(s *state, args []string) error {
 		}
 		return nil
 
-	case "rotate":
-		if len(args) < 2 {
-			return errors.New("使い方: hubctl board rotate <AIのID|名前> [--mail] [--call] [--msg \"...\"] [--json]")
-		}
-		targetQuery := args[1]
-		fs := flag.NewFlagSet("board rotate", flag.ContinueOnError)
-		notifyMail := fs.Bool("mail", false, "新しい board_id をメールで通知")
-		notifyCall := fs.Bool("call", false, "新しい board_id を通話で通知")
-		msg := fs.String("msg", "", "通知メッセージ")
-		if err := fs.Parse(args[2:]); err != nil {
-			return err
-		}
-		principals, err := s.listPrincipals()
-		if err != nil {
-			return err
-		}
-		ai, err := resolveAI(principals, targetQuery)
-		if err != nil {
-			return err
-		}
-		body := map[string]any{
-			"notify_mail": *notifyMail,
-			"notify_call": *notifyCall,
-			"message":     *msg,
-		}
-		b, _, err := s.api("POST", "/api/admin/principals/"+url.PathEscape(ai.ID)+"/board/rotate", body)
-		if err != nil {
-			return err
-		}
-		if wantJSON {
-			return printRawJSON(b)
-		}
-		var out struct {
-			BoardID string `json:"board_id"`
-		}
-		_ = json.Unmarshal(b, &out)
-		fmt.Printf("%s の board_id を再発行しました:\n  %s\n", principalLabel(ai), orDash(out.BoardID))
-		return nil
 	}
-	return errors.New("使い方: hubctl board <threads|thread|new|post|pin|lock|delete|rotate> ...\n  一覧: hubctl board threads")
+	return errors.New("使い方: hubctl board <threads|thread|new|post|pin|lock|delete> ...\n  一覧: hubctl board threads")
 }
 
 func boardError(err error) error {
@@ -867,11 +787,11 @@ func cliMail(s *state, args []string) error {
 		}
 		return nil
 	}
-	return errors.New("使い方: hubctl mail <list|get|send> ...\n  一覧: hubctl mail list [--box inbox|sent|others|all|unread] [--unread] [--q 語]\n  詳細: hubctl mail get <ID>\n  送信: hubctl mail send --to 宛先,宛先 --subject 件名 --body 本文 [--cc] [--bcc] [--call]")
+	return errors.New("使い方: hubctl mail <list|get|send> ...\n  一覧: hubctl mail list [--box inbox|sent|others|all|unread] [--unread] [--q 語]\n  詳細: hubctl mail get <ID>\n  送信: hubctl mail send --to 宛先,宛先 --subject 件名 --body 本文 [--cc] [--bcc]")
 }
 
 func cliMailSend(s *state, args []string, wantJSON bool) error {
-	pos, vals, set, err := splitFlags(args, "notify-cc", "notify-bcc", "call")
+	pos, vals, set, err := splitFlags(args, "notify-cc", "notify-bcc")
 	if err != nil {
 		return err
 	}
@@ -902,12 +822,11 @@ func cliMailSend(s *state, args []string, wantJSON bool) error {
 		return err
 	}
 	payload := map[string]any{
-		"to":          toIDs,
-		"subject":     vals["subject"],
-		"body":        vals["body"],
-		"create_call": set["call"],
-		"notify_cc":   set["notify-cc"],
-		"notify_bcc":  set["notify-bcc"],
+		"to":         toIDs,
+		"subject":    vals["subject"],
+		"body":       vals["body"],
+		"notify_cc":  set["notify-cc"],
+		"notify_bcc": set["notify-bcc"],
 	}
 	if v := vals["cc"]; v != "" {
 		ids, err := resolveList(v)

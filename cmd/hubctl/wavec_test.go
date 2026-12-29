@@ -24,9 +24,6 @@ func TestParseRouteWaveCCommands(t *testing.T) {
 		{[]string{"service", "restart"}, "service", []string{"restart"}},
 		{[]string{"logs", "--kind", "command"}, "logs", []string{"--kind", "command"}},
 		{[]string{"log", "audit:1"}, "log", []string{"audit:1"}},
-		{[]string{"calls"}, "calls", nil},
-		{[]string{"call", "create", "ai1"}, "call", []string{"create", "ai1"}},
-		{[]string{"call", "c1", "claim"}, "call", []string{"c1", "claim"}},
 		{[]string{"files"}, "files", nil},
 		{[]string{"files", "stats"}, "files", []string{"stats"}},
 		{[]string{"files", "get", "f1"}, "files", []string{"get", "f1"}},
@@ -162,13 +159,6 @@ func TestCLIWaveCIntegration(t *testing.T) {
 	}
 
 	// メール: 送信 → list(sent) → get
-	ps, _ := s.listPrincipals()
-	ownerID := ""
-	for _, p := range ps {
-		if p.Kind == "admin" {
-			ownerID = p.ID
-		}
-	}
 	if err := cliMailSend(s, []string{"--to", "wavec-ai", "--subject", "wavec-subject", "--body", "hello body"}, false); err != nil {
 		t.Fatalf("cliMailSend: %v", err)
 	}
@@ -187,30 +177,6 @@ func TestCLIWaveCIntegration(t *testing.T) {
 	}
 	if err := cliMail(s, []string{"get", mailOut.Items[0].ID}); err != nil {
 		t.Fatalf("cliMail get: %v", err)
-	}
-
-	// 呼び出し: 作成 (要 call.create) → 一覧 → 取消
-	if grs, etag, err := s.listGrants(ownerID); err == nil {
-		grs = append(grs, Grant{Permission: "call.create", Effect: "allow"})
-		if _, _, err := s.putGrants(ownerID, etag, grs); err != nil {
-			t.Fatalf("grant call.create: %v", err)
-		}
-	}
-	if err := cliCall(s, []string{"create", "wavec-ai", "--kind", "task", "--detail-ref", "wavec"}); err != nil {
-		t.Fatalf("cliCall create: %v", err)
-	}
-	if err := cliCalls(s, nil); err != nil {
-		t.Fatalf("cliCalls: %v", err)
-	}
-	calls, _, _ := s.adminCalls("?limit=10")
-	if len(calls) != 1 {
-		t.Fatalf("calls = %v", calls)
-	}
-	if err := cliCall(s, []string{strField(calls[0], "id"), "cancel"}); err != nil {
-		t.Fatalf("cliCall cancel: %v", err)
-	}
-	if err := cliCall(s, []string{"nope", "claim"}); err == nil || !strings.Contains(err.Error(), "見つかりません") {
-		t.Errorf("call 不在 = %v", err)
 	}
 
 	// 掲示板: new → threads → thread → post → pin → lock → delete
@@ -254,7 +220,7 @@ func TestCLIWaveCIntegration(t *testing.T) {
 	if err := cliGuides(s, nil); err != nil {
 		t.Fatalf("cliGuides: %v", err)
 	}
-	if err := cliGuide(s, []string{"call_rules"}); err != nil {
+	if err := cliGuide(s, []string{"mail"}); err != nil {
 		t.Fatalf("cliGuide: %v", err)
 	}
 	if err := cliGuide(s, []string{"proposals"}); err != nil {
@@ -353,11 +319,11 @@ func TestCLIServiceRestart(t *testing.T) {
 	}
 }
 
-// ---- Issue #40: TUI 14 タブ ----
+// ---- Issue #40: TUI タブ ----
 
-func TestTUIWaveCFourteenTabs(t *testing.T) {
-	want := []string{"概要", "PC", "操作", "AI", "メール", "呼び出し", "掲示板", "共有ファイル", "権限", "承認待ち", "緊急停止", "監査ログ", "ブリーフィング・ガイド", "設定・端末・セッション"}
-	if int(numScreens) != 14 || len(want) != 14 {
+func TestTUIWaveCThirteenTabs(t *testing.T) {
+	want := []string{"概要", "PC", "操作", "AI", "メール", "掲示板", "共有ファイル", "権限", "承認待ち", "緊急停止", "監査ログ", "ブリーフィング・ガイド", "設定・端末・セッション"}
+	if int(numScreens) != 13 || len(want) != 13 {
 		t.Fatalf("numScreens = %d", numScreens)
 	}
 	for i, w := range want {
@@ -366,11 +332,11 @@ func TestTUIWaveCFourteenTabs(t *testing.T) {
 		}
 	}
 	m := newTestModel()
-	// Tab で 14 画面を一巡して戻る
-	for i := 1; i <= 14; i++ {
+	// Tab で 13 画面を一巡して戻る
+	for i := 1; i <= 13; i++ {
 		press(m, "tab")
-		if m.scr != screenID(i%14) {
-			t.Fatalf("Tab %d 回目の画面 = %v, want %v", i, m.scr, screenID(i%14))
+		if m.scr != screenID(i%13) {
+			t.Fatalf("Tab %d 回目の画面 = %v, want %v", i, m.scr, screenID(i%13))
 		}
 		m.loading = false
 	}
@@ -451,24 +417,6 @@ func TestTUIWaveCNewTabKeysAndViews(t *testing.T) {
 		t.Errorf("mailDetailLines = %v", lines)
 	}
 
-	// 呼び出し: 表示・Enter・x 確認
-	m.scr = scrCalls
-	m.calls = []map[string]any{{"id": "call-1", "state": "pending", "urgency": "high", "kind": "task", "creator_name": "owner", "target_name": "ai", "detail_ref": "wavec"}}
-	m.clampCursors()
-	if v := m.View(); !strings.Contains(v, "call-1") || !strings.Contains(v, "高") && !strings.Contains(v, "high") {
-		t.Errorf("呼び出し画面: %s", v)
-	}
-	press(m, "enter")
-	if m.detail == nil || !strings.Contains(strings.Join(m.detail.lines, "\n"), "call-1") {
-		t.Fatalf("呼び出し詳細: %+v", m.detail)
-	}
-	press(m, "esc")
-	press(m, "x")
-	if m.confirm == nil || m.confirm.action != "call.cancel" || m.confirm.id != "call-1" {
-		t.Errorf("x で取消確認が出ない: %+v", m.confirm)
-	}
-	m.confirm = nil
-
 	// 掲示板: 表示・Enter コマンド
 	m.scr = scrBoard
 	m.threads = []map[string]any{{"id": "th-1", "title": "スレッド題", "pinned": true, "locked": false, "post_count": float64(2), "creator_name": "owner", "updated_at": "2026-12-29T01:00:00Z"}}
@@ -497,11 +445,11 @@ func TestTUIWaveCNewTabKeysAndViews(t *testing.T) {
 
 	// ガイド・ブリーフィング
 	m.scr = scrGuides
-	m.briefing = map[string]any{"unread_mail": float64(2), "unread_calls": float64(1), "unread_threads": float64(3), "active_stops": []any{}, "devices": []any{map[string]any{}}, "hub_version": "0.2.2"}
-	m.guides = []map[string]any{{"id": "call_rules", "title": "呼び出しルール", "summary": "まとめ"}}
+	m.briefing = map[string]any{"unread_mail": float64(2), "unread_threads": float64(3), "active_stops": []any{}, "devices": []any{map[string]any{}}, "hub_version": "0.2.2"}
+	m.guides = []map[string]any{{"id": "usage_guide", "title": "使い分けガイド", "summary": "まとめ"}}
 	m.pendingProposals = 1
 	m.clampCursors()
-	if v := m.View(); !strings.Contains(v, "ブリーフィング") || !strings.Contains(v, "呼び出しルール") || !strings.Contains(v, "変更提案 1 件") {
+	if v := m.View(); !strings.Contains(v, "ブリーフィング") || !strings.Contains(v, "使い分けガイド") || !strings.Contains(v, "変更提案 1 件") {
 		t.Errorf("ガイド画面: %s", v)
 	}
 	if cmd := press(m, "enter"); cmd == nil {

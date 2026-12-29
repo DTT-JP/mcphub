@@ -56,7 +56,7 @@ func TestGetSettingsIncludesMeta(t *testing.T) {
 	if dep, ok := boot["deprecated"].(bool); !ok || !dep {
 		t.Errorf("bootstrap_code_sec.deprecated = %v, want true", boot["deprecated"])
 	}
-	if _, hasDep := out["call_lease_sec"].(map[string]any)["deprecated"]; hasDep {
+	if _, hasDep := out["challenge_sec"].(map[string]any)["deprecated"]; hasDep {
 		t.Error("非推奨でないキーに deprecated が出ている")
 	}
 }

@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 )
 
-var activityKinds = []string{"mail", "call", "board", "file", "cmd", "input", "approval", "stop"}
+var activityKinds = []string{"mail", "board", "file", "cmd", "input", "approval", "stop"}
 
 func (h *Hub) principalKind(id string) string {
 	return h.principalKindQ(h.db, id)
@@ -57,7 +57,7 @@ func (h *Hub) recordActivityTx(tx *sql.Tx, kind, actorID, targetID, summary, ref
 	reason := flagReason
 	if !flagged {
 		switch {
-		case aiToAI && (kind == "mail" || kind == "call" || kind == "file"):
+		case aiToAI && (kind == "mail" || kind == "file"):
 			flagged = true
 			if reason == "" {
 				reason = "ai_to_ai_" + kind
@@ -139,7 +139,7 @@ func (h *Hub) recordActivity(kind, actorID, targetID, summary, refType, refID st
 	reason := flagReason
 	if !flagged {
 		switch {
-		case aiToAI && (kind == "mail" || kind == "call" || kind == "file"):
+		case aiToAI && (kind == "mail" || kind == "file"):
 			flagged = true
 			if reason == "" {
 				reason = "ai_to_ai_" + kind
@@ -444,12 +444,11 @@ func (h *Hub) adminReviewActivity(r *http.Request, s *session) (int, any, *apiEr
 // badgeCounts は /api/admin/badges と SSE event: badges で共通の件数スナップショット。
 func (h *Hub) badgeCounts(adminID string) map[string]any {
 	now := h.now().Unix()
-	var pendingApprovals, pendingPairings, pendingOAuth, unreadCalls, flaggedActivity, activeStops, unreadMailOwner int64
+	var pendingApprovals, pendingPairings, pendingOAuth, flaggedActivity, activeStops, unreadMailOwner int64
 	_ = h.db.QueryRow(`SELECT count(*) FROM approvals WHERE state='pending' AND (expires_at IS NULL OR expires_at>?)`, now).Scan(&pendingApprovals)
 	_ = h.db.QueryRow(`SELECT count(*) FROM codes WHERE type='pairing' AND used_at IS NULL AND expires_at>?`, now).Scan(&pendingPairings)
 	_ = h.db.QueryRow(`SELECT count(*) FROM codes WHERE type='oauth_request' AND used_at IS NULL AND expires_at>?`, now).Scan(&pendingOAuth)
 	if adminID != "" {
-		_ = h.db.QueryRow(`SELECT count(*) FROM calls WHERE target_id=? AND state='pending'`, adminID).Scan(&unreadCalls)
 		_ = h.db.QueryRow(`SELECT count(*) FROM mail_recipients WHERE principal_id=? AND read_at IS NULL`, adminID).Scan(&unreadMailOwner)
 	}
 	_ = h.db.QueryRow(`SELECT count(*) FROM activity WHERE flagged=1 AND reviewed=0`).Scan(&flaggedActivity)
@@ -462,7 +461,6 @@ func (h *Hub) badgeCounts(adminID string) map[string]any {
 		"pending_approvals": pendingApprovals,
 		"pending_pairings":  pendingPairings,
 		"pending_oauth":     pendingOAuth,
-		"unread_calls":      unreadCalls,
 		"unread_threads":    unreadThreads,
 		"unread_mail_owner": unreadMailOwner,
 		"flagged_activity":  flaggedActivity,
@@ -471,7 +469,6 @@ func (h *Hub) badgeCounts(adminID string) map[string]any {
 }
 
 func (h *Hub) adminBadges(_ *http.Request, s *session) (int, any, *apiError) {
-	_ = h.sweep()
 	h.sweepApprovals()
 	h.audit(s.ID, "admin.badges", "", true, "")
 	return 200, h.badgeCounts(s.ID), nil

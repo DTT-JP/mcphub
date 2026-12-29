@@ -17,6 +17,14 @@ import (
 
 const mcpModern = "2026-07-28"
 
+// #70: リスト結果のキャッシュヒント (ttlMs)。固定・低頻度更新の一覧だけ正の TTL を返し、
+// 動的な個別データやアクション結果には付けない（キャッシュしない）。
+const (
+	ttlFixedListMs     = int64(3600000) // tools/list, resources/templates/list, server/discover (1時間・固定)
+	ttlPromptsListMs   = int64(300000)  // prompts/list (5分・guides 変更時は list_changed 通知)
+	ttlResourcesListMs = int64(5000)    // resources/list (5秒・呼び出し元ごとに動的)
+)
+
 var mcpLegacy = []string{"2025-11-25", "2025-06-18", "2025-03-26"}
 
 type tool struct {
@@ -36,19 +44,15 @@ var tools = []tool{
 	{"briefing", "自分・未読・端末(OS/能力/札)・停止・権限を一括取得", "GET", "/api/v1/briefing", ""},
 	{"check_access", "実行前の権限・承認要否・停止を判定", "POST", "/api/v1/access/check", "permission:s! device_id:s path:s"},
 	{"directory_list", "メンバー一覧(owner/ai/device)", "GET", "/api/v1/directory", ""},
-	// メール (sendに通知制御・create_callを統合、urgencyに1本化)
+	// メール (通知制御・urgency)
 	{"mail_list", "メール一覧", "GET", "/api/v1/mail", "order:s limit:i before:s after:s q:s since:s until:s box:s thread_id:s unread_only:b"},
 	{"mail_get", "メール1件取得(自動既読・既読確認)", "GET", "/api/v1/mail/{id}", "id:s!"},
-	{"mail_send", "メール送信・返信(To/CC/BCC/添付/refs/create_call)", "POST", "/api/v1/mail", "to:a cc:a bcc:a subject:s body:s attachment_ids:a refs:ao reply_to:s thread_id:s urgency:s status_tag:s notify_to:b notify_cc:b notify_bcc:b create_call:b not_before:s expires_at:s detail_ref:s"},
-	// 呼び出し (ベル)
-	{"calls_list", "自分宛の呼び出し一覧", "GET", "/api/v1/calls", "order:s limit:i before:s after:s q:s since:s until:s status:s unread_only:b"},
-	{"call_create", "呼び出しを作成", "POST", "/api/v1/calls", "target_id:s! kind:s! urgency:s not_before:s expires_at:s detail_ref:s"},
-	{"call_action", "呼び出し状態変更", "POST", "/api/v1/calls/{id}/{action}", "id:s! action:s! claim_id:s not_before:s result_ref:s"},
+	{"mail_send", "メール送信・返信(To/CC/BCC/添付/refs)", "POST", "/api/v1/mail", "to:a cc:a bcc:a subject:s body:s attachment_ids:a refs:ao reply_to:s thread_id:s urgency:s status_tag:s notify_to:b notify_cc:b notify_bcc:b"},
 	// 掲示板 (全体共有スレッド)
 	{"board_threads_list", "掲示板スレッド一覧", "GET", "/api/v1/board/threads", "order:s limit:i before:s after:s q:s since:s until:s pinned:b author:s"},
 	{"board_thread_get", "掲示板スレッド詳細と投稿", "GET", "/api/v1/board/threads/{id}", "id:s! after:s"},
-	{"board_thread_create", "掲示板スレッド作成", "POST", "/api/v1/board/threads", "title:s! body:s! notify_targets:a urgency:s"},
-	{"board_post_create", "掲示板スレッドへ返信", "POST", "/api/v1/board/threads/{id}/posts", "id:s! body:s! reply_to:s notify_targets:a urgency:s"},
+	{"board_thread_create", "掲示板スレッド作成", "POST", "/api/v1/board/threads", "title:s! body:s!"},
+	{"board_post_create", "掲示板スレッドへ返信", "POST", "/api/v1/board/threads/{id}/posts", "id:s! body:s! reply_to:s"},
 	// 共有ファイル (版履歴は files_list?include_history=true に統合)
 	{"files_list", "共有ファイル一覧(include_historyで旧版も取得)", "GET", "/api/v1/files", "order:s limit:i before:s after:s q:s since:s until:s include_history:b tag:s owner:s"},
 	{"file_read", "共有ファイル読取", "GET", "/api/v1/files/{id}", "id:s! offset:i length:i"},
@@ -80,20 +84,7 @@ var tools = []tool{
 	{"ai_result", "外部AI依頼の結果取得", "GET", "/api/v1/ai/tasks/{id}", "id:s!"},
 }
 
-func schema(args string) map[string]any {
-	types := map[string]map[string]any{"s": {"type": "string"}, "i": {"type": "integer"}, "b": {"type": "boolean"},
-		"a": {"type": "array", "items": map[string]any{"type": "string"}}, "ao": {"type": "array", "items": map[string]any{"type": "object"}}, "o": {"type": "object"}}
-	props, required := map[string]any{}, []string{}
-	for _, f := range strings.Fields(args) {
-		name, kind, _ := strings.Cut(f, ":")
-		kind, must := strings.CutSuffix(kind, "!")
-		props[name] = types[kind]
-		if must {
-			required = append(required, name)
-		}
-	}
-	return map[string]any{"type": "object", "properties": props, "required": required}
-}
+func schema(t tool) map[string]any { return toolInputSchema(t) }
 
 type recorder struct {
 	head   http.Header
@@ -217,12 +208,13 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 		Image string `json:"image_base64"`
 		Mime  string `json:"mime_type"`
 	}
+	shotImage := t.name == "screenshot" && w.status == 200 && json.Unmarshal(out, &capture) == nil && capture.Image != ""
+	var shotMeta map[string]any
 	switch {
-	case t.name == "screenshot" && w.status == 200 && json.Unmarshal(out, &capture) == nil && capture.Image != "":
-		var meta map[string]any
-		json.Unmarshal(out, &meta)
-		delete(meta, "image_base64")
-		b, _ := json.Marshal(meta)
+	case shotImage:
+		json.Unmarshal(out, &shotMeta)
+		delete(shotMeta, "image_base64")
+		b, _ := json.Marshal(shotMeta)
 		res["content"] = []any{map[string]any{"type": "image", "data": capture.Image, "mimeType": capture.Mime}, textContent(string(b))}
 	case t.name == "file_read" && w.status < 300 && !utf8.Valid(out):
 		res["content"] = []any{textContent("base64:" + base64.StdEncoding.EncodeToString(out))}
@@ -230,6 +222,24 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 		res["content"] = []any{textContent("OK")}
 	default:
 		res["content"] = []any{textContent(string(out))}
+	}
+	// #69: outputSchema を持つツールは structuredContent（JSON オブジェクト）も返す。
+	// 従来の content（テキスト・画像）はそのまま残すので旧クライアントでも動く。
+	if toolOutputSchema(t.name) != nil {
+		var sc map[string]any
+		switch {
+		case shotImage:
+			sc = shotMeta
+		case len(out) > 0:
+			if json.Unmarshal(out, &sc) != nil {
+				sc = nil
+			}
+		case w.status < 300:
+			sc = map[string]any{}
+		}
+		if sc != nil {
+			res["structuredContent"] = sc
+		}
 	}
 	return res
 }
@@ -261,8 +271,18 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 			ID      json.RawMessage
 			Method  string
 			Params  struct {
-				Name          string
-				Arguments     map[string]any
+				Name      string
+				Arguments map[string]any
+				URI       string
+				Ref       struct {
+					Type string `json:"type"`
+					Name string `json:"name"`
+					URI  string `json:"uri"`
+				} `json:"ref"`
+				Argument struct {
+					Name  string `json:"name"`
+					Value string `json:"value"`
+				} `json:"argument"`
 				Version       string          `json:"protocolVersion"`
 				Meta          map[string]any  `json:"_meta"`
 				Notifications json.RawMessage `json:"notifications"`
@@ -293,7 +313,8 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 				name = string(b)
 			}
 			switch {
-			case header != version || r.Header.Get("Mcp-Method") != in.Method || (in.Method == "tools/call" && name != in.Params.Name):
+			case header != version || r.Header.Get("Mcp-Method") != in.Method ||
+				((in.Method == "tools/call" || in.Method == "prompts/get") && name != in.Params.Name):
 				rpcErr(400, -32020, "Header mismatch", nil)
 				return
 			case version != mcpModern:
@@ -302,12 +323,13 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 			}
 		}
 		info := map[string]any{"name": "mcphub", "version": Version}
-		result := func(v map[string]any, cacheable bool) {
+		// resultTTL は modern の応答に ttlMs/cacheScope を付ける。ttlMs<=0 はキャッシュ対象外（ヒントなし）。
+		resultTTL := func(v map[string]any, ttlMs int64, scope string) {
 			if modern {
 				v["resultType"] = "complete"
 				v["_meta"] = map[string]any{"io.modelcontextprotocol/serverInfo": info}
-				if cacheable {
-					v["ttlMs"], v["cacheScope"] = 0, "private"
+				if ttlMs > 0 {
+					v["ttlMs"], v["cacheScope"] = ttlMs, scope
 				}
 			}
 			reply(200, "result", v)
@@ -317,29 +339,70 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 			// 長寿命の SSE ストリーム。ここで応答を返しきる(JSON では返さない)
 			h.serveSubscription(w, r, s, in.ID, in.Params.Notifications)
 		case modern && in.Method == "server/discover":
-			result(map[string]any{"supportedVersions": []string{mcpModern}, "capabilities": map[string]any{
-				"tools": map[string]any{}, "resources": map[string]any{"subscribe": true}}}, true)
+			resultTTL(map[string]any{"supportedVersions": []string{mcpModern}, "capabilities": map[string]any{
+				"tools": map[string]any{}, "resources": map[string]any{"subscribe": true},
+				"prompts": map[string]any{"listChanged": true}}}, ttlFixedListMs, "public")
 		case !modern && in.Method == "initialize":
 			v := in.Params.Version
 			if !slices.Contains(mcpLegacy, v) {
 				v = mcpLegacy[0]
 			}
-			result(map[string]any{"protocolVersion": v, "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": info}, false)
+			resultTTL(map[string]any{"protocolVersion": v, "capabilities": map[string]any{
+				"tools": map[string]any{}, "prompts": map[string]any{"listChanged": true}}, "serverInfo": info}, 0, "")
 		case !modern && in.Method == "ping":
-			result(map[string]any{}, false)
+			resultTTL(map[string]any{}, 0, "")
 		case in.Method == "tools/list":
 			list := []any{}
 			for _, t := range tools {
-				list = append(list, map[string]any{"name": t.name, "description": t.description, "inputSchema": schema(t.args)})
+				item := map[string]any{
+					"name": t.name, "title": toolTitle[t.name], "description": t.description,
+					"inputSchema": schema(t), "annotations": toolAnnotations(t.name),
+				}
+				if os := toolOutputSchema(t.name); os != nil {
+					item["outputSchema"] = os
+				}
+				list = append(list, item)
 			}
-			result(map[string]any{"tools": list}, true)
+			resultTTL(map[string]any{"tools": list}, ttlFixedListMs, "public")
 		case in.Method == "tools/call":
 			i := slices.IndexFunc(tools, func(t tool) bool { return t.name == in.Params.Name })
 			if i < 0 {
 				rpcErr(200, -32602, "unknown tool", nil)
 				return
 			}
-			result(h.callTool(r, api, tools[i], in.Params.Arguments), false)
+			resultTTL(h.callTool(r, api, tools[i], in.Params.Arguments), 0, "")
+		case in.Method == "resources/list":
+			resultTTL(h.mcpResourcesList(s), ttlResourcesListMs, "private")
+		case in.Method == "resources/templates/list":
+			resultTTL(h.mcpResourceTemplatesList(), ttlFixedListMs, "public")
+		case in.Method == "resources/read":
+			v, me := h.mcpResourceRead(api, r, s, in.Params.URI)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			resultTTL(v, 0, "")
+		case in.Method == "prompts/list":
+			v, me := h.mcpPromptsList()
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			resultTTL(v, ttlPromptsListMs, "public")
+		case in.Method == "prompts/get":
+			v, me := h.mcpPromptGet(in.Params.Name, in.Params.Arguments)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			resultTTL(v, 0, "")
+		case in.Method == "completion/complete":
+			v, me := h.mcpComplete(s, in.Params.Ref.Type, in.Params.Ref.Name, in.Params.Ref.URI, in.Params.Argument.Name, in.Params.Argument.Value)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			resultTTL(v, 0, "")
 		default:
 			status := 200
 			if modern {

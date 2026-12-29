@@ -66,7 +66,7 @@ func TestProofLogsRejectReason(t *testing.T) {
 	wantReason("client_sig_invalid", code, out)
 
 	// 3. 本人鍵の署名が違う (変更には本人鍵の署名が要る) → user_sig_invalid
-	setPath, setBody := "/api/admin/settings", `{"call_lease_sec":60}`
+	setPath, setBody := "/api/admin/settings", `{"challenge_sec":70}`
 	code, out = e.send("PUT", setPath, e.admin, setBody, sign(e.challenge(), "PUT", setPath, setBody, keys{client: k.client, user: wrong.user})...)
 	wantReason("user_sig_invalid", code, out)
 

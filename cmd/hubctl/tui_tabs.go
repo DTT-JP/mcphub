@@ -1,4 +1,4 @@
-// v0.2.2 #40: hubctl TUI の 14 タブ化で追加した画面 (操作 / メール / 呼び出し / 掲示板 /
+// v0.2.2 #40: hubctl TUI の追加画面 (操作 / メール / 掲示板 /
 // 共有ファイル / ブリーフィング・ガイド / 設定・端末・セッション) の読み込み・キー操作・表示。
 package main
 
@@ -52,7 +52,6 @@ type mailData struct {
 	box  string
 	rows []mailRow
 }
-type callsData struct{ rows []map[string]any }
 type boardData struct{ rows []map[string]any }
 type filesData struct {
 	rows  []map[string]any
@@ -155,12 +154,6 @@ func loadTabData(st *state, scr screenID, mailBox string, settingsView int) (any
 			mailBox = "inbox"
 		}
 		return mailData{box: mailBox, rows: rows}, nil
-	case scrCalls:
-		items, _, err := st.adminCalls("?limit=100")
-		if err != nil {
-			return nil, err
-		}
-		return callsData{rows: items}, nil
 	case scrBoard:
 		b, _, err := st.api("GET", "/api/v1/board/threads?limit=100", nil)
 		if err != nil {
@@ -248,8 +241,6 @@ func (m *tuiModel) applyTabData(data any) {
 	case mailData:
 		m.mails = d.rows
 		m.mailBox = d.box
-	case callsData:
-		m.calls = d.rows
 	case boardData:
 		m.threads = d.rows
 	case filesData:
@@ -404,37 +395,6 @@ func mailDetailLines(v map[string]any) []string {
 		lines = append(lines, l)
 	}
 	return lines
-}
-
-func (m *tuiModel) keyCalls(k string) (tea.Model, tea.Cmd) {
-	if len(m.calls) == 0 {
-		return m, nil
-	}
-	it := m.calls[m.cursor[scrCalls]]
-	switch k {
-	case "enter":
-		m.detail = &detailState{title: "呼び出し " + strField(it, "id"), lines: callDetailLines(it)}
-	case "x", "delete":
-		id := strField(it, "id")
-		m.confirm = &confirmState{
-			title:   "呼び出しを取消",
-			message: "呼び出し " + id + " (" + orDash(strField(it, "kind")) + ") を取り消しますか？",
-			action:  "call.cancel", id: id, name: id, done: "呼び出しを取消しました: " + id,
-		}
-	}
-	return m, nil
-}
-
-func callDetailLines(it map[string]any) []string {
-	return []string{
-		"ID: " + strField(it, "id"),
-		"状態: " + callStateLabel(strField(it, "state")) + "   緊急度: " + orDash(strField(it, "urgency")),
-		"種類: " + callTypeLabel(strField(it, "kind")),
-		"依頼元: " + orDash(firstNonEmpty(strField(it, "creator_name"), strField(it, "creator_id"))),
-		"宛先: " + orDash(firstNonEmpty(strField(it, "target_name"), strField(it, "target_id"))),
-		"参照: " + orDash(firstNonEmpty(strField(it, "detail_ref_label"), strField(it, "detail_ref"))),
-		"更新: " + fmtTime(strField(it, "updated_at")) + "   期限: " + fmtTime(strField(it, "expires_at")),
-	}
 }
 
 func (m *tuiModel) keyBoard(k string) (tea.Model, tea.Cmd) {
@@ -703,17 +663,6 @@ func (m *tuiModel) mailLines(w, avail int) []string {
 		[]string{"", "ID", "日時", "差出人", "件名"}, rows, m.cursor[scrMail], avail, "このフォルダにメールはありません。")
 }
 
-func (m *tuiModel) callsLines(w, avail int) []string {
-	rows := make([][]string, len(m.calls))
-	for i, it := range m.calls {
-		rows[i] = []string{strField(it, "id"), callStateLabel(strField(it, "state")), orDash(strField(it, "urgency")),
-			truncateWidth(orDash(strField(it, "creator_name")), 12), truncateWidth(orDash(strField(it, "target_name")), 12),
-			callTypeLabel(strField(it, "kind")), truncateWidth(orDash(firstNonEmpty(strField(it, "detail_ref_label"), strField(it, "detail_ref"))), 24)}
-	}
-	return renderList(w, fmt.Sprintf("呼び出し — %d 件", len(m.calls)),
-		[]string{"ID", "状態", "緊急度", "依頼元", "宛先", "種類", "参照"}, rows, m.cursor[scrCalls], avail, "呼び出しはありません。")
-}
-
 func (m *tuiModel) boardLines(w, avail int) []string {
 	rows := make([][]string, len(m.threads))
 	for i, it := range m.threads {
@@ -751,8 +700,8 @@ func (m *tuiModel) guidesLines(w, avail int) []string {
 	if len(m.briefing) > 0 {
 		b := m.briefing
 		head = append(head, styleTitle.Render(" ブリーフィング"))
-		head = append(head, truncateWidth(fmt.Sprintf("  未読メール %v / 呼び出し %v / スレッド %v / 緊急停止 %v / PC %d 台 / 承認待ち %d 件",
-			b["unread_mail"], b["unread_calls"], b["unread_threads"], lenAny(b["active_stops"]), lenAny(b["devices"]), len(m.approvals)), w))
+		head = append(head, truncateWidth(fmt.Sprintf("  未読メール %v / スレッド %v / 緊急停止 %v / PC %d 台 / 承認待ち %d 件",
+			b["unread_mail"], b["unread_threads"], lenAny(b["active_stops"]), lenAny(b["devices"]), len(m.approvals)), w))
 		if v := strField(b, "hub_version"); v != "" {
 			head[len(head)-1] += " / Hub v" + strings.TrimPrefix(v, "v")
 		}
@@ -878,8 +827,6 @@ func screenGuideText(scr screenID) string {
 		return "↑↓/jk 移動  Enter 詳細(コマンド全文)  r 更新  Tab 切替  ? ヘルプ  q 終了"
 	case scrMail:
 		return "↑↓/jk 移動  Enter 本文  b フォルダ切替  u 未読  r 更新  Tab 切替  ? ヘルプ  q 終了"
-	case scrCalls:
-		return "↑↓/jk 移動  Enter 詳細  x 取消  r 更新  Tab 切替  ? ヘルプ  q 終了"
 	case scrBoard:
 		return "↑↓/jk 移動  Enter スレッドを読む  r 更新  Tab 切替  ? ヘルプ  q 終了"
 	case scrFiles:
@@ -905,8 +852,6 @@ func screenHelp(scr screenID) string {
 		return "AI: AI の一覧。n 追加 / t トークン発行 / e 有効⇔無効 / x 抹消。"
 	case scrMail:
 		return "メール: 受信箱・送信済みなどの一覧。\n  b でフォルダ切替（受信箱→送信済み→その他→すべて→未読）、u で未読、Enter で本文を表示。"
-	case scrCalls:
-		return "呼び出し: 公開ボードの呼び出し一覧。Enter で詳細、x で取消。"
 	case scrBoard:
 		return "掲示板: スレッド一覧。Enter でスレッドと投稿を読みます。"
 	case scrFiles:

@@ -13,10 +13,7 @@ func (h *Hub) briefing(_ *http.Request, s *session) (int, any, *apiError) {
 	if !h.Active(s.Principal) {
 		return 0, nil, failEx(403, "principal_stopped", "このアカウントは現在停止または無効です", false, false, "オーナーに連絡して状態を確認してください")
 	}
-	_ = h.sweep()
-
-	var unreadCalls, unreadMail int64
-	_ = h.db.QueryRow(`SELECT count(*) FROM calls WHERE target_id=? AND state='pending'`, s.ID).Scan(&unreadCalls)
+	var unreadMail int64
 	_ = h.db.QueryRow(`SELECT count(*) FROM mail_recipients WHERE principal_id=? AND read_at IS NULL`, s.ID).Scan(&unreadMail)
 
 	allDevices, err := h.principals(`WHERE kind='device'`)
@@ -104,13 +101,11 @@ func (h *Hub) briefing(_ *http.Request, s *session) (int, any, *apiError) {
 
 	return 200, map[string]any{
 		"me": map[string]any{
-			"id":       s.ID,
-			"name":     s.Name,
-			"kind":     s.Kind,
-			"board_id": h.ensureAndGetBoardID(s.ID, s.Kind),
+			"id":   s.ID,
+			"name": s.Name,
+			"kind": s.Kind,
 		},
 		"hub_version":    Version,
-		"unread_calls":   unreadCalls,
 		"unread_mail":    unreadMail,
 		"unread_threads": h.countUnreadBoardThreads(s.ID),
 		"devices":        devices,
@@ -207,24 +202,4 @@ func (h *Hub) checkAccess(r *http.Request, s *session) (int, any, *apiError) {
 			"reason":         "この操作は権限で許可されていません",
 		}, nil
 	}
-}
-
-func (h *Hub) ensureAndGetBoardID(id, kind string) string {
-	if kind == "device" || id == "" {
-		return ""
-	}
-	var bid string
-	_ = h.db.QueryRow(`SELECT coalesce(board_id,'') FROM principals WHERE id=?`, id).Scan(&bid)
-	if bid == "" {
-		cand := randString(24)
-		res, err := h.db.Exec(`UPDATE principals SET board_id=? WHERE id=? AND (board_id IS NULL OR board_id='')`, cand, id)
-		if err == nil {
-			if n, _ := res.RowsAffected(); n > 0 {
-				bid = cand
-			} else {
-				_ = h.db.QueryRow(`SELECT coalesce(board_id,'') FROM principals WHERE id=?`, id).Scan(&bid)
-			}
-		}
-	}
-	return bid
 }

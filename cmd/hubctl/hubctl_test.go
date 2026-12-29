@@ -382,7 +382,7 @@ func TestHelpText(t *testing.T) {
 		"hubctl audit", "hubctl clients", "hubctl client rm",
 		"pc-view", "pc-full", "files", "mail", "none",
 		"device.view", "screen.view", "input.control", "file.read", "file.write", "file.delete",
-		"cmd.run", "cmd.admin", "call.create", "mail.use", "ai.invoke",
+		"cmd.run", "cmd.admin", "mail.use", "ai.invoke",
 		"hubctl register", "hubctl pair", "hubctl upload", "hubctl download", "hubctl push", "hubctl pull",
 		"mcphub recover", "reauth_required", "x/Delete 抹消", "? ヘルプ",
 	} {
@@ -495,15 +495,20 @@ func TestTUIKeyNavigation(t *testing.T) {
 		t.Errorf("Shift+Tab 2回の画面 = %v", m.scr)
 	}
 	m.loading = false
-	// 9 → 権限、8 → 共有ファイル、1 → 概要
+	// 9 → 承認待ち、8 → 権限、7 → 共有ファイル、1 → 概要
 	press(m, "9")
-	if m.scr != scrGrants {
+	if m.scr != scrApprovals {
 		t.Errorf("9 キー後の画面 = %v", m.scr)
 	}
 	m.loading = false
 	press(m, "8")
-	if m.scr != scrFiles {
+	if m.scr != scrGrants {
 		t.Errorf("8 キー後の画面 = %v", m.scr)
+	}
+	m.loading = false
+	press(m, "7")
+	if m.scr != scrFiles {
+		t.Errorf("7 キー後の画面 = %v", m.scr)
 	}
 	m.loading = false
 	press(m, "1")

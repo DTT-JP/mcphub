@@ -38,7 +38,6 @@ AIが別のAIに依頼した場合は、依頼元と実行役の両方に権限�
 | file.delete | 削除(指定がない範囲は file.write に従い、AIは承認必須) | 拒否 | 拒否 |
 | cmd.run | 通常権限で実行 | 拒否 | 拒否 |
 | cmd.admin | 管理者権限で実行 | 拒否 | 拒否(許可しても承認必須) |
-| call.create | 呼び出し作成 | 許可 | 拒否 |
 | mail.use | 自分宛の閲覧、送信 | 許可 | 許可 |
 | ai.invoke | 外部AI呼び出し | 拒否 | 拒否 |
 
@@ -57,8 +56,6 @@ AIが別のAIに依頼した場合は、依頼元と実行役の両方に権限�
 - UAC確認画面とロック画面は操作しない(423 secure_desktop)。SYSTEMサービスでの対応はv1で不採用。将来追加する場合は、被害がOS全体に及ぶため、署名済み更新・API最小化・プロセス分離とセットで検討する。
 
 ## 5. 状態
-呼び出し: pending→claimed(宛先) / claimed→done,failed(claim者) / claimed→pending(延期かlease切れ) / pending,claimed→cancelled(作成者、管理者) / pending,claimed→expired(Hub)。
-公開ボードは seq、呼び出しID、宛先ID、緊急度、状態、時刻のみ。
 ジョブ: awaiting_approval→queued→running→succeeded / failed / cancelled / unknown。unknownは自動再実行しない。
 
 ## 6. 安全対策
