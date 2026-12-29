@@ -1,4 +1,4 @@
-# MCP Hub Agent インストーラー (Windows / 管理者 PowerShell で実行)
+﻿# MCP Hub Agent インストーラー (Windows / 管理者 PowerShell で実行)
 #
 #   .\install.ps1                          … このフォルダの mcphub-agent.exe を Program Files に置いて常駐登録
 #   .\install.ps1 -Dir 'D:\Apps\MCPHub'    … インストール先を変える
@@ -102,12 +102,44 @@ function Test-IsAdministratorUser {
     return $false
 }
 
-# 既存のタスクとプロセスを止める
-if (-not $NoTask) {
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
+# 既存のタスクとプロセスを確実に止める (#66)。
+# タスク停止 → 通常終了 (WM_CLOSE) → taskkill /F /T → 終了確認を繰り返す。
+# 止められないときは例外にする (途中でファイルを壊さないため)。
+function Test-AgentProcessRunning {
+    return $null -ne (Get-Process -Name 'mcphub-agent' -ErrorAction SilentlyContinue)
 }
-Get-Process -Name 'mcphub-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
+
+function Stop-AgentProcess {
+    param([int]$TimeoutSec = 15)
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -ne $task) {
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
+    }
+    if (-not (Test-AgentProcessRunning)) { return }
+    try { & taskkill.exe /IM 'mcphub-agent.exe' 2>$null | Out-Null } catch { }
+    $graceDeadline = (Get-Date).AddSeconds([Math]::Max(2, [int]($TimeoutSec / 3)))
+    while ((Get-Date) -lt $graceDeadline) {
+        if (-not (Test-AgentProcessRunning)) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    for ($i = 0; $i -lt 3; $i++) {
+        if (-not (Test-AgentProcessRunning)) { return }
+        Get-Process -Name 'mcphub-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        try { & taskkill.exe /F /T /IM 'mcphub-agent.exe' 2>$null | Out-Null } catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    $deadline = (Get-Date).AddSeconds([Math]::Max(2, $TimeoutSec))
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Test-AgentProcessRunning)) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    if (Test-AgentProcessRunning) {
+        throw '常駐している mcphub-agent.exe を停止できませんでした。タスク マネージャーまたは管理者 PowerShell で "taskkill /F /T /IM mcphub-agent.exe" を実行してから、もう一度お試しください。'
+    }
+}
+
+# 既存のタスクとプロセスを止める
+Stop-AgentProcess
 
 New-Item -ItemType Directory -Force $Dir | Out-Null
 

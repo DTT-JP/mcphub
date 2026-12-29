@@ -64,6 +64,13 @@ WizardStyle=modern
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UsePreviousTasks=yes
+; 稼働中の mcphub-agent.exe は Inno Setup 既定の Restart Manager に任せない。
+; トレイ常駐のエージェントは昔 WM_CLOSE で終了しなかったり、状態ウィンドウが隠れるだけだったため、
+; 「使用中」ダイアログやコピー失敗（壊れたインストール）になっていた (#65)。
+; 代わりに PrepareToInstall で タスク停止 → taskkill /F /T → 終了確認 を行い、
+; 止められないときはファイルを一切触らずに中止する。
+CloseApplications=no
+RestartApplications=no
 
 [Languages]
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
@@ -84,7 +91,7 @@ Source: "update.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\MCP Hub Agent"; Filename: "{app}\{#MyAppExeName}"; Comment: "MCP Hub Agent"
-Name: "{group}\MCP Hub Agent を更新"; Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -Command ""Start-Process -FilePath powershell.exe -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{app}\update.ps1'"""; WorkingDir: "{app}"; Comment: "MCP Hub Agent を最新リリースに更新します"
+Name: "{group}\MCP Hub Agent を更新"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\update.ps1"""; WorkingDir: "{app}"; Comment: "MCP Hub Agent を最新リリースに更新します"
 Name: "{group}\MCP Hub Agent をアンインストール"; Filename: "{uninstallexe}"
 
 [Run]
@@ -285,20 +292,76 @@ begin
             FileExists(AddBackslash(ExpandConstant('{app}')) + 'hubctl.exe');
 end;
 
+{ 常駐プロセス mcphub-agent.exe が動いているか (tasklist + find の終了コードで判定) }
+function AgentProcessRunning: Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\cmd.exe'),
+    '/C tasklist /FI "IMAGENAME eq mcphub-agent.exe" /NH 2>NUL | find /I "mcphub-agent.exe" >NUL',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+{ 常駐タスクと mcphub-agent.exe を確実に止める。
+  1) タスクを終了 (自動再起動を防ぐため先に止める)
+  2) 通常終了 (WM_CLOSE) を試す
+  3) 残っていれば taskkill /F /T で強制終了
+  4) プロセスが消えるまで待って確認する }
+function StopAgentProcess: Boolean;
+var
+  I, J, ResultCode: Integer;
+begin
+  Result := False;
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "MCPHubAgent"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if not AgentProcessRunning then
+  begin
+    Result := True;
+    Exit;
+  end;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM "mcphub-agent.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  for I := 1 to 8 do
+  begin
+    Sleep(250);
+    if not AgentProcessRunning then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+  for J := 1 to 3 do
+  begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM "mcphub-agent.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    for I := 1 to 10 do
+    begin
+      Sleep(500);
+      if not AgentProcessRunning then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+  end;
+  Result := not AgentProcessRunning;
+end;
+
 { [Files] の mcphub-agent.exe を置き換える直前に、常駐タスクとプロセスを止める }
 procedure StopAgent;
-var
-  ErrCode: Integer;
-  Ps: String;
 begin
   if not AlreadyInstalled then
     Exit; { 新規インストールでは止めるものがない }
-  Ps := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
-  if not FileExists(Ps) then
-    Ps := 'powershell.exe';
-  Exec(Ps,
-    '-NoProfile -ExecutionPolicy Bypass -Command "Stop-ScheduledTask -TaskName ''MCPHubAgent'' -ErrorAction SilentlyContinue; Get-Process -Name ''mcphub-agent'' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"',
-    '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+  StopAgentProcess;
+end;
+
+{ ファイルを触る前に、常駐プロセスを止められなければ何も変更せず中止する (#65) }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if not AlreadyInstalled then
+    Exit;
+  if not StopAgentProcess then
+    Result := '常駐している mcphub-agent.exe を停止できませんでした。' + #13#10 +
+              'タスク マネージャーで mcphub-agent.exe を終了するか、タスク スケジューラの「MCPHubAgent」を停止してから、' + #13#10 +
+              'もう一度セットアップを実行してください (インストール済みのファイルは変更していません)。';
 end;
 
 function GetHubUrl(Param: String): String;

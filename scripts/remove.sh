@@ -51,14 +51,20 @@ if [[ -n "$self" && "$self" != "bash" && -f "$self" ]]; then
 fi
 
 # 同じ場所に hub.sh があればそれを使う (リポジトリやリリース一式を展開したとき)
+echo "==> MCP Hub 削除スクリプト (remove.sh) を実行します。"
 if [[ -n "$dir" && -f "$dir/hub.sh" ]]; then
+  echo "==> 同じフォルダの hub.sh に処理をまわします (案内と質問は画面に表示されます)。"
   exec bash "$dir/hub.sh" "$MODE" "$@"
 fi
 
 # 無ければリポジトリの hub.sh を取ってきて実行する (実装は hub.sh に集約)
 HUB_URL="https://raw.githubusercontent.com/$REPO/main/scripts/hub.sh"
+echo "==> 共通処理 (hub.sh) を取得しています: $HUB_URL"
 tmp="$(mktemp)"
 cleanup() { rm -f "$tmp"; }
 trap cleanup EXIT
-curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 "$HUB_URL" -o "$tmp"
+if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 "$HUB_URL" -o "$tmp"; then
+  echo "[エラー] 共通処理 (hub.sh) を取得できませんでした。ネットワーク接続を確認してください: $HUB_URL" >&2
+  exit 1
+fi
 bash "$tmp" "$MODE" "$@"

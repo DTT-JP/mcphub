@@ -2,7 +2,8 @@
 # hub.sh（緊急修復・レスキューメニュー／共通関数）と install.sh / update.sh / remove.sh のテスト。
 #   bash scripts/hub_test.sh
 # run_as_service_user などは hub.sh 内から間接的に呼ばれるため、未使用警告を止める。
-# shellcheck disable=SC1091,SC2317,SC2329
+# NON_INTERACTIVE / INTERACTIVE / TTY_FD / TTY_DEV も hub.sh の関数が読む。
+# shellcheck disable=SC1091,SC2317,SC2329,SC2034
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -61,20 +62,35 @@ out=$(menu_run '')
 rc=$?
 check "run_menu は EOF で終了する (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
 
+# メニュー入力待ちの案内とプロンプトが画面に出る (#64)
+out=$(menu_run $'0\n')
+check "run_menu は【入力待ち】の案内を出す" "$(contains "$out" '【入力待ち】' && echo 0 || echo 1)"
+check "run_menu は番号のプロンプトを出す" "$(contains "$out" '番号 [0-9] (q で終了)>' && echo 0 || echo 1)"
+
 # 知らない番号は注意を出してメニューに戻り、次の 1 で状態診断を呼び 0 で終了
-out=$(menu_run $'99\n1\n0\n')
+out=$(menu_run $'99\n1\n\n0\n')
 check "run_menu は 99 で注意を出す" "$(contains "$out" '注意' && echo 0 || echo 1)"
 diag_calls=$(printf '%s\n' "$out" | grep -c 'DIAGNOSE_CALLED')
 check "run_menu は 99 のあと 1 → 状態診断を 1 回呼ぶ ($diag_calls)" "$([[ $diag_calls -eq 1 ]] && echo 0 || echo 1)"
-check "run_menu は状態診断のあと 0 で終了する" "$(contains "$out" '何もせずに終了します' && echo 0 || echo 1)"
+check "run_menu は操作のあと Enter 待機の案内を出す" "$(contains "$out" 'Enter キーを押すとメニューに戻ります' && echo 0 || echo 1)"
+check "run_menu は状態診断のあと Enter → 0 で終了する" "$(contains "$out" '何もせずに終了します' && echo 0 || echo 1)"
+
+# 操作後の Enter 待機で入力が尽きたら、ハングせず終了する
+out=$(menu_run $'1\n')
+rc=$?
+check "run_menu は操作後の Enter 待機で EOF でも終了する (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
+
+diag_eof=$(printf '%s\n' "$out" | grep -c 'DIAGNOSE_CALLED')
+check "run_menu は操作後の Enter 待機で EOF でも操作は 1 回実行 ($diag_eof)" "$([[ $diag_eof -eq 1 ]] && echo 0 || echo 1)"
 
 # メニュー 1〜9 の割り当て (1 状態診断 / 2 再起動 / 3 バイナリ再配置 / 4 権限修復 /
 #   5 設定 / 6 ユニット再生成 / 7 インストール / 8 更新 / 9 アンインストール)
+#   操作のあと Enter 待機が 1 回入るので、番号 → Enter → 0 の順に送る
 for pair in '1:DIAGNOSE_CALLED' '2:RESTART_CALLED' '3:REDEPLOY_CALLED' '4:FIXPERM_CALLED' \
             '5:CONFIGURE_CALLED' '6:REGEN_CALLED' '7:INSTALL_CALLED' '8:UPDATE_CALLED' '9:UNINSTALL_CALLED'; do
   num="${pair%%:*}"
   mark="${pair#*:}"
-  out=$(menu_run "${num}"$'\n0\n')
+  out=$(menu_run "${num}"$'\n\n0\n')
   calls=$(printf '%s\n' "$out" | grep -c "$mark")
   check "run_menu の ${num} は ${mark} を 1 回呼ぶ ($calls)" "$([[ $calls -eq 1 ]] && echo 0 || echo 1)"
 done
@@ -489,6 +505,89 @@ rc=$?
 check "改ざんされたリリースでは do_install は exit 1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
 check "改ざんされたリリースでは install はバイナリを置かない" "$([[ ! -e "$du6/bin/mcphub" ]] && echo 0 || echo 1)"
 rm -rf "$du6" "$sd"
+
+# ---- #63: パイプ stdin (curl | bash) でも stderr が消えない・質問に案内文が出る ----
+# 旧 setup_stdin は `exec 3</dev/tty 2>/dev/null` で stderr をシェル全体で /dev/null に
+# 固定してしまい、プロンプト・案内文・注意が出なくなっていた。
+tty_ask=$(mktemp)
+printf 'https://hub.example.com\n' > "$tty_ask"
+out=$( ( set +e
+  NON_INTERACTIVE=0; INTERACTIVE=1; TTY_FD=0; TTY_DEV="$tty_ask"
+  setup_stdin </dev/null
+  ans=$(ask "テストURL" "https://default.example.com")
+  printf 'ANS=[%s]\n' "$ans" >&2
+  warn "注意テスト"
+) 2>&1 )
+rc=$?
+check "setup_stdin は fd 3 を開いても stderr を消さない" "$([[ $rc -eq 0 ]] && contains "$out" '注意テスト' && echo 0 || echo 1)"
+check "setup_stdin はパイプ stdin でも fd 3 (TTY) から回答を読める" "$(contains "$out" 'ANS=[https://hub.example.com]' && echo 0 || echo 1)"
+check "setup_stdin のあと ask の案内文 (プロンプト) が出る" "$(contains "$out" 'テストURL' && contains "$out" 'Enter だけ押すと既定値' && echo 0 || echo 1)"
+
+# Enter だけ押すと既定値が使われる
+tty_def=$(mktemp)
+printf '\n' > "$tty_def"
+out=$( ( set +e
+  NON_INTERACTIVE=0; INTERACTIVE=1; TTY_FD=0; TTY_DEV="$tty_def"
+  setup_stdin </dev/null
+  ans=$(ask "URL" "https://def.example.com")
+  printf 'DEF=[%s]\n' "$ans" >&2
+) 2>&1 )
+check "ask は Enter だけで [ ] の既定値を返す" "$(contains "$out" 'DEF=[https://def.example.com]' && echo 0 || echo 1)"
+
+# confirm の案内文と [Y/n] / [y/N] の表示
+tty_yes=$(mktemp)
+printf 'y\n' > "$tty_yes"
+out=$( ( set +e
+  NON_INTERACTIVE=0; INTERACTIVE=1; ASSUME_YES=0; TTY_FD=0; TTY_DEV="$tty_yes"
+  setup_stdin </dev/null
+  if confirm "続行テスト" y; then printf 'CONFIRMED=yes\n' >&2; fi
+) 2>&1 )
+check "confirm は案内文と [Y/n] を表示する" "$(contains "$out" '続行テスト' && contains "$out" '[Y/n]' && contains "$out" 'Enter' && echo 0 || echo 1)"
+check "confirm は y で成功する" "$(contains "$out" 'CONFIRMED=yes' && echo 0 || echo 1)"
+
+tty_no=$(mktemp)
+printf '\n' > "$tty_no"
+out=$( ( set +e
+  NON_INTERACTIVE=0; INTERACTIVE=1; ASSUME_YES=0; TTY_FD=0; TTY_DEV="$tty_no"
+  setup_stdin </dev/null
+  if confirm "元に戻せません" n; then printf 'PURGED=yes\n' >&2; else printf 'PURGED=no\n' >&2; fi
+) 2>&1 )
+check "confirm n 既定は Enter だけで中止 (PURGED=no)" "$(contains "$out" 'PURGED=no' && contains "$out" '[y/N]' && echo 0 || echo 1)"
+
+# wait_enter の待機表示と EOF の扱い
+tty_enter=$(mktemp)
+printf '\n' > "$tty_enter"
+out=$( ( set +e
+  NON_INTERACTIVE=0; INTERACTIVE=1; TTY_FD=0; TTY_DEV="$tty_enter"
+  setup_stdin </dev/null
+  if wait_enter "テスト待機表示..."; then printf 'WAITED=yes\n' >&2; fi
+) 2>&1 )
+check "wait_enter は待機表示を出して Enter を待つ" "$(contains "$out" 'テスト待機表示...' && contains "$out" 'WAITED=yes' && echo 0 || echo 1)"
+
+tty_eof=$(mktemp)
+out=$( ( set +e
+  NON_INTERACTIVE=0; INTERACTIVE=1; TTY_FD=0; TTY_DEV="$tty_eof"
+  setup_stdin </dev/null
+  if wait_enter "待機EOF"; then printf 'WAITED=yes\n' >&2; else printf 'WAITED=no\n' >&2; fi
+) 2>&1 )
+check "wait_enter は EOF で 1 を返す (WAITED=no)" "$(contains "$out" 'WAITED=no' && echo 0 || echo 1)"
+rm -f "$tty_ask" "$tty_def" "$tty_yes" "$tty_no" "$tty_enter" "$tty_eof"
+
+# ソースに stderr をシェル全体で固定する exec リダイレクトが残っていない (コメントを除く)
+check "hub.sh に stderr を固定する exec 3<... 2>/dev/null が無い" \
+  "$(grep -v '^[[:space:]]*#' "$HERE/hub.sh" | grep -Eq '\]\][[:space:]]*&&[[:space:]]*exec 3<.*2>/dev/null' && echo 1 || echo 0)"
+
+# ---- ステップごとの案内文 (install / update / remove) ----
+check "hub.sh にインストール手順の案内 ([1/6]〜[6/6]) がある" \
+  "$(contains "$(< "$HERE/hub.sh")" '[1/6]' && contains "$(< "$HERE/hub.sh")" '[6/6]' && echo 0 || echo 1)"
+check "hub.sh に更新確認の案内 (y を入力して Enter) がある" \
+  "$(contains "$(< "$HERE/hub.sh")" '続行するには y を入力して Enter' && echo 0 || echo 1)"
+check "install.sh は開始の案内文を出す" \
+  "$(contains "$(bash "$HERE/install.sh" --help 2>&1)" 'MCP Hub インストールスクリプト' && echo 0 || echo 1)"
+check "update.sh は開始の案内文を出す" \
+  "$(contains "$(bash "$HERE/update.sh" --help 2>&1)" 'MCP Hub 更新スクリプト' && echo 0 || echo 1)"
+check "remove.sh は開始の案内文を出す" \
+  "$(contains "$(bash "$HERE/remove.sh" --help 2>&1)" 'MCP Hub 削除スクリプト' && echo 0 || echo 1)"
 
 if [[ "$FAILS" -ne 0 ]]; then
   echo "FAILED: $FAILS 件" >&2
