@@ -29,6 +29,7 @@
 - devices/{id}/file-pull {file_id, path, if_match?} → 202 {job_id, state, approval_id?}
 - MCP subscriptions/listen {params: {_meta: {io.modelcontextprotocol/protocolVersion: "2026-07-28", ...}, notifications: {toolsListChanged?, resourceSubscriptions?: ["mcphub://mail"|"mcphub://files"|"mcphub://jobs/{id}"]}}} → SSE(text/event-stream)。最初の data は notifications/subscriptions/acknowledged、以後 notifications/resources/updated {uri}。サーバー主導の終了は notifications/cancelled + result {resultType: complete}
 - OAuth /authorize の client_id は登録済み ID のほか、HTTPS の URL(Client ID Metadata Document)も可。`client_id_metadata_document_supported: true` を /.well-known/oauth-authorization-server で告知
+- MCP resources: resources/list は呼び出し元が読める具体リソースだけを返す (`mcphub://mail` mail.use / `mcphub://files` file.read / `mcphub://board` 有効な主体 / 自分の `mcphub://jobs/{id}`)。resources/templates/list は `mcphub://jobs/{id}`・`mcphub://files/{file_id}`・`mcphub://guides/{guide_id}`・`mcphub://devices/{device_id}`・`mcphub://ai/models/{model}`。resources/read は権限外・不存在とも -32002 を返す
 
 ## 一覧の応答
 {items: [...], next_after: 123}

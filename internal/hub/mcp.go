@@ -259,6 +259,7 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 			Params  struct {
 				Name          string
 				Arguments     map[string]any
+				URI           string
 				Version       string          `json:"protocolVersion"`
 				Meta          map[string]any  `json:"_meta"`
 				Notifications json.RawMessage `json:"notifications"`
@@ -336,6 +337,17 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 				return
 			}
 			result(h.callTool(r, api, tools[i], in.Params.Arguments), false)
+		case in.Method == "resources/list":
+			result(h.mcpResourcesList(s), true)
+		case in.Method == "resources/templates/list":
+			result(h.mcpResourceTemplatesList(), true)
+		case in.Method == "resources/read":
+			v, me := h.mcpResourceRead(api, r, s, in.Params.URI)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			result(v, false)
 		default:
 			status := 200
 			if modern {
