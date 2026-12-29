@@ -1,0 +1,890 @@
+// SNP standard-operation engine for sagent (std.node.*, std.shell.exec,
+// std.fs.*, std.desktop.*, std.input.*, std.clipboard.*).
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"mcphub/internal/snp"
+)
+
+type execCmd = exec.Cmd
+
+// snpExecute runs one SNP operation. It returns the result.output object and a
+// typed SNP error on failure.
+func (a *Agent) snpExecute(ctx context.Context, s *snpSession, job snp.Job, em *snpEmitter) (map[string]any, *snp.EngineError) {
+	switch job.Operation {
+	case "std.node.ping":
+		return map[string]any{"time": time.Now().UTC().Format(time.RFC3339)}, nil
+	case "std.node.info":
+		return a.snpNodeInfo(s), nil
+	case "std.shell.exec":
+		return a.snpShellExec(ctx, job.Args, em)
+	case "std.fs.list":
+		return snpFSList(job.Args)
+	case "std.fs.stat":
+		return snpFSStat(job.Args)
+	case "std.fs.read":
+		return a.snpFSRead(ctx, s, job, em)
+	case "std.fs.write":
+		return a.snpFSWrite(ctx, s, job)
+	case "std.fs.mkdir":
+		return snpFSMkdir(job.Args)
+	case "std.fs.move":
+		return snpFSMove(job.Args)
+	case "std.fs.delete":
+		return snpFSDelete(job.Args)
+	case "std.desktop.monitors":
+		return s.desktop.Monitors()
+	case "std.desktop.windows":
+		return s.desktop.Windows()
+	case "std.desktop.screenshot":
+		return a.snpScreenshot(ctx, s, job, em)
+	case "std.desktop.elements":
+		return s.desktop.Elements(argsOf(job.Args))
+	case "std.desktop.window":
+		return s.desktop.Window(argsOf(job.Args))
+	case "std.input.send", "std.input.send_screen":
+		actor := job.Actor
+		overlayReq := actor != nil && actor.Overlay
+		return s.desktop.Input(ctx, argsOf(job.Args), job.Operation == "std.input.send_screen", overlayReq, s.overlayAvailable())
+	case "std.clipboard.get":
+		return s.desktop.ClipboardGet()
+	case "std.clipboard.set":
+		return s.desktop.ClipboardSet(argsOf(job.Args))
+	}
+	return nil, snp.NewError("OPS709", "operation not implemented: "+job.Operation)
+}
+
+func argsOf(m map[string]any) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	return m
+}
+
+func sStr(m map[string]any, k string) string {
+	s, _ := m[k].(string)
+	return s
+}
+
+func sBool(m map[string]any, k string) bool {
+	b, _ := m[k].(bool)
+	return b
+}
+
+func sNum(m map[string]any, k string) (float64, bool) {
+	if f, ok := m[k].(float64); ok {
+		return f, true
+	}
+	if n, ok := m[k].(json.Number); ok {
+		f, err := n.Float64()
+		return f, err == nil
+	}
+	if i, ok := m[k].(int); ok {
+		return float64(i), true
+	}
+	if i, ok := m[k].(int64); ok {
+		return float64(i), true
+	}
+	return 0, false
+}
+
+func (a *Agent) snpNodeInfo(s *snpSession) map[string]any {
+	elevated := snpIsElevated()
+	info := map[string]any{
+		"os": runtime.GOOS, "arch": runtime.GOARCH, "hostname": hostnameOr("node"),
+		"software": snpSoftware, "elevated": elevated,
+		"default_charset":    map[string]string{"windows": "windows-31j", "darwin": "utf-8"}[runtime.GOOS],
+		"supported_charsets": []string{"utf-8", "windows-31j", "shift_jis", "euc-jp", "iso-2022-jp", "utf-16le", "utf-16be", "iso-8859-1", "ascii"},
+		"features":           map[string]bool{"std.input.overlay": s.overlayAvailable()},
+		"limits": map[string]any{
+			"screenshot_max_bytes": 20 << 20, "content_max_bytes": 1 << 30, "chunk_max_bytes": 8 << 20, "frame_max_bytes": 8 << 20,
+		},
+	}
+	return info
+}
+
+// ---- std.shell.exec ----
+
+func (a *Agent) snpShellExec(ctx context.Context, args map[string]any, em *snpEmitter) (map[string]any, *snp.EngineError) {
+	command := sStr(args, "command")
+	if command == "" || len(command) > 32768 {
+		return nil, snp.NewError("TRN101", "command is required (max 32 KiB)")
+	}
+	shell := strings.ToLower(sStr(args, "shell"))
+	if shell == "" {
+		shell = "auto"
+	}
+	argList, hasArgs := args["args"].([]any)
+	if hasArgs && shell != "direct" {
+		return nil, snp.NewError("TRN101", "args[] is only valid with shell=direct")
+	}
+	cwd := sStr(args, "cwd")
+	if len(cwd) > 4096 {
+		return nil, snp.NewError("TRN101", "cwd exceeds 4 KiB")
+	}
+	if cwd != "" {
+		if !filepath.IsAbs(cwd) {
+			return nil, snp.NewError("OPS701", "cwd must be an absolute native path")
+		}
+		if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
+			return nil, snp.NewError("OPS717", "cwd does not exist or is not a directory")
+		}
+	}
+	elevated := sBool(args, "elevated")
+	if elevated && !snpIsElevated() {
+		return nil, snp.NewError("OPS707", "elevation requested but the Node is not elevated")
+	}
+	if !elevated && snpIsElevated() {
+		// De-escalation is not available in this build on POSIX root; fail closed.
+		if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+			return nil, snp.NewError("OPS707", "cannot de-escalate from root")
+		}
+	}
+	var cmd *exec.Cmd
+	switch shell {
+	case "direct":
+		if len(argList) > 0 {
+			sa := make([]string, 0, len(argList))
+			for _, v := range argList {
+				if s, ok := v.(string); ok {
+					sa = append(sa, s)
+				}
+			}
+			cmd = exec.Command(command, sa...)
+			em.add(snp.JobEvent{Type: "log", Message: "shell_used=direct"})
+		} else {
+			cmd = exec.Command(command)
+		}
+	case "auto", "cmd":
+		if runtime.GOOS == "windows" {
+			cmd = exec.Command("cmd", "/C", command)
+			em.add(snp.JobEvent{Type: "log", Message: "shell_used=cmd"})
+		} else {
+			cmd = exec.Command("sh", "-c", command)
+			em.add(snp.JobEvent{Type: "log", Message: "shell_used=sh"})
+		}
+	case "powershell", "pwsh", "sh", "bash":
+		exe := shell
+		if exe == "sh" || exe == "bash" {
+			cmd = exec.Command(exe, "-c", command)
+		} else {
+			cmd = exec.Command(exe, "-NoProfile", "-Command", command)
+		}
+	default:
+		return nil, snp.NewError("OPS718", "unsupported shell: "+shell)
+	}
+	cmd.SysProcAttr = shellSysProcAttr()
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
+	// env: add on top of inherited; null unsets.
+	if envMap, ok := args["env"].(map[string]any); ok {
+		merged := map[string]string{}
+		for _, kv := range os.Environ() {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				merged[k] = v
+			}
+		}
+		for k, v := range envMap {
+			if v == nil {
+				delete(merged, k)
+			} else if s, ok := v.(string); ok {
+				merged[k] = s
+			}
+		}
+		env := make([]string, 0, len(merged))
+		for k, v := range merged {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+	}
+	var stdinData []byte
+	if sb64 := sStr(args, "stdin_base64"); sb64 != "" {
+		if d, err := base64.StdEncoding.DecodeString(sb64); err == nil {
+			stdinData = d
+		}
+	} else if st := sStr(args, "stdin"); st != "" {
+		stdinData = []byte(st)
+	}
+	if len(stdinData) > 0 {
+		cmd.Stdin = bytes.NewReader(stdinData)
+	}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &snpStreamWriter{em: em, stream: "stdout"}
+	cmd.Stderr = &snpStreamWriter{em: em, stream: "stderr"}
+	if err := cmd.Start(); err != nil {
+		return nil, snp.NewError("OPS717", "failed to start process: "+err.Error())
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-ctx.Done():
+		killProcessTree(cmd)
+		<-done
+		return nil, snp.NewError("JOB505", "cancelled")
+	case err := <-done:
+		_ = outBuf
+		_ = errBuf
+		if err == nil {
+			return map[string]any{"exit_code": 0, "shell_used": shell}, nil
+		}
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code := ee.ExitCode()
+			out := map[string]any{"exit_code": code, "shell_used": shell}
+			if runtime.GOOS != "windows" {
+				out["signal"] = ""
+			} else {
+				out["signal"] = ""
+			}
+			if code != 0 {
+				return out, snp.NewError("OPS708", "command exited non-zero")
+			}
+			return out, nil
+		}
+		return nil, snp.NewError("OPS717", err.Error())
+	}
+}
+
+type snpStreamWriter struct {
+	em     *snpEmitter
+	stream string
+}
+
+func (w *snpStreamWriter) Write(p []byte) (int, error) {
+	w.em.output(w.stream, p)
+	return len(p), nil
+}
+
+// ---- std.fs.* ----
+
+type fsPath struct{ native string }
+
+func snpResolvePath(args map[string]any) (fsPath, *snp.EngineError) {
+	mode := sStr(args, "path_mode")
+	if mode == "" {
+		mode = "posix"
+	}
+	switch mode {
+	case "posix":
+		mount := sStr(args, "mount")
+		rel := sStr(args, "path")
+		if mount == "" {
+			mount = "/"
+		}
+		if strings.Contains(rel, "..") || strings.ContainsAny(rel, "\x00") {
+			return fsPath{}, snp.NewError("OPS701", "path traversal rejected")
+		}
+		rel = strings.TrimLeft(rel, "/")
+		if strings.HasPrefix(rel, ":") || strings.Contains(rel, ":") && runtime.GOOS == "windows" {
+			return fsPath{}, snp.NewError("OPS701", "ambiguous path")
+		}
+		base := mountRoot(mount)
+		native := filepath.Join(base, filepath.FromSlash(rel))
+		if !pathWithin(base, native) {
+			return fsPath{}, snp.NewError("OPS701", "path escapes the mount")
+		}
+		return fsPath{native: native}, nil
+	case "native":
+		p := sStr(args, "path")
+		if !filepath.IsAbs(p) || strings.Contains(p, "..") {
+			return fsPath{}, snp.NewError("OPS701", "native path must be absolute without traversal")
+		}
+		return fsPath{native: p}, nil
+	}
+	return fsPath{}, snp.NewError("OPS701", "invalid path_mode")
+}
+
+func pathWithin(base, p string) bool {
+	b := filepath.Clean(base)
+	c := filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		b, c = strings.ToLower(b), strings.ToLower(c)
+	}
+	rel, err := filepath.Rel(b, c)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))
+}
+
+func snpFSList(args map[string]any) (map[string]any, *snp.EngineError) {
+	p, e := snpResolvePath(args)
+	if e != nil {
+		return nil, e
+	}
+	ents, err := os.ReadDir(p.native)
+	if err != nil {
+		return nil, snpOSError(err)
+	}
+	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
+	cursor := sStr(args, "cursor")
+	start := 0
+	if cursor != "" {
+		n, cerr := strconv.Atoi(strings.TrimPrefix(cursor, "c"))
+		if cerr != nil || n < 0 {
+			return nil, snp.NewError("OPS718", "invalid cursor")
+		}
+		start = n
+	}
+	const page = 2000
+	out := []map[string]any{}
+	truncated := false
+	next := ""
+	for i := start; i < len(ents); i++ {
+		if len(out) >= page {
+			truncated = true
+			next = "c" + strconv.Itoa(i)
+			break
+		}
+		info, _ := ents[i].Info()
+		kind := "file"
+		if ents[i].IsDir() {
+			kind = "directory"
+		} else if ents[i].Type()&os.ModeSymlink != 0 {
+			kind = "symlink"
+		}
+		ent := map[string]any{"name": ents[i].Name(), "kind": kind}
+		if info != nil {
+			ent["size"] = info.Size()
+			ent["modified_at"] = info.ModTime().UTC().Format(time.RFC3339)
+		}
+		out = append(out, ent)
+	}
+	res := map[string]any{"entries": out, "truncated": truncated}
+	if truncated {
+		res["next_cursor"] = next
+	}
+	return res, nil
+}
+
+func snpFSStat(args map[string]any) (map[string]any, *snp.EngineError) {
+	p, e := snpResolvePath(args)
+	if e != nil {
+		return nil, e
+	}
+	st, err := os.Lstat(p.native)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]any{"exists": false}, nil
+		}
+		return nil, snpOSError(err)
+	}
+	kind := "other"
+	switch {
+	case st.Mode()&os.ModeSymlink != 0:
+		kind = "symlink"
+	case st.IsDir():
+		kind = "directory"
+	case st.Mode().IsRegular():
+		kind = "file"
+	}
+	out := map[string]any{"exists": true, "kind": kind, "size": st.Size(), "modified_at": st.ModTime().UTC().Format(time.RFC3339)}
+	if kind == "file" {
+		sha, err := fileSHA256(p.native)
+		if err != nil {
+			return nil, snpOSError(err)
+		}
+		out["sha256"] = "sha256:" + sha
+	}
+	return out, nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (a *Agent) snpFSRead(ctx context.Context, s *snpSession, job snp.Job, em *snpEmitter) (map[string]any, *snp.EngineError) {
+	args := job.Args
+	p, e := snpResolvePath(args)
+	if e != nil {
+		return nil, e
+	}
+	st, err := os.Stat(p.native)
+	if err != nil {
+		return nil, snpOSError(err)
+	}
+	if st.IsDir() {
+		return nil, snp.NewError("OPS718", "std.fs.read on a directory")
+	}
+	wholeSHA, err := fileSHA256(p.native)
+	if err != nil {
+		return nil, snpOSError(err)
+	}
+	size := st.Size()
+	offset := int64(0)
+	if v, ok := sNum(args, "offset"); ok && v > 0 {
+		offset = int64(v)
+	}
+	sliceSize := size - offset
+	if sliceSize < 0 {
+		sliceSize = 0
+	}
+	eof := true
+	if v, ok := sNum(args, "length"); ok && v >= 1 && int64(v) < sliceSize {
+		sliceSize = int64(v)
+		eof = false
+	}
+	truncated := false
+	if v, ok := sNum(args, "max_bytes"); ok && v >= 1 && int64(v) < sliceSize {
+		sliceSize = int64(v)
+		truncated = true
+		eof = false
+	}
+	out := map[string]any{
+		"size": size, "sha256": "sha256:" + wholeSHA,
+		"slice_offset": offset, "slice_size": sliceSize, "eof": eof,
+	}
+	if truncated {
+		out["truncated"] = true
+	}
+	content, hasContent := args["content"].(map[string]any)
+	if !hasContent {
+		return out, nil
+	}
+	// Upload the slice to the Server via PUT /content.
+	f, err := os.Open(p.native)
+	if err != nil {
+		return nil, snpOSError(err)
+	}
+	defer f.Close()
+	data := make([]byte, sliceSize)
+	if sliceSize > 0 {
+		if _, err := f.ReadAt(data, offset); err != nil && err != io.EOF {
+			return nil, snpOSError(err)
+		}
+	}
+	sliceSHA := "sha256:" + sha256Hex(data)
+	out["slice_sha256"] = sliceSHA
+	_ = content
+	if err := s.putContent(ctx, job.ID, data, "application/octet-stream"); err != nil {
+		return nil, snp.NewError("DAT606", "content upload failed: "+err.Error())
+	}
+	// Extra compatibility field: legacy bridge normalizes sha keys.
+	out["content_size"] = sliceSize
+	out["content_sha256"] = sliceSHA
+	return out, nil
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func (a *Agent) snpFSWrite(ctx context.Context, s *snpSession, job snp.Job) (map[string]any, *snp.EngineError) {
+	args := job.Args
+	p, e := snpResolvePath(args)
+	if e != nil {
+		return nil, e
+	}
+	content, ok := args["content"].(map[string]any)
+	if !ok {
+		return nil, snp.NewError("TRN101", "content is required")
+	}
+	size := int64(0)
+	if v, ok := sNum(content, "size"); ok {
+		size = int64(v)
+	}
+	wantSHA := strings.ToLower(sStr(content, "sha256"))
+	ifMode := sStr(args, "if_mode")
+	if ifMode == "" {
+		if sStr(args, "if_match") != "" {
+			ifMode = "if_match"
+		} else {
+			ifMode = "create_only"
+		}
+	}
+	// Pre-check the target condition before downloading.
+	var existingSHA string
+	_, statErr := os.Lstat(p.native)
+	exists := statErr == nil
+	switch ifMode {
+	case "create_only":
+		if exists {
+			return nil, snp.NewError("OPS714", "target already exists")
+		}
+	case "if_match":
+		wantMatch := strings.ToLower(sStr(args, "if_match"))
+		if !exists {
+			return nil, snp.NewError("DAT603", "target does not exist in if_match mode")
+		}
+		var err error
+		existingSHA, err = fileSHA256(p.native)
+		if err != nil {
+			return nil, snpOSError(err)
+		}
+		if "sha256:"+existingSHA != wantMatch {
+			return nil, snp.NewError("DAT603", "if_match sha256 mismatch")
+		}
+	case "overwrite":
+	default:
+		return nil, snp.NewError("TRN101", "invalid if_mode")
+	}
+	data, err := s.getContentFull(ctx, job.ID, size)
+	if err != nil {
+		return nil, snp.NewError("DAT606", "content download failed: "+err.Error())
+	}
+	gotSHA := "sha256:" + sha256Hex(data)
+	if wantSHA != "" && wantSHA != gotSHA {
+		return nil, snp.NewError("DAT601", "downloaded content sha256 mismatch")
+	}
+	if err := os.MkdirAll(filepath.Dir(p.native), 0o755); err != nil {
+		return nil, snpOSError(err)
+	}
+	tmp := p.native + ".sagent-tmp-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return nil, snpOSError(err)
+	}
+	defer os.Remove(tmp)
+	if ifMode == "create_only" {
+		// atomic create-only
+		if err := os.Link(tmp, p.native); err != nil {
+			if os.IsExist(err) {
+				return nil, snp.NewError("OPS714", "target already exists")
+			}
+			// fallback: O_EXCL open
+			f, oerr := os.OpenFile(p.native, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if oerr != nil {
+				if os.IsExist(oerr) {
+					return nil, snp.NewError("OPS714", "target already exists")
+				}
+				return nil, snpOSError(oerr)
+			}
+			_, _ = f.Write(data)
+			_ = f.Close()
+		}
+		return map[string]any{"size": len(data), "sha256": gotSHA, "created": true}, nil
+	}
+	if err := os.Rename(tmp, p.native); err != nil {
+		return nil, snpOSError(err)
+	}
+	return map[string]any{"size": len(data), "sha256": gotSHA, "created": !exists}, nil
+}
+
+func snpFSMkdir(args map[string]any) (map[string]any, *snp.EngineError) {
+	p, e := snpResolvePath(args)
+	if e != nil {
+		return nil, e
+	}
+	parents := sBool(args, "parents")
+	if st, err := os.Stat(p.native); err == nil {
+		if st.IsDir() {
+			if parents {
+				return map[string]any{"created": false}, nil
+			}
+			return nil, snp.NewError("OPS714", "directory already exists")
+		}
+		return nil, snp.NewError("OPS714", "a file exists at the target path")
+	}
+	if parents {
+		if err := os.MkdirAll(p.native, 0o755); err != nil {
+			return nil, snpOSError(err)
+		}
+		return map[string]any{"created": true}, nil
+	}
+	if _, err := os.Stat(filepath.Dir(p.native)); err != nil {
+		return nil, snp.NewError("OPS716", "parent directory does not exist")
+	}
+	if err := os.Mkdir(p.native, 0o755); err != nil {
+		return nil, snpOSError(err)
+	}
+	return map[string]any{"created": true}, nil
+}
+
+func snpFSMove(args map[string]any) (map[string]any, *snp.EngineError) {
+	srcA := map[string]any{}
+	dstA := map[string]any{}
+	if m, ok := args["src"].(map[string]any); ok {
+		srcA = m
+	}
+	if m, ok := args["dst"].(map[string]any); ok {
+		dstA = m
+	}
+	src, e := snpResolvePath(srcA)
+	if e != nil {
+		return nil, e
+	}
+	dst, e := snpResolvePath(dstA)
+	if e != nil {
+		return nil, e
+	}
+	if _, err := os.Lstat(src.native); err != nil {
+		if os.IsNotExist(err) {
+			return nil, snp.NewError("OPS716", "source does not exist")
+		}
+		return nil, snpOSError(err)
+	}
+	if pathWithin(src.native, dst.native) && filepath.Clean(src.native) != filepath.Clean(dst.native) {
+		return nil, snp.NewError("OPS701", "dst is inside src")
+	}
+	ifMode := sStr(args, "if_mode")
+	if ifMode == "" {
+		ifMode = "create_only"
+	}
+	if st, err := os.Lstat(dst.native); err == nil {
+		if ifMode != "overwrite" || st.IsDir() {
+			return nil, snp.NewError("OPS714", "destination exists")
+		}
+	}
+	if err := os.Rename(src.native, dst.native); err != nil {
+		if isCrossDevice(err) {
+			return nil, snp.NewError("OPS718", "cross-mount/volume move is not supported")
+		}
+		return nil, snpOSError(err)
+	}
+	return map[string]any{"moved": true}, nil
+}
+
+func snpFSDelete(args map[string]any) (map[string]any, *snp.EngineError) {
+	p, e := snpResolvePath(args)
+	if e != nil {
+		return nil, e
+	}
+	st, err := os.Lstat(p.native)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, snp.NewError("OPS716", "target does not exist")
+		}
+		return nil, snpOSError(err)
+	}
+	if isRootPath(p.native) {
+		return nil, snp.NewError("OPS711", "refusing to delete a root")
+	}
+	if st.IsDir() {
+		ents, err := os.ReadDir(p.native)
+		if err != nil {
+			return nil, snpOSError(err)
+		}
+		if len(ents) > 0 {
+			return nil, snp.NewError("OPS710", "directory is not empty")
+		}
+	}
+	if err := os.Remove(p.native); err != nil {
+		return nil, snpOSError(err)
+	}
+	return map[string]any{"deleted": true}, nil
+}
+
+func isRootPath(p string) bool {
+	c := filepath.Clean(p)
+	if c == "/" || c == "." || c == `\` {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		if len(c) == 3 && c[1] == ':' && (c[2] == '\\' || c[2] == '/') {
+			return true
+		}
+	}
+	return false
+}
+
+func isCrossDevice(err error) bool {
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		return strings.Contains(le.Err.Error(), "cross-device")
+	}
+	return strings.Contains(err.Error(), "cross-device")
+}
+
+func snpOSError(err error) *snp.EngineError {
+	if err == nil {
+		return nil
+	}
+	if os.IsNotExist(err) {
+		return snp.NewError("OPS716", "target not found")
+	}
+	if os.IsPermission(err) {
+		return snp.NewError("OPS715", "access denied")
+	}
+	return snp.NewError("DAT606", err.Error())
+}
+
+// ---- std.desktop.screenshot ----
+
+func (a *Agent) snpScreenshot(ctx context.Context, s *snpSession, job snp.Job, em *snpEmitter) (map[string]any, *snp.EngineError) {
+	args := job.Args
+	live := sBool(args, "live")
+	req := shotReq{
+		WindowID: sStr(args, "window_id"), Screen: sStr(args, "screen"),
+		Format: strings.ToLower(sStr(args, "format")), CaptureMode: strings.ToLower(sStr(args, "capture_mode")),
+	}
+	if req.Format == "" {
+		req.Format = "png"
+	}
+	if v, ok := sNum(args, "quality"); ok {
+		req.Quality = int(v)
+	}
+	if v, ok := sNum(args, "max_width"); ok {
+		req.MaxWidth = int(v)
+	}
+	if v, ok := sNum(args, "max_bytes"); ok {
+		req.MaxBytes = int64(v)
+	}
+	if live {
+		fps := 5
+		maxFrames := 0
+		if lo, ok := args["live_options"].(map[string]any); ok {
+			if v, ok := sNum(lo, "fps"); ok && v >= 1 && v <= 10 {
+				fps = int(v)
+			}
+			if v, ok := sNum(lo, "max_frames"); ok && v >= 1 {
+				maxFrames = int(v)
+			}
+		}
+		return a.snpLiveStream(ctx, s, job, req, fps, maxFrames, em)
+	}
+	shot, serr := s.desktop.Screenshot(ctx, req)
+	if serr != nil {
+		return nil, serr
+	}
+	if err := s.putContent(ctx, job.ID, shot.Image, shot.MimeType); err != nil {
+		return nil, snp.NewError("DAT606", "screenshot upload failed: "+err.Error())
+	}
+	out := map[string]any{
+		"capture_id": shot.CaptureID, "width": shot.Width, "height": shot.Height,
+		"rect": shot.Rect, "mime_type": shot.MimeType, "size": len(shot.Image),
+		"sha256": "sha256:" + sha256Hex(shot.Image), "actual_capture_mode": shot.ActualCaptureMode,
+		"coord_space": shot.CoordSpace,
+	}
+	if shot.WindowTitle != "" {
+		out["window_title"] = shot.WindowTitle
+	}
+	if shot.App != "" {
+		out["app"] = shot.App
+	}
+	if shot.CaptureFallbackReason != "" {
+		out["capture_fallback_reason"] = shot.CaptureFallbackReason
+	}
+	return out, nil
+}
+
+func (a *Agent) snpLiveStream(ctx context.Context, s *snpSession, job snp.Job, req shotReq, fps, maxFrames int, em *snpEmitter) (map[string]any, *snp.EngineError) {
+	if fps < 1 {
+		fps = 1
+	}
+	interval := time.Second / time.Duration(fps)
+	seq := 0
+	framesSent := 0
+	stopped := "max_frames"
+loop:
+	for {
+		if maxFrames > 0 && seq >= maxFrames {
+			stopped = "max_frames"
+			break
+		}
+		select {
+		case <-ctx.Done():
+			stopped = "cancelled"
+			break loop
+		case <-time.After(interval):
+		}
+		shot, serr := s.desktop.Screenshot(ctx, req)
+		if serr != nil {
+			return map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": seq, "stopped_reason": "error"}, serr
+		}
+		seq++
+		meta := snp.LiveFrameMeta{
+			CaptureID: shot.CaptureID, Width: shot.Width, Height: shot.Height, Rect: shot.Rect,
+			WindowTitle: shot.WindowTitle, App: shot.App, MimeType: shot.MimeType,
+			ActualCaptureMode: shot.ActualCaptureMode, CaptureFallbackReason: shot.CaptureFallbackReason,
+			CoordSpace: shot.CoordSpace,
+		}
+		hdr := map[string]string{
+			"Content-Type":    shot.MimeType,
+			"Node-Frame-Seq":  strconv.Itoa(seq),
+			"Node-Frame-Meta": snpFrameMetaHeader(meta),
+		}
+		res, err := s.c.do(ctx, "POST", "/node/v0/jobs/"+job.ID+"/live", shot.Image, hdr, snpDoOpts{})
+		if err != nil {
+			if ctx.Err() != nil {
+				stopped = "cancelled"
+				break
+			}
+			stopped = "error"
+			return map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": seq, "stopped_reason": stopped}, snp.NewError("SYS803", err.Error())
+		}
+		switch res.Status {
+		case 204:
+			framesSent++
+		case 410:
+			stopped = "live_gone"
+			break loop
+		case 429:
+			retry := 1
+			if ra := res.Header.Get("Retry-After"); ra != "" {
+				if n, cerr := strconv.Atoi(strings.TrimSpace(ra)); cerr == nil && n > 0 {
+					retry = n
+				}
+			}
+			select {
+			case <-ctx.Done():
+				stopped = "cancelled"
+				break loop
+			case <-time.After(time.Duration(retry) * time.Second):
+			}
+		default:
+			e := snpErrOf(res)
+			stopped = "error"
+			return map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": seq, "stopped_reason": stopped}, snp.NewError(e.Obj.Code, e.Obj.Detail)
+		}
+		if em.cancelRequested() {
+			stopped = "cancelled"
+			break
+		}
+	}
+	out := map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": seq, "stopped_reason": stopped}
+	if stopped == "cancelled" {
+		return out, snp.NewError("JOB505", "cancelled")
+	}
+	return out, nil
+}
+
+func snpFrameMetaHeader(meta snp.LiveFrameMeta) string {
+	// Fit within the 16 KiB plaintext Node-Frame-Meta cap by trimming title/app.
+	for i := 0; i < 8; i++ {
+		b, _ := json.Marshal(meta)
+		enc := b64url(b)
+		if len(enc) <= 16000 {
+			return enc
+		}
+		if len(meta.WindowTitle) > 0 {
+			meta.WindowTitle = meta.WindowTitle[:len(meta.WindowTitle)/2]
+			continue
+		}
+		meta.App = ""
+	}
+	b, _ := json.Marshal(meta)
+	return b64url(b)
+}
+
+func (e *snpEmitter) cancelRequested() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cancel
+}

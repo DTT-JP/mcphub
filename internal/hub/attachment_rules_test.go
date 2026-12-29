@@ -159,11 +159,11 @@ func TestAttachmentPullAndMCPTransferTools(t *testing.T) {
 	if j["kind"] != "file_pull" || j["args"].(map[string]any)["sha256"] != sha(data) {
 		t.Fatal(j)
 	}
-	if w := e.raw("GET", "/agent/v1/jobs/"+job+"/content", d.token, nil); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), data) {
+	if w := d.getContent(job); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), data) {
 		t.Fatalf("content: %d", w.Code)
 	}
 	rep := []byte(`{"sha256":"` + sha(data) + `","size":` + itoa(len(data)) + `}`)
-	w := e.raw("POST", "/agent/v1/jobs/"+job+"/events", d.token, []byte(`{"seq":1,"state":"succeeded","stream":"stdout","data":"`+b64(rep)+`"}`))
+	w := d.snpLegacyEvent(job, map[string]any{"seq": 1, "state": "succeeded", "stream": "stdout", "data": rep})
 	if w.Code != 204 {
 		t.Fatal(w.Code)
 	}

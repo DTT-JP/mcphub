@@ -289,14 +289,14 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 					Name  string `json:"name"`
 					Value string `json:"value"`
 				} `json:"argument"`
-				Version       string          `json:"protocolVersion"`
-				Meta          map[string]any  `json:"_meta"`
-				Notifications json.RawMessage `json:"notifications"`
-				TaskID         string         `json:"taskId"`
-				Cursor         string         `json:"cursor"`
-				Limit          int            `json:"limit"`
-				RequestState   string         `json:"requestState"`
-				InputResponses map[string]any `json:"inputResponses"`
+				Version        string          `json:"protocolVersion"`
+				Meta           map[string]any  `json:"_meta"`
+				Notifications  json.RawMessage `json:"notifications"`
+				TaskID         string          `json:"taskId"`
+				Cursor         string          `json:"cursor"`
+				Limit          int             `json:"limit"`
+				RequestState   string          `json:"requestState"`
+				InputResponses map[string]any  `json:"inputResponses"`
 			}
 		}
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))

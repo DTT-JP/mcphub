@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -10,7 +11,7 @@ func TestGetMetaPublicAndMethodRestricted(t *testing.T) {
 
 	got := e.want(200, "GET", "/api/v1/meta", "", "")
 	wantFields := map[string]string{
-		"name":               "mcphub",
+		"name":               "smcphub",
 		"version":            Version,
 		"api_version":        APIVersion,
 		"min_hubctl_version": MinHubctlVersion,
@@ -51,8 +52,9 @@ func TestHeartbeatVersionAndPrincipalAgentFields(t *testing.T) {
 	e := newEnv(t)
 	d := e.newPC()
 
-	hb := e.want(200, "POST", "/agent/v1/heartbeat", d.token,
-		`{"version":"v0.2.1","cpu":12.5,"mem_used":100,"mem_total":200}`)
+	var hb map[string]any
+	json.Unmarshal(d.snpRequest("POST", "/node/v0/heartbeat", []byte(
+		`{"stopped":false,"software":"v0.2.1","metrics":{"cpu_percent":12.5,"mem_used":100,"mem_total":200}}`), nil).Body.Bytes(), &hb)
 	if hb["hub_version"] != Version {
 		t.Fatalf("heartbeat hub_version = %#v, want %q", hb["hub_version"], Version)
 	}

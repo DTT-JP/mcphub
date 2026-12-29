@@ -164,21 +164,21 @@ func TestMCPMRTRMissingArgsElicitation(t *testing.T) {
 	tampered := state[:len(state)-2] + "AA"
 	if code, _ := mcpErrorOf(t, e.mcpReq(aTok, "tools/call", map[string]any{
 		"name": "command_run", "arguments": map[string]any{"device_id": d.id},
-		"requestState": tampered,
+		"requestState":   tampered,
 		"inputResponses": map[string]any{"input": map[string]any{"action": "accept", "content": map[string]any{"command": "x"}}},
 	}, elicitCaps(), "command_run")); code != -32602 {
 		t.Fatalf("tampered requestState code = %v", code)
 	}
 	if code, _ := mcpErrorOf(t, e.mcpReq(bTok, "tools/call", map[string]any{
 		"name": "command_run", "arguments": map[string]any{"device_id": d.id},
-		"requestState": state,
+		"requestState":   state,
 		"inputResponses": map[string]any{"input": map[string]any{"action": "accept", "content": map[string]any{"command": "x"}}},
 	}, elicitCaps(), "command_run")); code != -32602 {
 		t.Fatalf("other principal requestState code = %v", code)
 	}
 	if code, _ := mcpErrorOf(t, e.mcpReq(aTok, "tools/call", map[string]any{
 		"name": "ai_task", "arguments": map[string]any{"prompt": "hi"},
-		"requestState": state,
+		"requestState":   state,
 		"inputResponses": map[string]any{"input": map[string]any{"action": "accept", "content": map[string]any{"prompt": "hi"}}},
 	}, elicitCaps(), "ai_task")); code != -32602 {
 		t.Fatalf("other tool requestState code = %v", code)
@@ -190,7 +190,7 @@ func TestMCPMRTRMissingArgsElicitation(t *testing.T) {
 	e.clock.add(time.Duration(e.h.setting("mcp_mrtr_state_sec")+5) * time.Second)
 	if code, msg := mcpErrorOf(t, e.mcpReq(aTok, "tools/call", map[string]any{
 		"name": "command_run", "arguments": map[string]any{"device_id": d.id},
-		"requestState": expFirst["requestState"],
+		"requestState":   expFirst["requestState"],
 		"inputResponses": map[string]any{"input": map[string]any{"action": "accept", "content": map[string]any{"command": "x"}}},
 	}, elicitCaps(), "command_run")); code != -32602 || !strings.Contains(msg, "expired") {
 		t.Fatalf("expired requestState = %v %q", code, msg)

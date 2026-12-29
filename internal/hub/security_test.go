@@ -129,8 +129,12 @@ func TestApprovalRechecksRequester(t *testing.T) {
 func TestIdempotencySkippedForAgent(t *testing.T) {
 	e := newEnv(t)
 	d := e.newPC()
-	e.want(200, "POST", "/agent/v1/heartbeat", d.token, `{"version":"1"}`, "Idempotency-Key", "k")
-	e.want(200, "POST", "/agent/v1/heartbeat", d.token, `{"version":"2"}`, "Idempotency-Key", "k")
+	if w := d.snpRequest("POST", "/node/v0/heartbeat", []byte(`{"stopped":false}`), map[string]string{"Idempotency-Key": "k"}); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := d.snpRequest("POST", "/node/v0/heartbeat", []byte(`{"stopped":true}`), map[string]string{"Idempotency-Key": "k"}); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
 	var n int
 	e.h.db.QueryRow(`SELECT count(*) FROM idempotency`).Scan(&n)
 	if n != 0 {

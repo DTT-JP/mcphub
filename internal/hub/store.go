@@ -16,6 +16,7 @@ import (
 	"time"
 
 	assets "mcphub"
+	"mcphub/internal/snp"
 )
 
 type bound struct {
@@ -80,6 +81,12 @@ type Hub struct {
 	cimdTestLookup func(ctx context.Context, host string) ([]net.IPAddr, error)
 	cimdTestDial   func(ctx context.Context, network, addr string) (net.Conn, error)
 	cimdTestRoots  *x509.CertPool
+
+	// Suzume Node Protocol v0.2 (/node/v0) のサーバー状態
+	snpReplay    *snp.ReplayCache
+	snpServerKey *snp.Key
+	snpE2EEKey   *snp.Key
+	snpTests     snpTestHooks
 }
 
 // Open はDBを開き、空ならschema.sqlを適用する。
@@ -267,6 +274,9 @@ func Open(dbPath string) (*Hub, error) {
 	h.filesDir = filepath.Join(filepath.Dir(dbPath), "files")
 	if err := os.MkdirAll(h.filesDir, 0o700); err != nil {
 		return nil, err
+	}
+	if err := h.snpInit(); err != nil {
+		return nil, fmt.Errorf("snp init: %w", err)
 	}
 	return h, nil
 }

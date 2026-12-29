@@ -306,7 +306,7 @@ func TestMCPTasksLifecycleLegacyAndOwnership(t *testing.T) {
 	if got := d.poll(); len(got) != 1 {
 		t.Fatalf("unknown-state job not dispatched: %v", got)
 	}
-	if w := e.jobEvents(d.token, fJob, map[string]any{"seq": 1, "state": "unknown", "stream": "stderr", "data": []byte("lost")}); w.Code != 204 {
+	if w := d.snpLegacyEvent(fJob, map[string]any{"seq": 1, "state": "unknown", "stream": "stderr", "data": []byte("lost")}); w.Code != 204 {
 		t.Fatalf("unknown event = %d %s", w.Code, w.Body)
 	}
 	fGet := mcpResultMap(t, e.mcpReq(aTok, "tasks/get", map[string]any{"taskId": fTask}, tasksCaps(), fTask))
@@ -329,7 +329,7 @@ func TestMCPTasksLifecycleLegacyAndOwnership(t *testing.T) {
 	if got := d.poll(); len(got) != 1 {
 		t.Fatalf("failed-state job not dispatched: %v", got)
 	}
-	if w := e.jobEvents(d.token, eJob, map[string]any{"seq": 1, "state": "failed", "stream": "stderr", "data": []byte(`{"code":"command_failed","message":"boom"}`)}); w.Code != 204 {
+	if w := d.snpLegacyEvent(eJob, map[string]any{"seq": 1, "state": "failed", "stream": "stderr", "data": []byte(`{"code":"command_failed","message":"boom"}`)}); w.Code != 204 {
 		t.Fatalf("failed event = %d %s", w.Code, w.Body)
 	}
 	eGet := mcpResultMap(t, e.mcpReq(aTok, "tasks/get", map[string]any{"taskId": eTask}, tasksCaps(), eTask))
@@ -497,10 +497,10 @@ func TestMCPTasksAITaskAndTransfers(t *testing.T) {
 	if len(got) != 1 || got[0].(map[string]any)["kind"] != "file_push" {
 		t.Fatalf("push job not dispatched: %v", got)
 	}
-	if w := e.raw("PUT", "/agent/v1/jobs/"+pJob+"/content", d.token, data); w.Code != 204 {
+	if w := d.putContent(pJob, data); w.Code != 204 {
 		t.Fatalf("push content: %d %s", w.Code, w.Body)
 	}
-	if w := e.jobEvents(d.token, pJob, map[string]any{"seq": 1, "state": "succeeded", "stream": "stdout", "data": []byte(rep)}); w.Code != 204 {
+	if w := d.snpLegacyEvent(pJob, map[string]any{"seq": 1, "state": "succeeded", "stream": "stdout", "data": []byte(rep)}); w.Code != 204 {
 		t.Fatalf("push finish: %d %s", w.Code, w.Body)
 	}
 	pGet := mcpResultMap(t, e.mcpReq(tok, "tasks/get", map[string]any{"taskId": pTask}, tasksCaps(), pTask))
@@ -523,10 +523,10 @@ func TestMCPTasksAITaskAndTransfers(t *testing.T) {
 	if len(got) != 1 || got[0].(map[string]any)["kind"] != "file_pull" {
 		t.Fatalf("pull job not dispatched: %v", got)
 	}
-	if w := e.raw("GET", "/agent/v1/jobs/"+pullJob+"/content", d.token, nil); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), data) {
+	if w := d.getContent(pullJob); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), data) {
 		t.Fatalf("pull content: %d %d", w.Code, len(w.Body.Bytes()))
 	}
-	if w := e.jobEvents(d.token, pullJob, map[string]any{"seq": 1, "state": "succeeded", "stream": "stdout", "data": []byte(rep)}); w.Code != 204 {
+	if w := d.snpLegacyEvent(pullJob, map[string]any{"seq": 1, "state": "succeeded", "stream": "stdout", "data": []byte(rep)}); w.Code != 204 {
 		t.Fatalf("pull finish: %d %s", w.Code, w.Body)
 	}
 	pullGet := mcpResultMap(t, e.mcpReq(tok, "tasks/get", map[string]any{"taskId": pullTask}, tasksCaps(), pullTask))

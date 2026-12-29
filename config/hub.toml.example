@@ -1,7 +1,7 @@
-# 起動時の設定(変更後は再起動)
-listen = "127.0.0.1:8080"
+# sMCPHub 起動時の設定(変更後は再起動)。既存の mcphub (8787/8080) と別ポート・別パスで共存する。
+listen = "127.0.0.1:8797"
 public_url = "https://hub.example.com"
-data_dir = "/var/lib/mcphub"
+data_dir = "/var/lib/smcphub"
 web_client_url = "https://app.example.com"   # OAuth承認画面に必須(適合するWebクライアント)
 gemini_model = "gemini-3.8-flash"            # 依頼で指定がないときのモデル
 gemini_fallback_models = []                  # 既定モデル失敗時の代替モデル候補

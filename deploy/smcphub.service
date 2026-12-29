@@ -1,0 +1,18 @@
+[Unit]
+Description=sMCPHub (Suzume Node Protocol v0.2 test build)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/smcphub -config /etc/smcphub/hub.toml
+EnvironmentFile=-/etc/smcphub/env
+User=smcphub
+StateDirectory=smcphub
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

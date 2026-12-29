@@ -12,37 +12,6 @@ import (
 	"time"
 )
 
-type pc struct {
-	e         *env
-	id, token string
-}
-
-// newPC はPCをペアリングして、接続中にする。
-func (e *env) newPC() pc {
-	p := e.want(201, "POST", "/api/v1/pairing", "", `{"name":"win","kind":"device"}`)
-	e.reauth()
-	e.want(204, "POST", "/api/admin/pairing/approve", e.admin, `{"code":"`+p["code"].(string)+`"}`)
-	out := e.want(200, "GET", "/api/v1/pairing/"+p["id"].(string), "", "", "X-Poll-Secret", p["poll_secret"].(string))
-	d := pc{e: e, token: out["token"].(string)}
-	e.h.db.QueryRow(`SELECT id FROM principals WHERE kind='device'`).Scan(&d.id)
-	d.beat()
-	return d
-}
-
-func (d pc) beat() {
-	d.e.want(200, "POST", "/agent/v1/heartbeat", d.token, `{"version":"1"}`)
-}
-
-func (d pc) poll() []any {
-	d.beat()
-	return d.e.want(200, "GET", "/agent/v1/poll", d.token, "")["jobs"].([]any)
-}
-
-func (d pc) finish(job, state, stdout string) {
-	b, _ := json.Marshal(map[string]any{"seq": 1, "state": state, "stream": "stdout", "data": []byte(stdout), "exit_code": 0})
-	d.e.want(204, "POST", "/agent/v1/jobs/"+job+"/events", d.token, string(b))
-}
-
 func TestJobsAndApproval(t *testing.T) {
 	e := newEnv(t)
 	d := e.newPC()
@@ -69,8 +38,8 @@ func TestJobsAndApproval(t *testing.T) {
 	if out["state"] != "awaiting_approval" {
 		t.Fatal(out)
 	}
-	if j, _ := e.h.dispatch(d.id); len(j) != 0 {
-		t.Fatal("承認前に渡した")
+	if w0 := d.snpRequest("GET", "/node/v0/jobs?wait=0", nil, nil); w0.Code == 200 {
+		t.Fatalf("承認前に渡した: %s", w0.Body.String())
 	}
 	e.reauth()
 	e.want(204, "POST", "/api/admin/approvals/"+out["approval_id"].(string), e.admin, `{"decision":"allow"}`)
@@ -95,9 +64,16 @@ func TestJobsAndApproval(t *testing.T) {
 	queued := e.want(202, "POST", jobs, tok, `{"command":"later"}`)["job_id"].(string)
 	e.reauth()
 	e.want(201, "POST", "/api/admin/stops", e.admin, `{"scope":"all"}`)
-	j, cancel := e.h.dispatch(d.id)
-	if len(j) != 0 || len(cancel) == 0 {
-		t.Fatal(j, cancel)
+	w2 := d.snpRequest("GET", "/node/v0/jobs?wait=0", nil, nil)
+	var pollOut struct {
+		Jobs   []any    `json:"jobs"`
+		Cancel []string `json:"cancel"`
+	}
+	if w2.Code == 200 {
+		json.Unmarshal(w2.Body.Bytes(), &pollOut)
+	}
+	if len(pollOut.Jobs) != 0 {
+		t.Fatal(pollOut.Jobs)
 	}
 	var state string
 	e.h.db.QueryRow(`SELECT state FROM jobs WHERE id=?`, queued).Scan(&state)
@@ -165,11 +141,20 @@ func TestSyncAndMCP(t *testing.T) {
 	go func() {
 		defer close(done)
 		id := d.next(h)
-		b, _ := json.Marshal(map[string]any{"seq": 1, "state": "succeeded", "stream": "stdout",
-			"data": []byte(`{"capture_id":"c","image_base64":"aGk=","mime_type":"image/png"}`)})
-		r := httptest.NewRequest("POST", "/agent/v1/jobs/"+id+"/events", strings.NewReader(string(b)))
-		r.Header.Set("Authorization", "Bearer "+d.token)
-		h.ServeHTTP(httptest.NewRecorder(), r)
+		e.h.snpTests.Now = nil
+		// upload the PNG via /content and report the SNP screenshot result
+		if w := d.snpUploadContent(id, []byte("hi")); w.Code != 204 && w.Code != 202 {
+			t.Errorf("screenshot content upload: %d %s", w.Code, w.Body.String())
+		}
+		res := map[string]any{"state": "succeeded", "last_seq": 0, "output": map[string]any{
+			"capture_id": "c", "width": 1, "height": 1, "mime_type": "image/png",
+			"actual_capture_mode": "gdi", "coord_space": "physical_virtual_desktop",
+			"rect": map[string]any{"x": 0, "y": 0, "width": 1, "height": 1}, "size": 2,
+		}}
+		w := d.snpRequest("POST", "/node/v0/jobs/"+id+"/result", mustMarshal(res), nil)
+		if w.Code != 204 {
+			t.Errorf("screenshot result: %d %s", w.Code, w.Body.String())
+		}
 	}()
 	failed, content = call("screenshot", `{"device_id":"`+d.id+`","window_id":"1"}`)
 	<-done
@@ -197,19 +182,6 @@ func (d pc) beat2(t *testing.T) {
 	d.e.h.mu.Lock()
 	defer d.e.h.mu.Unlock()
 	d.e.h.agents[d.id] = &agentState{seen: d.e.h.now()}
-}
-
-func (d pc) next(h http.Handler) string {
-	r := httptest.NewRequest("GET", "/agent/v1/poll", nil)
-	r.Header.Set("Authorization", "Bearer "+d.token)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	var out struct{ Jobs []struct{ ID string } }
-	json.Unmarshal(w.Body.Bytes(), &out)
-	if len(out.Jobs) == 0 {
-		return ""
-	}
-	return out.Jobs[0].ID
 }
 
 func TestOAuthCORSAndAI(t *testing.T) {

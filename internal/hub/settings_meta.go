@@ -11,6 +11,7 @@ type settingMeta struct {
 
 // settingsMeta は config/settings.json の全 74 キーに対する日本語メタ情報。
 var settingsMeta = map[string]settingMeta{
+	"snp_e2ee_policy": {Title: "Suzume Node Protocol E2EE ポリシー", Description: "0=prefer (対応ノードとE2EE), 1=require (E2EE必須), 2=off", Unit: "番号", Category: "端末"},
 	// 認証・セッション
 	"challenge_sec": {
 		Title:       "署名チャレンジ有効期間",

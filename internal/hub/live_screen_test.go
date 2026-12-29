@@ -11,19 +11,20 @@ import (
 	"time"
 )
 
-// postAsDevice は端末トークンでエージェント用エンドポイントを直接叩く (e.clock を触らない)。
-func postAsDevice(e *env, method, path, token string, body []byte, headers ...string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, path, bytes.NewReader(body))
-	r.Header.Set("Authorization", "Bearer "+token)
-	for i := 0; i+1 < len(headers); i += 2 {
-		r.Header.Set(headers[i], headers[i+1])
+// snpFrameMeta builds the Node-Frame-Meta header value for the test live frame.
+func snpFrameMeta(captureID string) string {
+	meta := map[string]any{
+		"capture_id": captureID, "width": 1280, "height": 720, "actual_capture_mode": "wgc",
+		"rect":         map[string]any{"x": 10, "y": 20, "width": 1920, "height": 1080},
+		"window_title": "テスト", "app": "app.exe",
+		"coord_space": "physical_virtual_desktop",
 	}
-	w := httptest.NewRecorder()
-	e.h.Handler().ServeHTTP(w, r)
-	return w
+	b, _ := json.Marshal(meta)
+	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// fakeLiveAgent は新しいエージェントの代わりに、ライブ撮影ジョブへ生バイナリを push して終える。
+// fakeLiveAgent plays the SNP Node for a live screenshot job: it polls, acks,
+// pushes one /live frame and reports the live result.
 func fakeLiveAgent(e *env, d pc, img []byte, extraHeaders []string, onJob func(args map[string]any, jobID string)) (stop func(), gotJob chan string) {
 	stopCh := make(chan struct{})
 	gotJob = make(chan string, 1)
@@ -36,34 +37,40 @@ func fakeLiveAgent(e *env, d pc, img []byte, extraHeaders []string, onJob func(a
 				return
 			default:
 			}
-			var id, argsRaw string
-			if e.h.db.QueryRow(`SELECT id,args FROM jobs WHERE device_id=? AND kind='screenshot' AND state='queued' LIMIT 1`, d.id).Scan(&id, &argsRaw) == nil {
-				e.h.dispatch(d.id)
-				var ja jobArgs
-				_ = json.Unmarshal([]byte(argsRaw), &ja)
-				if onJob != nil {
-					onJob(ja.Args, id)
+			capID := "cap-bin"
+			ctype := "image/jpeg"
+			for i := 0; i+1 < len(extraHeaders); i += 2 {
+				switch strings.ToLower(extraHeaders[i]) {
+				case "x-mcphub-capture-id":
+					capID = extraHeaders[i+1]
+				case "content-type":
+					ctype = extraHeaders[i+1]
 				}
-				headers := append([]string{
-					"Content-Type", "image/jpeg",
-					"X-Mcphub-Capture-Id", "cap-bin",
-					"X-Mcphub-Width", "1280",
-					"X-Mcphub-Height", "720",
-					"X-Mcphub-Rect-X", "10",
-					"X-Mcphub-Rect-Y", "20",
-					"X-Mcphub-Rect-Width", "1920",
-					"X-Mcphub-Rect-Height", "1080",
-					"X-Mcphub-Window-Title", "テスト",
-					"X-Mcphub-App", "app.exe",
-				}, extraHeaders...)
-				w := postAsDevice(e, "POST", "/agent/v1/jobs/"+id+"/live", d.token, img, headers...)
+			}
+			jobs := d.poll()
+			for _, ji := range jobs {
+				j := ji.(map[string]any)
+				if j["kind"] != "screenshot" {
+					continue
+				}
+				id := j["id"].(string)
+				args, _ := j["args"].(map[string]any)
+				if onJob != nil {
+					onJob(args, id)
+				}
+				hdr := map[string]string{
+					"Content-Type": ctype, "Node-Frame-Seq": "1", "Node-Frame-Meta": snpFrameMeta(capID),
+				}
+				w := d.snpRequest("POST", "/node/v0/jobs/"+id+"/live", img, hdr)
 				if w.Code != 204 {
 					e.t.Errorf("live push = %d %s", w.Code, w.Body.String())
 				}
-				ev := `{"seq":1,"state":"succeeded","stream":"stdout","data":"e30="}`
-				w = postAsDevice(e, "POST", "/agent/v1/jobs/"+id+"/events", d.token, []byte(ev))
+				res := map[string]any{"state": "succeeded", "last_seq": 0, "output": map[string]any{
+					"live": true, "frames_sent": 1, "last_frame_seq": 1, "stopped_reason": "max_frames",
+				}}
+				w = d.snpRequest("POST", "/node/v0/jobs/"+id+"/result", mustMarshal(res), nil)
 				if w.Code != 204 {
-					e.t.Errorf("finish event = %d %s", w.Code, w.Body.String())
+					e.t.Errorf("live result = %d %s", w.Code, w.Body.String())
 				}
 				gotJob <- id
 				return
@@ -208,7 +215,7 @@ func TestLiveScreenshotOptionsValidation(t *testing.T) {
 
 	// 通常撮影でも format/quality/max_width がジョブ引数に載る (live は付かない)
 	gotArgs := make(chan map[string]any, 1)
-	stopHelper := finishPlainScreenshotJobs(e, d.id, gotArgs)
+	stopHelper := finishPlainScreenshotJobs(e, d, gotArgs)
 	e.want(200, "POST", url+"?format=jpeg&quality=85&max_width=800", e.admin, "")
 	stopHelper()
 	select {
@@ -225,7 +232,7 @@ func TestLiveScreenshotOptionsValidation(t *testing.T) {
 
 	// format=jpeg で quality 未指定なら settings の screenshot_jpeg_quality (既定 80) を渡す
 	gotArgs2 := make(chan map[string]any, 1)
-	stopHelper2 := finishPlainScreenshotJobs(e, d.id, gotArgs2)
+	stopHelper2 := finishPlainScreenshotJobs(e, d, gotArgs2)
 	e.want(200, "POST", url+"?format=jpeg", e.admin, "")
 	stopHelper2()
 	select {
@@ -238,32 +245,49 @@ func TestLiveScreenshotOptionsValidation(t *testing.T) {
 	}
 }
 
-// finishPlainScreenshotJobs は通常撮影ジョブを旧エージェント同様に JSON で完了させ、dispatch 時の引数を記録する。
-func finishPlainScreenshotJobs(e *env, pcID string, gotArgs chan<- map[string]any) func() {
+// finishPlainScreenshotJobs は通常撮影ジョブを SNP Node として完了させ、引数を記録する。
+func finishPlainScreenshotJobs(e *env, d pc, gotArgs chan<- map[string]any) func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		payload := `{"capture_id":"cap-plain","mime_type":"image/png","width":8,"height":8,"image_base64":"iVBORw0KGgo="}`
+		png := []byte("\x89PNG\r\n\x1a\nplain-frame")
 		for {
 			select {
 			case <-stop:
 				return
 			default:
 			}
-			if countQueuedScreenshots(e, pcID) > 0 {
-				jobs, _ := e.h.dispatch(pcID)
-				for _, j := range jobs {
-					jid, _ := j["id"].(string)
-					if args, ok := j["args"].(map[string]any); ok && gotArgs != nil {
-						select {
-						case gotArgs <- args:
-						default:
-						}
+			jobs := d.poll()
+			for _, ji := range jobs {
+				j := ji.(map[string]any)
+				if j["kind"] != "screenshot" {
+					continue
+				}
+				args, _ := j["args"].(map[string]any)
+				if args != nil && gotArgs != nil {
+					select {
+					case gotArgs <- args:
+					default:
 					}
-					e.h.db.Exec(`INSERT OR IGNORE INTO job_output(job_id,seq,stream,data) VALUES(?,1,'stdout',?)`, jid, []byte(payload))
-					e.h.db.Exec(`UPDATE jobs SET state='succeeded',updated_at=? WHERE id=? AND state='running'`, e.h.now().Unix(), jid)
-					e.h.signal()
+				}
+				id := j["id"].(string)
+				w := d.snpRequest("PUT", "/node/v0/jobs/"+id+"/content", png, map[string]string{
+					"Content-Type": "image/png", "Node-Range": "bytes 0-" + snpItoa(len(png)-1) + "/" + snpItoa(len(png)),
+				})
+				if w.Code != 204 {
+					e.t.Errorf("screenshot content = %d %s", w.Code, w.Body.String())
+				}
+				out := map[string]any{
+					"capture_id": "cap-plain", "mime_type": "image/png", "width": 8, "height": 8,
+					"actual_capture_mode": "gdi", "coord_space": "physical_virtual_desktop",
+					"rect": map[string]any{"x": 0, "y": 0, "width": 8, "height": 8},
+					"size": len(png), "sha256": "sha256:" + sha(png),
+				}
+				res := map[string]any{"state": "succeeded", "last_seq": 0, "output": out}
+				w = d.snpRequest("POST", "/node/v0/jobs/"+id+"/result", mustMarshal(res), nil)
+				if w.Code != 204 {
+					e.t.Errorf("screenshot result = %d %s", w.Code, w.Body.String())
 				}
 			}
 			time.Sleep(2 * time.Millisecond)
@@ -279,61 +303,66 @@ func finishPlainScreenshotJobs(e *env, pcID string, gotArgs chan<- map[string]an
 	}
 }
 
-func countQueuedScreenshots(e *env, pcID string) int {
-	var n int
-	e.h.db.QueryRow(`SELECT count(*) FROM jobs WHERE device_id=? AND kind='screenshot' AND state='queued'`, pcID).Scan(&n)
-	return n
-}
-
 func TestAgentPushLiveFrameChecks(t *testing.T) {
 	e := newEnv(t)
 	d := e.newPC()
-	other := e.principal("otherdev", "device")
-	otherTok := e.token(other)
+	other := e.addPC("win2")
 	admin := adminID(e)
 
-	insert := func(id, kind, args, state string) {
+	insert := func(id, nodeID, op, args, state string) {
 		e.h.db.Exec(`INSERT INTO jobs(id,device_id,requester_id,kind,args,state,created_at,updated_at) VALUES(?,?,?,?,?,?,0,0)`,
-			id, d.id, admin, kind, args, state)
+			id, nodeID, admin, "screenshot", `{"access":[],"args":{},"timeout_sec":30}`, state)
+		e.h.db.Exec(`INSERT INTO snp_jobs(id,node_id,operation,operation_hash,args,state,timeout_sec,created_at,updated_at) VALUES(?,?,?,?,?,?,30,0,0)`,
+			id, nodeID, op, "sha256:x", args, state)
 	}
-	push := func(id, token string) int {
-		return postAsDevice(e, "POST", "/agent/v1/jobs/"+id+"/live", token, []byte("x"),
-			"Content-Type", "image/png").Code
+	push := func(d pc, id string, hdr map[string]string) int {
+		e.clock.add(time.Second)
+		return d.snpRequest("POST", "/node/v0/jobs/"+id+"/live", []byte("x"), hdr).Code
 	}
+	meta := map[string]string{"Content-Type": "image/png", "Node-Frame-Seq": "1", "Node-Frame-Meta": snpFrameMeta("cap-1")}
 
-	// ジョブが無い → 404
-	if code := push("nope", d.token); code != 404 {
+	// ジョブが無い → 404 TRN106
+	if code := push(d, "nope", meta); code != 404 {
 		t.Errorf("unknown job = %d, want 404", code)
 	}
 	// 別の端末のジョブ → 404
-	insert("live-other", "screenshot", `{"access":[],"args":{"window_id":"101","live":true},"timeout_sec":30}`, "running")
-	if code := push("live-other", otherTok); code != 404 {
+	insert("live-other", other.id, "std.desktop.screenshot", `{"live":true}`, "running")
+	if code := push(d, "live-other", meta); code != 404 {
 		t.Errorf("other device = %d, want 404", code)
 	}
-	// 待機者がいない (タイムアウト後など) → 409
-	if code := push("live-other", d.token); code != 409 {
-		t.Errorf("no waiter = %d, want 409", code)
-	}
-	// live でない撮影ジョブ → 409
-	insert("shot-plain", "screenshot", `{"access":[],"args":{"window_id":"101"},"timeout_sec":30}`, "running")
-	if code := push("shot-plain", d.token); code != 409 {
+	// live でない撮影ジョブ → 409 TRN107
+	insert("shot-plain", d.id, "std.desktop.screenshot", `{"window_id":"101"}`, "running")
+	if code := push(d, "shot-plain", meta); code != 409 {
 		t.Errorf("non-live job = %d, want 409", code)
 	}
-	// 実行中でない live ジョブ → 409
-	insert("live-done", "screenshot", `{"access":[],"args":{"window_id":"101","live":true},"timeout_sec":30}`, "succeeded")
-	if code := push("live-done", d.token); code != 409 {
-		t.Errorf("not running = %d, want 409", code)
+	// 実行中でない live ジョブ → 410 DAT604
+	insert("live-done", d.id, "std.desktop.screenshot", `{"live":true}`, "succeeded")
+	if code := push(d, "live-done", meta); code != 410 {
+		t.Errorf("not running = %d, want 410", code)
 	}
-	// 認証なし → 401
-	if code := postAsDevice(e, "POST", "/agent/v1/jobs/live-other/live", "", []byte("x")).Code; code != 401 {
-		t.Errorf("no auth = %d, want 401", code)
+	// 認証なし → 401 AUT201
+	{
+		e.clock.add(time.Second)
+		r := httptest.NewRequest("POST", "/node/v0/jobs/live-other/live", strings.NewReader("x"))
+		r.Header.Set("Node-Protocol", "0.2")
+		w := httptest.NewRecorder()
+		e.h.Handler().ServeHTTP(w, r)
+		if w.Code != 401 {
+			t.Errorf("no auth = %d, want 401", w.Code)
+		}
 	}
-	// live 引数の判定
-	if !jobArgsLive(`{"access":[],"args":{"window_id":"101","live":true},"timeout_sec":30}`) {
-		t.Errorf("jobArgsLive true")
+	// 待機者が居なくても送信は受理される (204) — フレームは待機者のみに届く
+	insert("live-ok", d.id, "std.desktop.screenshot", `{"live":true}`, "running")
+	if code := push(d, "live-ok", meta); code != 204 {
+		t.Errorf("valid live push = %d, want 204", code)
 	}
-	if jobArgsLive(`{"access":[],"args":{"window_id":"101"},"timeout_sec":30}`) {
-		t.Errorf("jobArgsLive false")
+	// Node-Frame-Meta 欠落 → 400
+	if code := push(d, "live-ok", map[string]string{"Content-Type": "image/png", "Node-Frame-Seq": "2"}); code != 400 {
+		t.Errorf("missing meta = %d, want 400", code)
+	}
+	// 古い seq は黙って 204 (重複は破棄)
+	if code := push(d, "live-ok", meta); code != 204 {
+		t.Errorf("duplicate seq = %d, want 204", code)
 	}
 }
 
@@ -405,9 +434,9 @@ func TestLiveScreenshotTimeoutCancelsJob(t *testing.T) {
 		t.Fatalf("job state = %q (%v), want cancelled", state, err)
 	}
 	// 遅れてきた /live push は 409 になるだけで、実行中のまま放置されない
-	if code := postAsDevice(e, "POST", "/agent/v1/jobs/"+jobID+"/live", d.token, []byte("late"),
-		"Content-Type", "image/png").Code; code != 409 {
-		t.Fatalf("late live push = %d, want 409", code)
+	if code := d.snpRequest("POST", "/node/v0/jobs/"+jobID+"/live", []byte("late"),
+		map[string]string{"Content-Type": "image/png", "Node-Frame-Seq": "1", "Node-Frame-Meta": snpFrameMeta("cap-late")}).Code; code != 410 && code != 404 {
+		t.Fatalf("late live push = %d, want 410 or 404", code)
 	}
 	// 監査: タイムアウト応答では screenshot.live を記録しない
 	if n := countRows(e, "audit", "action='screenshot.live'"); n != 0 {

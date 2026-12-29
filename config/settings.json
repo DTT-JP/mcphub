@@ -368,5 +368,10 @@
     "default": 300,
     "min": 30,
     "max": 3600
+  },
+  "snp_e2ee_policy": {
+    "default": 0,
+    "min": 0,
+    "max": 2
   }
 }

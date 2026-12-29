@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -30,22 +29,7 @@ func (e *env) uploadSmall(token, name string, data []byte) string {
 }
 
 // addPC は名前を指定して端末を追加する(newPC は毎回 "win" なので2台目用)。
-func (e *env) addPC(name string) pc {
-	p := e.want(201, "POST", "/api/v1/pairing", "", `{"name":"`+name+`","kind":"device"}`)
-	e.reauth()
-	e.want(204, "POST", "/api/admin/pairing/approve", e.admin, `{"code":"`+p["code"].(string)+`"}`)
-	out := e.want(200, "GET", "/api/v1/pairing/"+p["id"].(string), "", "", "X-Poll-Secret", p["poll_secret"].(string))
-	d := pc{e: e, token: out["token"].(string)}
-	e.h.db.QueryRow(`SELECT id FROM principals WHERE name=? AND kind='device'`, name).Scan(&d.id)
-	d.beat()
-	return d
-}
-
-func (e *env) jobEvents(token, job string, payload map[string]any) *httptest.ResponseRecorder {
-	e.t.Helper()
-	b, _ := json.Marshal(payload)
-	return e.raw("POST", "/agent/v1/jobs/"+job+"/events", token, b)
-}
+func (e *env) addPC(name string) pc { return e.newPCNamed(name) }
 
 func TestDirectPushAndPull(t *testing.T) {
 	e := newEnv(t)
@@ -81,20 +65,20 @@ func TestDirectPushAndPull(t *testing.T) {
 		t.Fatal(args)
 	}
 	// 本文をストリームで送る(JSON/base64ではない)
-	if w := e.raw("PUT", "/agent/v1/jobs/"+job+"/content", d.token, data); w.Code != 204 {
+	if w := d.putContent(job, data); w.Code != 204 {
 		t.Fatalf("content: %d %s", w.Code, w.Body)
 	}
-	// 二度目は拒否
-	if w := e.raw("PUT", "/agent/v1/jobs/"+job+"/content", d.token, data); w.Code != 409 {
-		t.Fatalf("二重受信: %d", w.Code)
+	// 同じ範囲の再送は冪等 (204)
+	if w := d.putContent(job, data); w.Code != 204 {
+		t.Fatalf("再送: %d", w.Code)
 	}
 	// エージェントがハッシュとサイズを報告して完了
-	rep, _ := json.Marshal(map[string]any{"sha256": hexSum, "size": len(data)})
-	w := d.e.raw("POST", "/agent/v1/jobs/"+job+"/events", d.token,
-		[]byte(`{"seq":1,"state":"succeeded","stream":"stdout","data":"`+base64.StdEncoding.EncodeToString(rep)+`"}`))
+	rep, _ := json.Marshal(map[string]any{"sha256": "sha256:" + hexSum, "size": len(data)})
+	w := d.finishSucceeded(job, map[string]any{"sha256": "sha256:" + hexSum, "size": len(data)})
 	if w.Code != 204 {
 		t.Fatalf("event: %d %s", w.Code, w.Body)
 	}
+	_ = rep
 	jo := e.want(200, "GET", "/api/v1/jobs/"+job, tok, "")
 	if jo["state"] != "succeeded" {
 		t.Fatal(jo)
@@ -126,11 +110,10 @@ func TestDirectPushAndPull(t *testing.T) {
 	out = e.want(202, "POST", "/api/v1/devices/"+d.id+"/file-push", tok, `{"path":"C:/work/photo.bin","name":"x2.bin"}`)
 	job2 := out["job_id"].(string)
 	d.poll()
-	if w := e.raw("PUT", "/agent/v1/jobs/"+job2+"/content", d.token, data); w.Code != 204 {
+	if w := d.putContent(job2, data); w.Code != 204 {
 		t.Fatal(w.Code)
 	}
-	w = e.raw("POST", "/agent/v1/jobs/"+job2+"/events", d.token,
-		[]byte(`{"seq":1,"state":"succeeded","stream":"stdout","data":"`+base64.StdEncoding.EncodeToString([]byte(`{"sha256":"`+strings.Repeat("0", 64)+`","size":`+itoa(len(data))+`}`))+`"}`))
+	w = d.finishSucceeded(job2, map[string]any{"sha256": "sha256:" + strings.Repeat("0", 64), "size": len(data)})
 	if w.Code != 204 {
 		t.Fatal(w.Code)
 	}
@@ -141,11 +124,11 @@ func TestDirectPushAndPull(t *testing.T) {
 	out = e.want(202, "POST", "/api/v1/devices/"+d.id+"/file-push", tok, `{"path":"C:/work/photo.bin","name":"x3.bin"}`)
 	job3 := out["job_id"].(string)
 	d.poll()
-	w = e.raw("POST", "/agent/v1/jobs/"+job3+"/events", d.token,
-		[]byte(`{"seq":1,"state":"succeeded","stream":"stdout","data":"`+base64.StdEncoding.EncodeToString(rep)+`"}`))
+	w = d.finishSucceeded(job3, map[string]any{"sha256": "sha256:" + hexSum, "size": len(data)})
 	if w.Code != 204 {
 		t.Fatal(w.Code)
 	}
+	_ = rep
 	if jo := e.want(200, "GET", "/api/v1/jobs/"+job3, tok, ""); jo["state"] != "failed" {
 		t.Fatalf("本文なしで成功になった: %v", jo)
 	}
@@ -163,12 +146,11 @@ func TestDirectPushAndPull(t *testing.T) {
 	if pargs["sha256"] != hexSum || pargs["size"].(float64) != float64(len(data)) || pargs["if_match"] != "" || pargs["path"] != "C:/out/copy.bin" {
 		t.Fatal(pargs)
 	}
-	w = e.raw("GET", "/agent/v1/jobs/"+job4+"/content", d.token, nil)
+	w = d.getContent(job4)
 	if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), data) {
 		t.Fatalf("pull content: %d %d", w.Code, len(w.Body.Bytes()))
 	}
-	w = e.raw("POST", "/agent/v1/jobs/"+job4+"/events", d.token,
-		[]byte(`{"seq":1,"state":"succeeded","stream":"stdout","data":"`+base64.StdEncoding.EncodeToString(rep)+`"}`))
+	w = d.finishSucceeded(job4, map[string]any{"sha256": "sha256:" + hexSum, "size": len(data)})
 	if w.Code != 204 {
 		t.Fatal(w.Code)
 	}
@@ -182,7 +164,7 @@ func TestDirectPushAndPull(t *testing.T) {
 	e.want(400, "POST", "/api/v1/devices/"+d.id+"/file-pull", tok, `{"file_id":"`+fi.FileID+`","path":"C:/out/evil."}`)
 	// 別のPCの端末トークンでは本文を取れない
 	other := e.addPC("win2")
-	if w := e.raw("GET", "/agent/v1/jobs/"+job4+"/content", other.token, nil); w.Code != 404 {
+	if w := other.getContent(job4); w.Code != 404 {
 		t.Fatalf("他人のジョブの本文: %d", w.Code)
 	}
 	// 通常の deviceFile は if_match 形式を検証する
@@ -199,7 +181,7 @@ func TestDirectPushAndPull(t *testing.T) {
 	}
 	e.reauth()
 	stopID := e.want(201, "POST", "/api/admin/stops", e.admin, `{"scope":"principal","target":"`+ai.ID+`"}`)["id"].(string)
-	if w := e.raw("GET", "/agent/v1/jobs/"+job5+"/content", d.token, nil); w.Code != 403 {
+	if w := d.getContent(job5); w.Code != 403 {
 		t.Fatalf("停止中の本文取得: %d %s", w.Code, w.Body)
 	}
 	e.want(204, "DELETE", "/api/admin/stops/"+stopID, e.admin, "")
@@ -220,7 +202,7 @@ func TestTransferSizeLimitAndCancel(t *testing.T) {
 	job := out["job_id"].(string)
 	d.poll()
 	big := bytes.Repeat([]byte("a"), 1048576+1)
-	if w := e.raw("PUT", "/agent/v1/jobs/"+job+"/content", d.token, big); w.Code != 413 {
+	if w := d.putContent(job, big); w.Code != 413 {
 		t.Fatalf("上限超え: %d", w.Code)
 	}
 	// 途中の一時ファイルが残らない
@@ -232,15 +214,15 @@ func TestTransferSizeLimitAndCancel(t *testing.T) {
 	job2 := out["job_id"].(string)
 	d.poll()
 	small := []byte("hello")
-	if w := e.raw("PUT", "/agent/v1/jobs/"+job2+"/content", d.token, small); w.Code != 204 {
+	if w := d.putContent(job2, small); w.Code != 204 && w.Code != 202 {
 		t.Fatal(w.Code)
 	}
 	e.want(202, "DELETE", "/api/v1/jobs/"+job2, tok, "")
-	jobs, cancel := e.h.dispatch(d.id)
+	jobs, cancel := d.pollCancel()
 	if len(jobs) != 0 || len(cancel) != 1 || cancel[0] != job2 {
 		t.Fatal(jobs, cancel)
 	}
-	e.jobEvents(d.token, job2, map[string]any{"seq": 1, "state": "cancelled"})
+	d.snpLegacyEvent(job2, map[string]any{"seq": 1, "state": "cancelled"})
 	if jo := e.want(200, "GET", "/api/v1/jobs/"+job2, tok, ""); jo["state"] != "cancelled" {
 		t.Fatal(jo)
 	}

@@ -147,15 +147,6 @@ func (h *Hub) wrap(level string, fn handler) http.HandlerFunc {
 			case r.Pattern == putPattern && s.Kind != "device":
 				large = h.defs["device_file_max_bytes"].Max
 				readTimeout = h.seconds("upload_part_timeout_sec")
-			case r.Pattern == eventPattern && s.Kind == "device":
-				large = h.defs["screenshot_max_bytes"].Max * 2
-				readTimeout = h.seconds("upload_part_timeout_sec")
-			case r.Pattern == "POST "+agentLivePattern && s.Kind == "device":
-				large = h.defs["screenshot_max_bytes"].Max
-				readTimeout = h.seconds("upload_part_timeout_sec")
-			case r.Pattern == "PUT "+agentContentPattern && s.Kind == "device":
-				large = h.defs["transfer_max_bytes"].Max
-				readTimeout = h.seconds("transfer_timeout_sec")
 			case (r.Pattern == "POST /api/v1/files/text" || r.Pattern == "PUT /api/v1/files/{id}/text") && s.Kind != "device":
 				large = h.defs["shared_text_max_bytes"].Max
 				readTimeout = time.Minute
@@ -257,9 +248,6 @@ func (h *Hub) Handler() http.Handler {
 		"POST /api/v1/devices/{id}/jobs":                        {"api", h.createJob},
 		"POST /api/v1/devices/{id}/file-push":                   {"api", h.filePush},
 		"POST /api/v1/devices/{id}/file-pull":                   {"api", h.filePull},
-		"PUT " + agentContentPattern:                            {"agent", h.agentPushContent},
-		"GET " + agentContentPattern:                            {"agent", h.agentPullContent},
-		"POST " + agentLivePattern:                              {"agent", h.agentPushLiveFrame},
 		"GET /api/v1/jobs/{id}":                                 {"api", h.getJob},
 		"DELETE /api/v1/jobs/{id}":                              {"api", h.cancelJob},
 		"GET /api/v1/devices/{id}/files":                        {"api", h.deviceFile("file.read", "file_read")},
@@ -267,9 +255,6 @@ func (h *Hub) Handler() http.Handler {
 		"DELETE /api/v1/devices/{id}/files":                     {"api", h.deviceFile("file.delete", "file_delete")},
 		"POST /api/v1/ai/tasks":                                 {"api", h.createAITask},
 		"GET /api/v1/ai/tasks/{id}":                             {"api", h.getAITask},
-		"GET /agent/v1/poll":                                    {"agent", h.poll},
-		"POST /agent/v1/heartbeat":                              {"agent", h.heartbeat},
-		eventPattern:                                            {"agent", h.jobEvent},
 		"GET /api/v1/files":                                     {"api", h.listFiles},
 		"GET /api/v1/files/stats":                               {"api", h.fileStats},
 		"GET /api/v1/files/{id}":                                {"api", h.getFile},
@@ -370,9 +355,50 @@ func (h *Hub) Handler() http.Handler {
 		"GET /api/admin/badges":                                 {"admin", h.adminBadges},
 		"GET /api/admin/screen/logs":                            {"admin", h.adminListScreenLogs},
 		"GET /api/admin/screen/logs/{id}":                       {"admin", h.adminGetScreenLog},
+		// Suzume Node Protocol v0.2 管理 API (ペアリング承認・ノード・マニフェスト承認)
+		"GET /api/admin/snp/pairings":                            {"admin", h.adminSNPPairings},
+		"POST /api/admin/snp/pairings/{id}/approve":              {"admin", h.adminSNPApprove},
+		"POST /api/admin/snp/pairings/{id}/deny":                 {"admin", h.adminSNPDeny},
+		"GET /api/admin/snp/nodes":                               {"admin", h.adminSNPNodes},
+		"DELETE /api/admin/snp/nodes/{id}":                       {"admin", h.adminSNPRevoke},
+		"GET /api/admin/snp/nodes/{id}/manifest":                 {"admin", h.adminSNPManifest},
+		"PUT /api/admin/snp/nodes/{id}/manifest/operations/{op}": {"admin", h.adminSNPManifestOp},
+		"PUT /api/admin/snp/nodes/{id}/manifest/docs/{doc}":      {"admin", h.adminSNPManifestDoc},
+		"GET /api/admin/snp/requests":                            {"admin", h.adminSNPRequests},
+		"POST /api/admin/snp/requests/{id}":                      {"admin", h.adminSNPResolveRequest},
 	} {
 		m.HandleFunc(pattern, h.wrap(rt.level, rt.fn))
 	}
+	// ---- Suzume Node Protocol v0.2 /node/v0 (署名認証。Bearer は使わない) ----
+	setupNode := snpPolicy{resolve: nodeKeyResolver, setup: true}
+	prodNode := snpPolicy{resolve: nodeKeyResolver}
+	m.HandleFunc("GET /.well-known/suzume-node", h.snpDiscovery)
+	m.HandleFunc("POST /node/v0/pair", h.snpEndpoint(snpPolicy{unsigned: true, setup: true}, h.snpPairCreate))
+	m.HandleFunc("POST /node/v0/pair/{id}/reveal", h.snpEndpoint(snpPolicy{unsigned: true, setup: true}, h.snpPairReveal))
+	m.HandleFunc("GET /node/v0/pair/{id}", h.snpEndpoint(snpPolicy{unsigned: true, setup: true}, h.snpPairStatus))
+	m.HandleFunc("GET /node/v0/keys", h.snpEndpoint(setupNode, h.snpKeysGet))
+	m.HandleFunc("PUT /node/v0/keys", h.snpEndpoint(setupNode, h.snpKeysPut))
+	m.HandleFunc("GET /node/v0/e2ee", h.snpEndpoint(setupNode, h.snpE2EEGet))
+	m.HandleFunc("PUT /node/v0/e2ee", h.snpEndpoint(setupNode, h.snpE2EEPut))
+	m.HandleFunc("POST /node/v0/ping", h.snpEndpoint(setupNode, h.snpPing))
+	m.HandleFunc("POST /node/v0/heartbeat", h.snpEndpoint(prodNode, h.snpHeartbeat))
+	m.HandleFunc("GET /node/v0/manifest", h.snpEndpoint(prodNode, h.snpManifestGet))
+	m.HandleFunc("PUT /node/v0/manifest", h.snpEndpoint(prodNode, h.snpManifestPut))
+	m.HandleFunc("GET /node/v0/jobs", h.snpEndpoint(prodNode, h.snpJobsPoll))
+	m.HandleFunc("POST /node/v0/jobs/{id}/ack", h.snpEndpoint(prodNode, h.snpJobAck))
+	m.HandleFunc("POST /node/v0/jobs/{id}/events", h.snpEndpoint(prodNode, h.snpJobEvents))
+	m.HandleFunc("POST /node/v0/jobs/{id}/result", h.snpEndpoint(prodNode, h.snpJobResult))
+	m.HandleFunc("GET /node/v0/jobs/{id}/content", h.snpEndpoint(prodNode, h.snpJobContent))
+	m.HandleFunc("PUT /node/v0/jobs/{id}/content", h.snpEndpoint(prodNode, h.snpJobContent))
+	m.HandleFunc("POST /node/v0/jobs/{id}/live", h.snpEndpoint(prodNode, h.snpLivePush))
+	m.HandleFunc("POST /node/v0/requests", h.snpEndpoint(prodNode, h.snpRequestsCreate))
+	m.HandleFunc("GET /node/v0/requests/{id}", h.snpEndpoint(prodNode, h.snpRequestGet))
+	m.HandleFunc("DELETE /node/v0/requests/{id}", h.snpEndpoint(prodNode, h.snpRequestDelete))
+	m.HandleFunc("POST /node/v0/events", h.snpEndpoint(prodNode, h.snpNodeEvents))
+	m.HandleFunc("/node/v0/", h.snpUnknownEndpoint)
+	m.HandleFunc("/node/", h.snpUnsupportedVersion)
+	m.HandleFunc("/agent/v1/", h.snpLegacyAgentGone)
+	// ---- end /node/v0 ----
 	m.HandleFunc("GET /.well-known/oauth-protected-resource", h.resourceMetadata)
 	m.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", h.resourceMetadata)
 	m.HandleFunc("GET /.well-known/oauth-authorization-server", h.serverMetadata)
