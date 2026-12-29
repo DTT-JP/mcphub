@@ -116,6 +116,8 @@ var (
 	pGetCurrentThreadId   = modKernel32.NewProc("GetCurrentThreadId")
 	pGetModuleHandleW     = modKernel32.NewProc("GetModuleHandleW")
 	pTerminateProcess     = modKernel32.NewProc("TerminateProcess")
+	pGetProcessTimes      = modKernel32.NewProc("GetProcessTimes")
+	pRegisterClipboardFmt = modUser32.NewProc("RegisterClipboardFormatW")
 	pGlobalAlloc          = modKernel32.NewProc("GlobalAlloc")
 	pGlobalLock           = modKernel32.NewProc("GlobalLock")
 	pGlobalUnlock         = modKernel32.NewProc("GlobalUnlock")

@@ -22,7 +22,7 @@ const (
 
 	// captureModeEnvVar はエージェント常駐プロセス全体で撮影方式を固定する環境変数。
 	// 値は auto / wgc / gdi。知らない値は無視して auto 扱い。
-	captureModeEnvVar = "MCPHUB_AGENT_CAPTURE_MODE"
+	captureModeEnvVar = "SAGENT_CAPTURE_MODE"
 
 	// 撮影対象の種類 (capturePlan.TargetKind)。
 	captureTargetWindow  = "window"
@@ -92,7 +92,7 @@ func normalizeCaptureMode(mode string) (string, error) {
 	return "", jobErr("bad_args", "capture_mode は auto / wgc / gdi にしてください")
 }
 
-// captureModeFromEnv は環境変数 MCPHUB_AGENT_CAPTURE_MODE を読む。
+// captureModeFromEnv は環境変数 SAGENT_CAPTURE_MODE を読む。
 // 知らない値は無視して「指定なし」にする (エージェントの起動を止めない)。
 func captureModeFromEnv() string {
 	m, err := normalizeCaptureMode(os.Getenv(captureModeEnvVar))

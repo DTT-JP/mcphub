@@ -366,6 +366,9 @@ func (h *Hub) Handler() http.Handler {
 		"PUT /api/admin/snp/nodes/{id}/manifest/docs/{doc}":      {"admin", h.adminSNPManifestDoc},
 		"GET /api/admin/snp/requests":                            {"admin", h.adminSNPRequests},
 		"POST /api/admin/snp/requests/{id}":                      {"admin", h.adminSNPResolveRequest},
+		"POST /api/admin/snp/nodes/{id}/jobs":                    {"admin", h.adminSNPSubmitJob},
+		"GET /api/admin/snp/jobs/{id}":                           {"admin", h.adminSNPGetJob},
+		"GET /api/admin/snp/jobs/{id}/content":                   {"admin", h.adminSNPJobContent},
 	} {
 		m.HandleFunc(pattern, h.wrap(rt.level, rt.fn))
 	}

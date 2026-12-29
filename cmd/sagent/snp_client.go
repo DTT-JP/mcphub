@@ -99,6 +99,7 @@ type snpDoOpts struct {
 	noBind    bool // do not expect "signature";req binding (responses to unsigned requests)
 	noVerify  bool // for tests only
 	extraSign map[string]string
+	e2eeType  string // overrides the Node-E2EE type= media type when E2EE is applied
 }
 
 type snpResp struct {
@@ -177,6 +178,9 @@ func (c *snpClient) doOnce(ctx context.Context, method, pathWithQuery string, bo
 			ek := c.e2eeKey
 			c.mu.Unlock()
 			innerType := headers["content-type"]
+			if opts.e2eeType != "" {
+				innerType = opts.e2eeType
+			}
 			if innerType == "" {
 				innerType = "application/json"
 			}

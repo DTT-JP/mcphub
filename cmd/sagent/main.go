@@ -84,8 +84,8 @@ func main() {
 	checkUpdate := flag.Bool("check-update", false, "DTT-JP/mcphub Releases で更新の有無だけ確認する")
 	elevatedAction := flag.String("elevated", "", "昇格ヘルパーとして実行する管理アクション (register-task / unregister-task / restart)")
 	elevatedLaunch := flag.Bool("elevated-launch", false, "内部用: 自動昇格再起動済みマーカー")
-	manifestURL := flag.String("manifest", os.Getenv("MCPHUB_UPDATE_MANIFEST"), "更新マニフェストの HTTPS URL (省略時は DTT-JP/mcphub Releases)")
-	pubKey := flag.String("pubkey", os.Getenv("MCPHUB_UPDATE_PUBKEY"), "Ed25519 公開鍵 (hex、任意)")
+	manifestURL := flag.String("manifest", firstEnv("SAGENT_UPDATE_MANIFEST", "MCPHUB_UPDATE_MANIFEST"), "更新マニフェストの HTTPS URL (省略時は DTT-JP/mcphub Releases)")
+	pubKey := flag.String("pubkey", firstEnv("SAGENT_UPDATE_PUBKEY", "MCPHUB_UPDATE_PUBKEY"), "Ed25519 公開鍵 (hex、任意)")
 	flag.Parse()
 	if *version {
 		cliPrint("sagent "+agentVersion, *consoleMode)
@@ -210,6 +210,16 @@ func main() {
 		time.Sleep(150 * time.Millisecond) // トレイアイコンを片付けてから終わる
 	}
 	lg.Println("exit")
+}
+
+// firstEnv returns the first non-empty environment value among names.
+func firstEnv(names ...string) string {
+	for _, n := range names {
+		if v := strings.TrimSpace(os.Getenv(n)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func newFileLogger(dir string) *log.Logger {

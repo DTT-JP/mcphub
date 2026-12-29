@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"mcphub/internal/snp"
 )
@@ -107,17 +108,50 @@ func sNum(m map[string]any, k string) (float64, bool) {
 
 func (a *Agent) snpNodeInfo(s *snpSession) map[string]any {
 	elevated := snpIsElevated()
+	defCharset := "utf-8"
+	if runtime.GOOS == "windows" {
+		defCharset = "windows-31j"
+	}
+	tz := ""
+	if loc, err := time.LoadLocation("Local"); err == nil {
+		tz = loc.String()
+	}
 	info := map[string]any{
-		"os": runtime.GOOS, "arch": runtime.GOARCH, "hostname": hostnameOr("node"),
+		"os": runtime.GOOS, "arch": runtime.GOARCH, "hostname": hostnameOr("node"), "timezone": tz,
 		"software": snpSoftware, "elevated": elevated,
-		"default_charset":    map[string]string{"windows": "windows-31j", "darwin": "utf-8"}[runtime.GOOS],
+		"default_charset":    defCharset,
 		"supported_charsets": []string{"utf-8", "windows-31j", "shift_jis", "euc-jp", "iso-2022-jp", "utf-16le", "utf-16be", "iso-8859-1", "ascii"},
 		"features":           map[string]bool{"std.input.overlay": s.overlayAvailable()},
 		"limits": map[string]any{
 			"screenshot_max_bytes": 20 << 20, "content_max_bytes": 1 << 30, "chunk_max_bytes": 8 << 20, "frame_max_bytes": 8 << 20,
 		},
 	}
+	if b, ok := a.backend.(interface{ CaptureBackends() []string }); ok {
+		info["capture_backends"] = b.CaptureBackends()
+	}
 	return info
+}
+
+// snpShellExecLegacyWin routes auto/cmd shell jobs without env/stdin/args
+// through the legacy Windows backend Command (cmd.exe /D /S /C, explorer
+// token de-escalation for elevated=false, Job Object process-tree kill).
+func (a *Agent) snpShellExecLegacyWin(ctx context.Context, command, cwd string, elevated bool, em *snpEmitter) (map[string]any, *snp.EngineError) {
+	code, err := a.backend.Command(ctx, CommandReq{Command: command, Cwd: cwd, Elevated: elevated}, func(stream string, data []byte) {
+		if stream == "stdout" || stream == "stderr" {
+			em.output(stream, data)
+		}
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, snp.NewError("JOB505", "cancelled")
+		}
+		return nil, jobErrToSNP(err)
+	}
+	out := map[string]any{"exit_code": code, "shell_used": "cmd"}
+	if code != 0 {
+		return out, snp.NewError("OPS708", "command exited non-zero")
+	}
+	return out, nil
 }
 
 // ---- std.shell.exec ----
@@ -156,6 +190,32 @@ func (a *Agent) snpShellExec(ctx context.Context, args map[string]any, em *snpEm
 		if runtime.GOOS != "windows" && os.Geteuid() == 0 {
 			return nil, snp.NewError("OPS707", "cannot de-escalate from root")
 		}
+	}
+	usedShell := shell
+	if shell == "auto" {
+		if runtime.GOOS == "windows" {
+			usedShell = "cmd"
+		} else {
+			usedShell = "sh"
+		}
+	}
+	_, hasEnv := args["env"].(map[string]any)
+	var stdinData []byte
+	if sb64 := sStr(args, "stdin_base64"); sb64 != "" {
+		if d, err := base64.StdEncoding.DecodeString(sb64); err == nil {
+			stdinData = d
+		}
+	} else if st := sStr(args, "stdin"); st != "" {
+		stdinData = []byte(st)
+	}
+	// Windows auto/cmd without args/env/stdin keeps full legacy parity:
+	// cmd.exe /D /S /C, de-escalation via the explorer token, Job Object kill.
+	if runtime.GOOS == "windows" && (shell == "auto" || shell == "cmd") && len(argList) == 0 && len(stdinData) == 0 && !hasEnv {
+		return a.snpShellExecLegacyWin(ctx, command, cwd, elevated, em)
+	}
+	if runtime.GOOS == "windows" && !elevated && snpIsElevated() {
+		// This generic path cannot drop privileges; fail closed (SNP OPS707).
+		return nil, snp.NewError("OPS707", "cannot de-escalate on Windows for this shell/env combination")
 	}
 	var cmd *exec.Cmd
 	switch shell {
@@ -215,14 +275,6 @@ func (a *Agent) snpShellExec(ctx context.Context, args map[string]any, em *snpEm
 		}
 		cmd.Env = env
 	}
-	var stdinData []byte
-	if sb64 := sStr(args, "stdin_base64"); sb64 != "" {
-		if d, err := base64.StdEncoding.DecodeString(sb64); err == nil {
-			stdinData = d
-		}
-	} else if st := sStr(args, "stdin"); st != "" {
-		stdinData = []byte(st)
-	}
 	if len(stdinData) > 0 {
 		cmd.Stdin = bytes.NewReader(stdinData)
 	}
@@ -243,17 +295,12 @@ func (a *Agent) snpShellExec(ctx context.Context, args map[string]any, em *snpEm
 		_ = outBuf
 		_ = errBuf
 		if err == nil {
-			return map[string]any{"exit_code": 0, "shell_used": shell}, nil
+			return map[string]any{"exit_code": 0, "shell_used": usedShell}, nil
 		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
 			code := ee.ExitCode()
-			out := map[string]any{"exit_code": code, "shell_used": shell}
-			if runtime.GOOS != "windows" {
-				out["signal"] = ""
-			} else {
-				out["signal"] = ""
-			}
+			out := map[string]any{"exit_code": code, "shell_used": usedShell, "signal": ""}
 			if code != 0 {
 				return out, snp.NewError("OPS708", "command exited non-zero")
 			}
@@ -276,6 +323,62 @@ func (w *snpStreamWriter) Write(p []byte) (int, error) {
 // ---- std.fs.* ----
 
 type fsPath struct{ native string }
+
+// validateWindowsFSAlias validates a Windows path using the legacy strict rules
+// (drive letter, reserved names, ADS, trailing dots/spaces, wildcards, ..).
+// It returns the normalized "C:/a/b" form or an SNP OPS701 error.
+func validateWindowsFSAlias(p string) (string, *snp.EngineError) {
+	norm, err := ValidatePath(strings.ReplaceAll(p, `\`, "/"))
+	if err != nil {
+		return "", snp.NewError("OPS701", err.Error())
+	}
+	return norm, nil
+}
+
+// verifyRealPathWindows opens the existing target and checks that its final OS
+// path matches the requested path (blocks symlink/junction/short-name escapes).
+func verifyRealPathWindows(norm string) *snp.EngineError {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	osP, err := osPathOf(norm)
+	if err != nil {
+		return snp.NewError("OPS701", err.Error())
+	}
+	f, err := os.Open(osP)
+	if err != nil {
+		return snpOSError(err)
+	}
+	defer f.Close()
+	fp, err := finalPathOf(f)
+	if err != nil {
+		return snp.NewError("OPS701", "cannot verify the real path")
+	}
+	w, err := winPathOf(fp)
+	if err != nil || !EqualFoldPath(norm, w) {
+		return snp.NewError("OPS701", "real path differs from the requested path (link/junction/short name)")
+	}
+	return nil
+}
+
+// verifyParentWindows checks the parent directory's real path when it exists.
+func verifyParentWindows(norm string) *snp.EngineError {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	parent := ParentPath(norm)
+	if parent == "" {
+		return nil
+	}
+	osP, err := osPathOf(parent)
+	if err != nil {
+		return nil
+	}
+	if _, statErr := os.Stat(osP); statErr != nil {
+		return nil
+	}
+	return verifyRealPathWindows(parent)
+}
 
 func snpResolvePath(args map[string]any) (fsPath, *snp.EngineError) {
 	mode := sStr(args, "path_mode")
@@ -301,13 +404,27 @@ func snpResolvePath(args map[string]any) (fsPath, *snp.EngineError) {
 		if !pathWithin(base, native) {
 			return fsPath{}, snp.NewError("OPS701", "path escapes the mount")
 		}
+		if runtime.GOOS == "windows" {
+			norm, e := validateWindowsFSAlias(native)
+			if e != nil {
+				return fsPath{}, e
+			}
+			native = norm
+		}
 		return fsPath{native: native}, nil
 	case "native":
 		p := sStr(args, "path")
-		if !filepath.IsAbs(p) || strings.Contains(p, "..") {
+		if runtime.GOOS == "windows" {
+			norm, e := validateWindowsFSAlias(p)
+			if e != nil {
+				return fsPath{}, e
+			}
+			return fsPath{native: norm}, nil
+		}
+		if !filepath.IsAbs(p) || strings.Contains(p, "..") || strings.ContainsAny(p, "\x00") {
 			return fsPath{}, snp.NewError("OPS701", "native path must be absolute without traversal")
 		}
-		return fsPath{native: p}, nil
+		return fsPath{native: filepath.Clean(p)}, nil
 	}
 	return fsPath{}, snp.NewError("OPS701", "invalid path_mode")
 }
@@ -328,6 +445,9 @@ func pathWithin(base, p string) bool {
 func snpFSList(args map[string]any) (map[string]any, *snp.EngineError) {
 	p, e := snpResolvePath(args)
 	if e != nil {
+		return nil, e
+	}
+	if e := verifyRealPathWindows(p.native); e != nil {
 		return nil, e
 	}
 	ents, err := os.ReadDir(p.native)
@@ -380,6 +500,15 @@ func snpFSStat(args map[string]any) (map[string]any, *snp.EngineError) {
 	if e != nil {
 		return nil, e
 	}
+	if runtime.GOOS == "windows" {
+		if _, statErr := os.Lstat(p.native); statErr == nil {
+			if verr := verifyRealPathWindows(p.native); verr != nil {
+				return nil, verr
+			}
+		} else if os.IsNotExist(statErr) {
+			return map[string]any{"exists": false}, nil
+		}
+	}
 	st, err := os.Lstat(p.native)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -426,6 +555,11 @@ func (a *Agent) snpFSRead(ctx context.Context, s *snpSession, job snp.Job, em *s
 	if e != nil {
 		return nil, e
 	}
+	if runtime.GOOS == "windows" {
+		if verr := verifyRealPathWindows(p.native); verr != nil {
+			return nil, verr
+		}
+	}
 	st, err := os.Stat(p.native)
 	if err != nil {
 		return nil, snpOSError(err)
@@ -438,6 +572,9 @@ func (a *Agent) snpFSRead(ctx context.Context, s *snpSession, job snp.Job, em *s
 		return nil, snpOSError(err)
 	}
 	size := st.Size()
+	if size > 1<<30 {
+		return nil, snp.NewError("OPS719", "file exceeds content_max_bytes")
+	}
 	offset := int64(0)
 	if v, ok := sNum(args, "offset"); ok && v > 0 {
 		offset = int64(v)
@@ -511,7 +648,10 @@ func (a *Agent) snpFSWrite(ctx context.Context, s *snpSession, job snp.Job) (map
 	if v, ok := sNum(content, "size"); ok {
 		size = int64(v)
 	}
-	wantSHA := strings.ToLower(sStr(content, "sha256"))
+	wantSHA := strings.ToLower(strings.TrimSpace(sStr(content, "sha256")))
+	if wantSHA != "" && !strings.HasPrefix(wantSHA, "sha256:") {
+		wantSHA = "sha256:" + wantSHA
+	}
 	ifMode := sStr(args, "if_mode")
 	if ifMode == "" {
 		if sStr(args, "if_match") != "" {
@@ -520,17 +660,31 @@ func (a *Agent) snpFSWrite(ctx context.Context, s *snpSession, job snp.Job) (map
 			ifMode = "create_only"
 		}
 	}
+	if verr := verifyParentWindows(p.native); verr != nil {
+		return nil, verr
+	}
 	// Pre-check the target condition before downloading.
 	var existingSHA string
 	_, statErr := os.Lstat(p.native)
 	exists := statErr == nil
+	if exists {
+		if verr := verifyRealPathWindows(p.native); verr != nil {
+			return nil, verr
+		}
+		if st, serr := os.Stat(p.native); serr == nil && st.IsDir() {
+			return nil, snp.NewError("OPS714", "a directory exists at the target path")
+		}
+	}
 	switch ifMode {
 	case "create_only":
 		if exists {
 			return nil, snp.NewError("OPS714", "target already exists")
 		}
 	case "if_match":
-		wantMatch := strings.ToLower(sStr(args, "if_match"))
+		wantMatch := strings.ToLower(strings.TrimSpace(sStr(args, "if_match")))
+		if wantMatch != "" && !strings.HasPrefix(wantMatch, "sha256:") {
+			wantMatch = "sha256:" + wantMatch
+		}
 		if !exists {
 			return nil, snp.NewError("DAT603", "target does not exist in if_match mode")
 		}
@@ -548,18 +702,35 @@ func (a *Agent) snpFSWrite(ctx context.Context, s *snpSession, job snp.Job) (map
 	}
 	data, err := s.getContentFull(ctx, job.ID, size)
 	if err != nil {
+		if ae, ok := err.(*snpAPIError); ok {
+			return nil, snp.NewError(ae.Obj.Code, ae.Obj.Detail)
+		}
 		return nil, snp.NewError("DAT606", "content download failed: "+err.Error())
 	}
 	gotSHA := "sha256:" + sha256Hex(data)
 	if wantSHA != "" && wantSHA != gotSHA {
 		return nil, snp.NewError("DAT601", "downloaded content sha256 mismatch")
 	}
+	if int64(len(data)) != size {
+		return nil, snp.NewError("DAT601", "downloaded content size mismatch")
+	}
 	if err := os.MkdirAll(filepath.Dir(p.native), 0o755); err != nil {
 		return nil, snpOSError(err)
 	}
 	tmp := p.native + ".sagent-tmp-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return nil, snpOSError(err)
+	tf, werr := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if werr == nil {
+		_, werr = tf.Write(data)
+		if werr == nil {
+			werr = tf.Sync()
+		}
+		if cerr := tf.Close(); werr == nil {
+			werr = cerr
+		}
+	}
+	if werr != nil {
+		_ = os.Remove(tmp)
+		return nil, snpOSError(werr)
 	}
 	defer os.Remove(tmp)
 	if ifMode == "create_only" {
@@ -634,6 +805,12 @@ func snpFSMove(args map[string]any) (map[string]any, *snp.EngineError) {
 	if e != nil {
 		return nil, e
 	}
+	if verr := verifyParentWindows(src.native); verr != nil {
+		return nil, verr
+	}
+	if verr := verifyParentWindows(dst.native); verr != nil {
+		return nil, verr
+	}
 	if _, err := os.Lstat(src.native); err != nil {
 		if os.IsNotExist(err) {
 			return nil, snp.NewError("OPS716", "source does not exist")
@@ -665,6 +842,9 @@ func snpFSDelete(args map[string]any) (map[string]any, *snp.EngineError) {
 	p, e := snpResolvePath(args)
 	if e != nil {
 		return nil, e
+	}
+	if verr := verifyParentWindows(p.native); verr != nil {
+		return nil, verr
 	}
 	st, err := os.Lstat(p.native)
 	if err != nil {
@@ -744,16 +924,25 @@ func (a *Agent) snpScreenshot(ctx context.Context, s *snpSession, job snp.Job, e
 		req.MaxWidth = int(v)
 	}
 	if v, ok := sNum(args, "max_bytes"); ok {
+		if v < 1024 {
+			return nil, snp.NewError("TRN101", "max_bytes must be >= 1024")
+		}
 		req.MaxBytes = int64(v)
 	}
 	if live {
 		fps := 5
 		maxFrames := 0
 		if lo, ok := args["live_options"].(map[string]any); ok {
-			if v, ok := sNum(lo, "fps"); ok && v >= 1 && v <= 10 {
+			if v, ok := sNum(lo, "fps"); ok {
+				if v < 1 || v > 10 {
+					return nil, snp.NewError("TRN101", "live_options.fps must be 1..10")
+				}
 				fps = int(v)
 			}
-			if v, ok := sNum(lo, "max_frames"); ok && v >= 1 {
+			if v, ok := sNum(lo, "max_frames"); ok {
+				if v < 1 {
+					return nil, snp.NewError("TRN101", "live_options.max_frames must be >= 1")
+				}
 				maxFrames = int(v)
 			}
 		}
@@ -792,9 +981,37 @@ func (a *Agent) snpLiveStream(ctx context.Context, s *snpSession, job snp.Job, r
 	seq := 0
 	framesSent := 0
 	stopped := "max_frames"
+	s.c.mu.Lock()
+	e2eeLive := s.c.mode == "e2ee" && s.c.peerE2EE != nil
+	s.c.mu.Unlock()
+	buildMetaJSON := func(shot *shotOut) ([]byte, snp.LiveFrameMeta) {
+		meta := snp.LiveFrameMeta{
+			CaptureID: shot.CaptureID, Width: shot.Width, Height: shot.Height, Rect: shot.Rect,
+			WindowTitle: shot.WindowTitle, App: shot.App, MimeType: shot.MimeType,
+			ActualCaptureMode: shot.ActualCaptureMode, CaptureFallbackReason: shot.CaptureFallbackReason,
+			CoordSpace: shot.CoordSpace,
+		}
+		if e2eeLive {
+			// E2EE live frames omit Node-Frame-Meta: 4B BE len + meta JSON + image.
+			for i := 0; i < 8; i++ {
+				b, _ := json.Marshal(meta)
+				if len(b) <= 16384 {
+					return b, meta
+				}
+				if len(meta.WindowTitle) > 0 {
+					meta.WindowTitle = trimUTF8Half(meta.WindowTitle)
+					continue
+				}
+				meta.App = ""
+			}
+			b, _ := json.Marshal(meta)
+			return b, meta
+		}
+		return nil, meta
+	}
 loop:
 	for {
-		if maxFrames > 0 && seq >= maxFrames {
+		if maxFrames > 0 && framesSent >= maxFrames {
 			stopped = "max_frames"
 			break
 		}
@@ -804,23 +1021,43 @@ loop:
 			break loop
 		case <-time.After(interval):
 		}
+		if em.cancelRequested() {
+			stopped = "cancelled"
+			break
+		}
 		shot, serr := s.desktop.Screenshot(ctx, req)
 		if serr != nil {
 			return map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": seq, "stopped_reason": "error"}, serr
 		}
-		seq++
+		nextSeq := seq + 1
 		meta := snp.LiveFrameMeta{
 			CaptureID: shot.CaptureID, Width: shot.Width, Height: shot.Height, Rect: shot.Rect,
 			WindowTitle: shot.WindowTitle, App: shot.App, MimeType: shot.MimeType,
 			ActualCaptureMode: shot.ActualCaptureMode, CaptureFallbackReason: shot.CaptureFallbackReason,
 			CoordSpace: shot.CoordSpace,
 		}
-		hdr := map[string]string{
-			"Content-Type":    shot.MimeType,
-			"Node-Frame-Seq":  strconv.Itoa(seq),
-			"Node-Frame-Meta": snpFrameMetaHeader(meta),
+		var body []byte
+		hdr := map[string]string{"Node-Frame-Seq": strconv.Itoa(nextSeq)}
+		opts := snpDoOpts{}
+		if e2eeLive {
+			metaJSON, fullMeta := buildMetaJSON(shot)
+			meta = fullMeta
+			_ = meta
+			body = make([]byte, 4+len(metaJSON)+len(shot.Image))
+			body[0] = byte(len(metaJSON) >> 24)
+			body[1] = byte(len(metaJSON) >> 16)
+			body[2] = byte(len(metaJSON) >> 8)
+			body[3] = byte(len(metaJSON))
+			copy(body[4:], metaJSON)
+			copy(body[4+len(metaJSON):], shot.Image)
+			hdr["Content-Type"] = "application/x-suzume-live-frame"
+			opts.e2eeType = "application/x-suzume-live-frame"
+		} else {
+			body = shot.Image
+			hdr["Content-Type"] = shot.MimeType
+			hdr["Node-Frame-Meta"] = snpFrameMetaHeader(meta)
 		}
-		res, err := s.c.do(ctx, "POST", "/node/v0/jobs/"+job.ID+"/live", shot.Image, hdr, snpDoOpts{})
+		res, err := s.c.do(ctx, "POST", "/node/v0/jobs/"+job.ID+"/live", body, hdr, opts)
 		if err != nil {
 			if ctx.Err() != nil {
 				stopped = "cancelled"
@@ -831,6 +1068,7 @@ loop:
 		}
 		switch res.Status {
 		case 204:
+			seq = nextSeq
 			framesSent++
 		case 410:
 			stopped = "live_gone"
@@ -842,6 +1080,7 @@ loop:
 					retry = n
 				}
 			}
+			// Drop frames scheduled during the wait; seq stays monotonic for sent frames.
 			select {
 			case <-ctx.Done():
 				stopped = "cancelled"
@@ -863,6 +1102,17 @@ loop:
 		return out, snp.NewError("JOB505", "cancelled")
 	}
 	return out, nil
+}
+
+func trimUTF8Half(s string) string {
+	if len(s) == 0 {
+		return s
+	}
+	cut := len(s) / 2
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func snpFrameMetaHeader(meta snp.LiveFrameMeta) string {

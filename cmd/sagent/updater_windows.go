@@ -35,7 +35,7 @@ var updState updateState
 
 // cleanupOldBackups removes leftover *.bak executables created by Windows self-update.
 func cleanupOldBackups(dir string) {
-	matches, err := filepath.Glob(filepath.Join(dir, "mcphub-agent.exe.*.bak"))
+	matches, err := filepath.Glob(filepath.Join(dir, "sagent.exe.*.bak"))
 	if err != nil {
 		return
 	}
@@ -69,7 +69,7 @@ func restartAgentViaTask() error {
 	if err != nil {
 		return err
 	}
-	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("mcphub-restart-%d.cmd", os.Getpid()))
+	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("sagent-restart-%d.cmd", os.Getpid()))
 	pid := os.Getpid()
 	script := fmt.Sprintf("@echo off\r\n"+
 		"for /L %%%%i in (1,1,120) do (\r\n"+
@@ -119,8 +119,14 @@ func startPeriodicUpdateCheck(ctx context.Context) {
 }
 
 func updateOptions() (string, string, selfupdate.Options) {
-	manifestURL := strings.TrimSpace(os.Getenv("MCPHUB_UPDATE_MANIFEST"))
-	pubKey := strings.TrimSpace(os.Getenv("MCPHUB_UPDATE_PUBKEY"))
+	manifestURL := strings.TrimSpace(os.Getenv("SAGENT_UPDATE_MANIFEST"))
+	if manifestURL == "" {
+		manifestURL = strings.TrimSpace(os.Getenv("MCPHUB_UPDATE_MANIFEST"))
+	}
+	pubKey := strings.TrimSpace(os.Getenv("SAGENT_UPDATE_PUBKEY"))
+	if pubKey == "" {
+		pubKey = strings.TrimSpace(os.Getenv("MCPHUB_UPDATE_PUBKEY"))
+	}
 	if pubKey == "" {
 		pubKey = selfupdate.DefaultPubKey
 	}
@@ -139,7 +145,7 @@ func checkUpdateAsync(userInitiated bool) {
 
 	go func() {
 		manifestURL, _, opts := updateOptions()
-		res, m, err := selfupdate.CheckAuto(manifestURL, "mcphub-agent", agentVersion, opts)
+		res, m, err := selfupdate.CheckAuto(manifestURL, "sagent", agentVersion, opts)
 		updState.mu.Lock()
 		updState.checking = false
 		updState.lastChecked = time.Now()

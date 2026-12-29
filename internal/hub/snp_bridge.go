@@ -106,14 +106,166 @@ func (h *Hub) snpFinishLegacyFailure(j *snpJob, errObj *snp.ErrorObject) {
 	h.signal()
 }
 
+// snpArgsLive reports whether top-level SNP job args carry live=true.
+func snpArgsLive(raw string) bool {
+	var m map[string]any
+	if json.Unmarshal([]byte(raw), &m) != nil {
+		return false
+	}
+	v, _ := m["live"].(bool)
+	return v
+}
+
+func snpArgInt(m map[string]any, k string) int64 {
+	if f, ok := m[k].(float64); ok {
+		return int64(f)
+	}
+	return 0
+}
+
+func snpArgStr(m map[string]any, k string) string {
+	s, _ := m[k].(string)
+	return s
+}
+
+// snpFailLegacyMsg ends a legacy job as failed with a legacy {code,message} stderr.
+func (h *Hub) snpFailLegacyMsg(j *snpJob, code, msg string) {
+	now := h.now().Unix()
+	var kind, requester string
+	_ = h.db.QueryRow(`SELECT kind,requester_id FROM jobs WHERE id=?`, j.ID).Scan(&kind, &requester)
+	b, _ := json.Marshal(map[string]string{"code": code, "message": msg})
+	h.appendJobOutput(j.ID, "stderr", b)
+	_, _ = h.db.Exec(`UPDATE snp_jobs SET state='failed',result_state='failed',updated_at=? WHERE id=?`, now, j.ID)
+	res, err := h.db.Exec(`UPDATE jobs SET state='failed',updated_at=? WHERE id=? AND state IN('queued','running')`, now, j.ID)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n == 1 {
+			h.onTerminalTransfer(j.ID)
+			h.emit(resJobsPfx+j.ID, requester)
+			h.publishJobEvent(j.ID)
+		}
+	}
+	h.signal()
+}
+
+// snpHandleStatPhase consumes a std.fs.stat result for the two legacy kinds that
+// probe the target first (file_read: file or directory, file_push: file).
+// It requeues the same job as std.fs.list / std.fs.read or fails it the legacy way.
+func (h *Hub) snpHandleStatPhase(j *snpJob, kind string, res *snp.JobResult) {
+	if res.State != "succeeded" || res.Output == nil {
+		// stat itself failed (e.g. OPS701 symlink/path mismatch): finish legacy normally.
+		h.snpFinishLegacyAfter(j, kind, res)
+		return
+	}
+	var state string
+	var cancel int
+	_ = h.db.QueryRow(`SELECT state,cancel FROM jobs WHERE id=?`, j.ID).Scan(&state, &cancel)
+	if cancel == 1 || state == "cancelled" {
+		h.snpFailLegacyCancel(j)
+		return
+	}
+	out := res.Output
+	exists, _ := out["exists"].(bool)
+	k := snpArgStr(out, "kind")
+	argsMap := map[string]any{}
+	_ = json.Unmarshal([]byte(j.ArgsJSON), &argsMap)
+	path := snpArgStr(argsMap, "path")
+	maxB := snpArgInt(argsMap, "max_bytes")
+	if !exists {
+		h.snpFailLegacyMsg(j, "not_found", "見つかりません")
+		return
+	}
+	if k == "symlink" {
+		h.snpFailLegacyMsg(j, "path_mismatch", "実パスが指定と一致しません(リンク・ジャンクション・短縮名など)")
+		return
+	}
+	if k != "file" && k != "directory" {
+		h.snpFailLegacyMsg(j, "not_found", "見つかりません")
+		return
+	}
+	size := snpArgInt(out, "size")
+	sha := snpArgStr(out, "sha256")
+	newOp := "std.fs.read"
+	newArgs := map[string]any{"path": path, "path_mode": "native"}
+	if kind == "file_push" {
+		if k == "directory" {
+			h.snpFailLegacyMsg(j, "bad_args", "フォルダは送れません")
+			return
+		}
+		if maxB > 0 && size > maxB {
+			h.snpFailLegacyMsg(j, "too_large", "転送の上限を超えます")
+			return
+		}
+		newArgs["content"] = map[string]any{"direction": "download", "size": size, "sha256": sha, "mime_type": "application/octet-stream"}
+		if maxB > 0 {
+			newArgs["max_bytes"] = maxB
+		}
+	} else { // file_read
+		if k == "directory" {
+			newOp = "std.fs.list"
+		} else {
+			if maxB > 0 && size > maxB {
+				h.snpFailLegacyMsg(j, "too_large", "ファイルが大きすぎます")
+				return
+			}
+			newArgs["content"] = map[string]any{"direction": "download", "size": size, "sha256": sha, "mime_type": "application/octet-stream"}
+			if maxB > 0 {
+				newArgs["max_bytes"] = maxB
+			}
+		}
+	}
+	_, opHash, approved := h.snpApprovedOperation(j.NodeID, newOp)
+	if !approved {
+		h.snpFailLegacyMsg(j, "unsupported", "operation not approved: "+newOp)
+		return
+	}
+	argsJSON, _ := json.Marshal(newArgs)
+	now := h.now().Unix()
+	if _, err := h.db.Exec(`UPDATE snp_jobs SET operation=?,operation_hash=?,args=?,state='queued',delivered_at=0,ack_deadline=0,acked_at=0,last_seq=0,result_state='',result_json='',error_json='',output_json='',replay_sha='',lease_at=0,updated_at=? WHERE id=?`,
+		newOp, opHash, string(argsJSON), now, j.ID); err != nil {
+		h.snpFailLegacyMsg(j, "command_failed", "could not queue the follow-up operation")
+		return
+	}
+	_, _ = h.db.Exec(`UPDATE jobs SET state='queued',updated_at=? WHERE id=? AND state='running'`, now, j.ID)
+	h.signal()
+}
+
+func (h *Hub) snpFailLegacyCancel(j *snpJob) {
+	now := h.now().Unix()
+	var requester string
+	_ = h.db.QueryRow(`SELECT requester_id FROM jobs WHERE id=?`, j.ID).Scan(&requester)
+	_, _ = h.db.Exec(`UPDATE snp_jobs SET state='cancelled',result_state='cancelled',updated_at=? WHERE id=?`, now, j.ID)
+	res, err := h.db.Exec(`UPDATE jobs SET state='cancelled',updated_at=? WHERE id=? AND state IN('queued','running')`, now, j.ID)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n == 1 {
+			h.onTerminalTransfer(j.ID)
+			h.emit(resJobsPfx+j.ID, requester)
+			h.publishJobEvent(j.ID)
+		}
+	}
+	h.signal()
+}
+
 // snpFinishLegacy mirrors the result into the legacy jobs table so the public
 // Hub API and MCP tools keep their existing contracts.
 func (h *Hub) snpFinishLegacy(j *snpJob, res *snp.JobResult) {
-	now := h.now().Unix()
-	var kind, requester, state string
-	if h.db.QueryRow(`SELECT kind,requester_id,state FROM jobs WHERE id=?`, j.ID).Scan(&kind, &requester, &state) != nil {
+	var kind string
+	if h.db.QueryRow(`SELECT kind FROM jobs WHERE id=?`, j.ID).Scan(&kind) != nil {
 		return
 	}
+	if j.Operation == "std.fs.stat" && (kind == "file_read" || kind == "file_push") {
+		h.snpHandleStatPhase(j, kind, res)
+		return
+	}
+	h.snpFinishLegacyAfter(j, kind, res)
+}
+
+func (h *Hub) snpFinishLegacyAfter(j *snpJob, kind string, res *snp.JobResult) {
+	now := h.now().Unix()
+	var requester, state string
+	if h.db.QueryRow(`SELECT requester_id,state FROM jobs WHERE id=?`, j.ID).Scan(&requester, &state) != nil {
+		return
+	}
+	live := kind == "screenshot" && snpArgsLive(j.ArgsJSON)
 	legacyState := res.State
 	var exitCode *int64
 	if res.Output != nil {
@@ -130,12 +282,7 @@ func (h *Hub) snpFinishLegacy(j *snpJob, res *snp.JobResult) {
 	if res.State == "succeeded" {
 		if kind == "command" {
 			// output already streamed as events
-		} else if kind == "screenshot" && j.Operation == "std.desktop.screenshot" && func() bool {
-			var a struct {
-				Live bool `json:"live"`
-			}
-			return json.Unmarshal([]byte(j.ArgsJSON), &a) == nil && a.Live
-		}() {
+		} else if live && j.Operation == "std.desktop.screenshot" {
 			// live frames are delivered via /live and never stored in job_output
 		} else {
 			stdoutPayload = h.snpLegacyStdout(j, kind, res.Output)
@@ -145,7 +292,13 @@ func (h *Hub) snpFinishLegacy(j *snpJob, res *snp.JobResult) {
 	}
 
 	// Transfer jobs need their verification step before final state is set.
-	if res.State == "succeeded" && (kind == "file_push" || kind == "file_pull") {
+	if res.State == "succeeded" && kind == "file_push" && res.Output != nil && res.Output["truncated"] == true {
+		// std.fs.read truncated the slice: the legacy file_push rejects files over max_bytes.
+		legacyState = "failed"
+		b, _ := json.Marshal(map[string]string{"code": "too_large", "message": "転送の上限を超えます"})
+		h.appendJobOutput(j.ID, "stderr", b)
+		h.onTerminalTransfer(j.ID)
+	} else if res.State == "succeeded" && (kind == "file_push" || kind == "file_pull") {
 		if kind == "file_push" {
 			if t, terr := h.getTransfer(j.ID); terr == nil && t.Received == 0 {
 				h.snpPromotePushContent(j, t.Size)
@@ -178,7 +331,7 @@ func (h *Hub) snpFinishLegacy(j *snpJob, res *snp.JobResult) {
 		return
 	}
 	// Side effects that legacy jobEvent used to perform.
-	if kind == "screenshot" && jobArgsLive(snpLegacyKeptArgs(j)) {
+	if live {
 		switch res.State {
 		case "succeeded":
 			// live frames were already delivered via /live
@@ -192,18 +345,11 @@ func (h *Hub) snpFinishLegacy(j *snpJob, res *snp.JobResult) {
 	if res.State == "failed" || res.State == "cancelled" || res.State == "unknown" {
 		h.onTerminalTransfer(j.ID)
 	}
+	// The SNP /content temp file is only needed while the job is active.
+	_ = os.Remove(h.snpContentPath(j.ID))
 	h.emit(resJobsPfx+j.ID, requester)
 	h.publishJobEvent(j.ID)
 	h.signal()
-}
-
-func snpLegacyKeptArgs(j *snpJob) string {
-	// jobs.args for a running job keeps only {access, args:{live}, timeout_sec}.
-	var raw string
-	if j != nil && j.Operation == "std.desktop.screenshot" {
-		raw = `{"args":{"live":true}}`
-	}
-	return raw
 }
 
 // snpPromotePushContent moves a file_push job's SNP-uploaded content into the
@@ -265,6 +411,9 @@ func (h *Hub) snpLegacyStdout(j *snpJob, kind string, out map[string]any) []byte
 			"mime_type":  getStr(out, "mime_type"),
 			"width":      getNum(out, "width"),
 			"height":     getNum(out, "height"),
+		}
+		if v, ok := out["coord_space"]; ok {
+			cp["coord_space"] = v
 		}
 		if rect, ok := out["rect"].(map[string]any); ok {
 			cp["rect"] = rect
@@ -413,7 +562,7 @@ func (h *Hub) snpLegacyStdout(j *snpJob, kind string, out map[string]any) []byte
 		b, _ := json.Marshal(meta)
 		return b
 	case "clipboard_get":
-		b, _ := json.Marshal(map[string]any{"text": getStr(out, "text")})
+		b, _ := json.Marshal(map[string]any{"text": getStr(out, "text"), "truncated": out["truncated"] == true, "sensitive": out["sensitive"] == true})
 		return b
 	case "clipboard_set", "file_delete":
 		return []byte("{}")
@@ -427,9 +576,13 @@ func (h *Hub) snpLegacyStdout(j *snpJob, kind string, out map[string]any) []byte
 						continue
 					}
 					kindName := getStr(em, "kind")
+					modified := getStr(em, "modified_at")
+					if modified == "" {
+						modified = getStr(em, "modified")
+					}
 					entries = append(entries, map[string]any{
-						"name": getStr(em, "name"), "dir": kindName == "dir",
-						"size": getNum(em, "size"), "modified": getStr(em, "modified_at"),
+						"name": getStr(em, "name"), "dir": kindName == "directory" || kindName == "dir",
+						"size": getNum(em, "size"), "modified": modified,
 					})
 				}
 			}

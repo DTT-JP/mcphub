@@ -169,14 +169,19 @@ func snpLegacyToSNP(kind string, args map[string]any) (string, map[string]any, b
 				out[k] = int(v)
 			}
 		}
+		if f, ok := args["force"].(bool); ok && f {
+			out["force"] = true
+		}
 		return "std.desktop.window", out, true
 	case "file_read":
+		// Legacy file_read serves both files and directory listings; probe with
+		// std.fs.stat first and switch to std.fs.read or std.fs.list on result.
 		out["path"] = str("path")
-		if strings.HasSuffix(str("path"), "/") {
-			return "std.fs.list", map[string]any{"path": str("path")}, true
-		}
 		out["path_mode"] = "native"
-		return "std.fs.read", out, true
+		if v, ok := num("max_bytes"); ok && v > 0 {
+			out["max_bytes"] = int64(v)
+		}
+		return "std.fs.stat", out, true
 	case "file_delete":
 		out["path"] = str("path")
 		out["path_mode"] = "native"
@@ -185,6 +190,9 @@ func snpLegacyToSNP(kind string, args map[string]any) (string, map[string]any, b
 		out["path"] = str("path")
 		out["path_mode"] = "native"
 		out["content"] = map[string]any{"direction": "download"}
+		if v, ok := num("max_bytes"); ok && v > 0 {
+			out["max_bytes"] = int64(v)
+		}
 		return "std.fs.read", out, true
 	case "file_write":
 		data, _ := base64.StdEncoding.DecodeString(str("data"))
@@ -256,6 +264,21 @@ func snpLegacyToSNP(kind string, args map[string]any) (string, map[string]any, b
 	return "", nil, false
 }
 
+// splitChordParts splits legacy key strings/arrays into individual key parts
+// (e.g. "ctrl+c" or ["ctrl","shift","c"] -> ["ctrl","shift","c"]).
+func splitChordParts(keys []string) []string {
+	var parts []string
+	for _, k := range keys {
+		for _, p := range strings.Split(strings.ToLower(k), "+") {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				parts = append(parts, p)
+			}
+		}
+	}
+	return parts
+}
+
 // snpInputAction converts one legacy action object to the SNP input_action shape.
 func snpInputAction(a map[string]any) (map[string]any, bool) {
 	s := func(k string) string { v, _ := a[k].(string); return v }
@@ -266,7 +289,7 @@ func snpInputAction(a map[string]any) (map[string]any, bool) {
 	}
 	alias := map[string]string{
 		"mouse_move": "move", "tap": "click", "double_tap": "double_click",
-		"key_press": "key", "text": "type_text",
+		"key_press": "key", "keys": "key", "text": "type_text",
 	}
 	if k, ok := alias[kind]; ok {
 		kind = k
@@ -314,39 +337,53 @@ func snpInputAction(a map[string]any) (map[string]any, bool) {
 			delete(out, "y")
 		}
 	}
-	for _, k := range []string{"dx", "dy"} {
-		if v, ok := n(k); ok {
-			out[k] = int(v)
-		}
-	}
-	if v, ok := n("delta_y"); ok {
-		// Legacy positive delta_y = wheel up; SNP positive delta_y = down.
-		out["delta_y"] = int(-v)
-	}
-	if v, ok := n("delta_x"); ok {
-		out["delta_x"] = int(v)
-	}
 	if b := strings.ToLower(s("button")); b != "" {
 		out["button"] = b
 	}
 	switch kind {
-	case "key", "key_down", "key_up":
-		if ks, ok := a["keys"].([]any); ok && len(ks) > 0 {
-			// legacy multi-key "keys" → emit one action per key
-			out["keys"] = ks
-			if first, ok := ks[0].(string); ok {
-				out["key"] = first
-			}
-			delete(out, "keys")
-		}
+	case "key":
+		var raw []string
 		if k := s("key"); k != "" {
-			out["key"] = k
+			raw = []string{k}
+		} else if ks, ok := a["keys"].([]any); ok && len(ks) > 0 {
+			for _, kv := range ks {
+				if str, ok := kv.(string); ok {
+					raw = append(raw, str)
+				}
+			}
 		} else if ks := s("keys"); ks != "" {
-			// chord "ctrl+c" is not allowed in SNP key; decompose later
-			out["_chord"] = ks
+			raw = []string{ks}
 		}
+		parts := splitChordParts(raw)
+		if len(parts) == 1 {
+			out["key"] = parts[0]
+		} else if len(parts) > 1 {
+			// SNP key is single-key only: expand chords into key_down/key/ key_up.
+			out["_chord_parts"] = parts
+		} else {
+			out["key"] = ""
+		}
+	case "key_down", "key_up":
+		var raw []string
+		if k := s("key"); k != "" {
+			raw = []string{k}
+		} else if ks, ok := a["keys"].([]any); ok {
+			for _, kv := range ks {
+				if str, ok := kv.(string); ok {
+					raw = append(raw, str)
+				}
+			}
+		} else if ks := s("keys"); ks != "" {
+			raw = []string{ks}
+		}
+		parts := splitChordParts(raw)
+		out["keys"] = parts
 	case "type_keys":
-		out["keys"] = s("keys")
+		ks := s("keys")
+		if ks == "" {
+			ks = s("text")
+		}
+		out["keys"] = ks
 		if d, ok := n("delay_ms"); ok {
 			out["delay_ms"] = int(d)
 		}
@@ -368,8 +405,7 @@ func snpInputAction(a map[string]any) (map[string]any, bool) {
 	case "long_press":
 		if d, ok := n("duration_ms"); ok {
 			out["duration_ms"] = int(d)
-		}
-		if d, ok := n("ms"); ok {
+		} else if d, ok := n("ms"); ok {
 			out["duration_ms"] = int(d)
 		}
 	case "wait":
@@ -389,27 +425,34 @@ func snpInputAction(a map[string]any) (map[string]any, bool) {
 		if d, ok := n("duration_ms"); ok {
 			out["duration_ms"] = int(d)
 		}
+	case "mouse_move_rel":
+		if v, ok := n("dx"); ok {
+			out["dx"] = int(v)
+		}
+		if v, ok := n("dy"); ok {
+			out["dy"] = int(v)
+		}
+	case "scroll":
+		// Legacy positive delta_y = wheel up; SNP positive delta_y = down.
+		if v, ok := n("delta_y"); ok {
+			out["delta_y"] = int(-v)
+		} else if v, ok := n("dy"); ok {
+			out["delta_y"] = int(-v)
+		}
+		if v, ok := n("delta_x"); ok {
+			out["delta_x"] = int(v)
+		} else if v, ok := n("dx"); ok {
+			out["delta_x"] = int(v)
+		}
 	case "system_action":
 		act := s("action")
-		if act == "" {
-			act = s("name")
-		} else if act == "system_action" {
+		if act == "" || act == "system_action" {
 			act = s("name")
 		}
 		if act == "" {
 			act = s("key")
 		}
 		out["action"] = act
-	}
-	if chord, ok := out["_chord"].(string); ok {
-		delete(out, "_chord")
-		parts := strings.Split(strings.ToLower(chord), "+")
-		if len(parts) > 1 {
-			// The Hub expands legacy chord strings into key_down ... key_up.
-			out["_chord_parts"] = parts
-		} else if len(parts) == 1 && parts[0] != "" {
-			out["key"] = parts[0]
-		}
 	}
 	return out, true
 }
@@ -424,22 +467,28 @@ func snpExpandChords(actions []any) []any {
 			continue
 		}
 		parts, hasChord := m["_chord_parts"].([]string)
-		if !hasChord {
-			if _, anyChord := m["_chord_parts"]; anyChord {
-				delete(m, "_chord_parts")
-			}
+		delete(m, "_chord_parts")
+		if !hasChord || len(parts) == 0 {
+			delete(m, "_chord_mods")
 			out = append(out, m)
 			continue
 		}
-		delete(m, "_chord_parts")
+		last := parts[len(parts)-1]
+		if len(parts) == 1 {
+			m["kind"] = "key"
+			m["key"] = last
+			delete(m, "keys")
+			out = append(out, m)
+			continue
+		}
 		mods := make([]any, 0, len(parts)-1)
 		for _, p := range parts[:len(parts)-1] {
 			mods = append(mods, p)
 		}
-		last := parts[len(parts)-1]
-		m["key"] = last
 		m["kind"] = "key"
-		out = append(out, map[string]any{"kind": "key_down", "keys": mods, "_chord_mods": true})
+		m["key"] = last
+		delete(m, "keys")
+		out = append(out, map[string]any{"kind": "key_down", "keys": mods})
 		out = append(out, m)
 		out = append(out, map[string]any{"kind": "key_up", "keys": mods})
 	}
@@ -500,10 +549,21 @@ func (h *Hub) snpEnsureJob(node *snpNode, jobID, kind, rawArgs, requesterID stri
 	if timeout <= 0 {
 		timeout = h.setting("job_timeout_default_sec")
 	}
-	_, err := h.db.Exec(`INSERT OR IGNORE INTO snp_jobs(id,node_id,operation,operation_hash,args,actor,state,timeout_sec,ack_within_sec,created_at,updated_at)
+	res, err := h.db.Exec(`INSERT OR IGNORE INTO snp_jobs(id,node_id,operation,operation_hash,args,actor,state,timeout_sec,ack_within_sec,created_at,updated_at)
 		VALUES(?,?,?,?,?,?,'queued',?,30,?,?)`, jobID, node.ID, op, opHash, string(argsJSON), string(actorJSON), timeout, now, now)
 	if err != nil {
 		return nil
+	}
+	if n, _ := res.RowsAffected(); n == 1 && kind == "file_write" {
+		// std.fs.write downloads its content from GET /content before ack strips
+		// jobs.args: persist the base64 payload now as the job's content source.
+		if b64s, _ := a.Args["data"].(string); b64s != "" {
+			if data, derr := base64.StdEncoding.DecodeString(b64s); derr == nil {
+				if werr := os.WriteFile(h.snpContentPath(jobID), data, 0o600); werr == nil {
+					_, _ = h.db.Exec(`UPDATE snp_jobs SET download_total=?,download_offset=0 WHERE id=?`, int64(len(data)), jobID)
+				}
+			}
+		}
 	}
 	j, _ := h.snpLoadJob(jobID)
 	return j
@@ -1141,8 +1201,14 @@ func (h *Hub) snpJobContent(c *snpCtx) {
 		return
 	}
 	if _, ok := h.transferAllowed(j.ID, j.NodeID); !ok {
-		c.writeError(403, "AUT205", "requester is not allowed to transfer for this job")
-		return
+		// Raw SNP jobs created through the admin API have no legacy jobs row;
+		// they belong to the authenticated node only.
+		var legacyCnt int
+		_ = h.db.QueryRow(`SELECT count(*) FROM jobs WHERE id=?`, j.ID).Scan(&legacyCnt)
+		if legacyCnt > 0 {
+			c.writeError(403, "AUT205", "requester is not allowed to transfer for this job")
+			return
+		}
 	}
 	switch c.r.Method {
 	case http.MethodHead:
@@ -1281,7 +1347,13 @@ func (c *snpCtx) respondRangeError(status int, code, detail string, offset int64
 // Server sends to the Node for an upload-direction job (std.fs.write).
 func (h *Hub) snpDownloadSource(j *snpJob) (path string, size int64, ok bool) {
 	var kind string
-	if h.db.QueryRow(`SELECT kind FROM jobs WHERE id=?`, j.ID).Scan(&kind) != nil {
+	if err := h.db.QueryRow(`SELECT kind FROM jobs WHERE id=?`, j.ID).Scan(&kind); err != nil {
+		// Raw SNP job (no legacy jobs row): std.fs.write content is pre-staged
+		// at snpContentPath when the job is created.
+		p := h.snpContentPath(j.ID)
+		if fi, serr := os.Stat(p); serr == nil {
+			return p, fi.Size(), true
+		}
 		return "", 0, false
 	}
 	if kind == "file_pull" {
@@ -1294,6 +1366,14 @@ func (h *Hub) snpDownloadSource(j *snpJob) (path string, size int64, ok bool) {
 			return "", 0, false
 		}
 		return h.filePath(u.ID), u.Size, true
+	}
+	if kind == "file_write" {
+		path := h.snpContentPath(j.ID)
+		fi, err := os.Stat(path)
+		if err != nil {
+			return "", 0, false
+		}
+		return path, fi.Size(), true
 	}
 	return "", 0, false
 }

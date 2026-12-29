@@ -3,8 +3,10 @@ package hub
 import (
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"os"
 	"regexp"
 	"time"
 
@@ -662,6 +664,118 @@ func (h *Hub) adminSNPRequests(_ *http.Request, _ *session) (int, any, *apiError
 		}
 	}
 	return 200, map[string]any{"items": items}, nil
+}
+
+// ---- admin: raw SNP operation jobs (std.fs.*, std.desktop.*, std.node.*) ----
+
+// adminSNPSubmitJob queues one raw SNP operation for an approved node. This is
+// the generic entry point for SNP operations that have no legacy MCPHub kind
+// (std.fs.stat/mkdir/move, std.desktop.monitors, std.node.ping/info, ...).
+func (h *Hub) adminSNPSubmitJob(r *http.Request, s *session) (int, any, *apiError) {
+	nodeID := r.PathValue("id")
+	n, err := h.snpLoadNode(nodeID)
+	if err != nil || n.Status != "active" {
+		return 0, nil, errNotFound
+	}
+	var in struct {
+		Operation     string          `json:"operation"`
+		Args          json.RawMessage `json:"args"`
+		TimeoutSec    int64           `json:"timeout_sec"`
+		ContentBase64 string          `json:"content_base64"`
+	}
+	if e := decode(r, &in); e != nil {
+		return 0, nil, e
+	}
+	if in.Operation == "" {
+		return 0, nil, errBad
+	}
+	_, opHash, ok := h.snpApprovedOperation(nodeID, in.Operation)
+	if !ok {
+		return 0, nil, fail(409, "operation_not_approved", "この操作は端末のマニフェストで承認されていません: "+in.Operation)
+	}
+	argsJSON := "{}"
+	if len(in.Args) > 0 {
+		v, derr := snp.DecodeJSON(in.Args)
+		if derr != nil {
+			return 0, nil, errBad
+		}
+		if _, isObj := v.(map[string]any); !isObj {
+			return 0, nil, errBad
+		}
+		b, _ := json.Marshal(v)
+		argsJSON = string(b)
+	}
+	if in.TimeoutSec <= 0 {
+		in.TimeoutSec = h.setting("job_timeout_default_sec")
+	}
+	if in.TimeoutSec > h.setting("job_timeout_max_sec") {
+		return 0, nil, errBad
+	}
+	actorJSON, _ := json.Marshal(map[string]any{"label": "admin", "kind": "human"})
+	id := randString(16)
+	var content []byte
+	if in.ContentBase64 != "" {
+		d, derr := base64.StdEncoding.DecodeString(in.ContentBase64)
+		if derr != nil {
+			return 0, nil, errBad
+		}
+		content = d
+	}
+	now := h.now().Unix()
+	if _, err := h.db.Exec(`INSERT INTO snp_jobs(id,node_id,operation,operation_hash,args,actor,state,timeout_sec,ack_within_sec,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,'queued',?,30,?,?)`, id, nodeID, in.Operation, opHash, argsJSON, string(actorJSON), in.TimeoutSec, now, now); err != nil {
+		return 0, nil, errInternal
+	}
+	if content != nil {
+		if err := os.WriteFile(h.snpContentPath(id), content, 0o600); err != nil {
+			return 0, nil, errInternal
+		}
+		_, _ = h.db.Exec(`UPDATE snp_jobs SET download_total=?,download_offset=0 WHERE id=?`, int64(len(content)), id)
+	}
+	h.audit(s.ID, "snp.job.submit", nodeID+"/"+id, true, in.Operation)
+	h.signal()
+	return 201, map[string]any{"job_id": id, "operation": in.Operation, "state": "queued"}, nil
+}
+
+// adminSNPGetJob returns the SNP transport state and result of one job.
+func (h *Hub) adminSNPGetJob(r *http.Request, _ *session) (int, any, *apiError) {
+	j, err := h.snpLoadJob(r.PathValue("id"))
+	if err != nil {
+		return 0, nil, errNotFound
+	}
+	out := map[string]any{
+		"job_id": j.ID, "node_id": j.NodeID, "operation": j.Operation, "state": j.State,
+		"result_state": j.ResultState, "last_seq": j.LastSeq, "upload_offset": j.UploadOffset,
+		"upload_total": j.UploadTotal, "live_last_seq": j.LiveLastSeq, "created_at": j.CreatedAt, "updated_at": j.UpdatedAt,
+	}
+	if j.ResultJSON != "" {
+		out["result"] = json.RawMessage(j.ResultJSON)
+	}
+	if j.ErrorJSON != "" {
+		out["error"] = json.RawMessage(j.ErrorJSON)
+	}
+	if j.OutputJSON != "" {
+		out["output"] = json.RawMessage(j.OutputJSON)
+	}
+	return 200, out, nil
+}
+
+// adminSNPJobContent returns the raw /content buffer stored for a job
+// (upload result of std.fs.read or screenshot, or the download source of
+// std.fs.write/raw jobs).
+func (h *Hub) adminSNPJobContent(r *http.Request, _ *session) (int, any, *apiError) {
+	id := r.PathValue("id")
+	if _, err := h.snpLoadJob(id); err != nil {
+		return 0, nil, errNotFound
+	}
+	b, err := os.ReadFile(h.snpContentPath(id))
+	if err != nil {
+		return 0, nil, errNotFound
+	}
+	return 200, map[string]any{
+		"size": len(b), "sha256": snp.SHA256Ref(b),
+		"data_base64": base64.StdEncoding.EncodeToString(b),
+	}, nil
 }
 
 func (h *Hub) adminSNPResolveRequest(r *http.Request, s *session) (int, any, *apiError) {

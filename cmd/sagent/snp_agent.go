@@ -469,9 +469,14 @@ func (s *snpSession) heartbeatOnce(ctx context.Context, a *Agent) {
 		E2EERecheck      bool `json:"e2ee_recheck"`
 		SecurityReload   bool `json:"security_reload"`
 		Settings         struct {
-			HeartbeatSec int64 `json:"heartbeat_sec"`
-			PollWaitSec  int64 `json:"poll_wait_sec"`
-			OfflineStop  int64 `json:"offline_stop_sec"`
+			HeartbeatSec       int64 `json:"heartbeat_sec"`
+			PollWaitSec        int64 `json:"poll_wait_sec"`
+			OfflineStop        int64 `json:"offline_stop_sec"`
+			AgentOfflineStop   int64 `json:"agent_offline_stop_sec"`
+			JobOutputMaxBytes  int64 `json:"job_output_max_bytes"`
+			ScreenshotMaxBytes int64 `json:"screenshot_max_bytes"`
+			DeviceFileMaxBytes int64 `json:"device_file_max_bytes"`
+			TransferMaxBytes   int64 `json:"transfer_max_bytes"`
 		} `json:"settings"`
 	}
 	if err := json.Unmarshal(res.Body, &out); err != nil {
@@ -491,6 +496,23 @@ func (s *snpSession) heartbeatOnce(ctx context.Context, a *Agent) {
 	}
 	s.lastHB = time.Now()
 	s.mu.Unlock()
+	// Hub が配るアプリ設定 (旧 heartbeat と同様に数値上限を反映する)。
+	if out.Settings.ScreenshotMaxBytes > 0 || out.Settings.DeviceFileMaxBytes > 0 || out.Settings.TransferMaxBytes > 0 || out.Settings.AgentOfflineStop > 0 {
+		a.mu.Lock()
+		if out.Settings.ScreenshotMaxBytes > 0 {
+			a.settings.ScreenshotMaxBytes = out.Settings.ScreenshotMaxBytes
+		}
+		if out.Settings.DeviceFileMaxBytes > 0 {
+			a.settings.DeviceFileMaxBytes = out.Settings.DeviceFileMaxBytes
+		}
+		if out.Settings.TransferMaxBytes > 0 {
+			a.settings.TransferMaxBytes = out.Settings.TransferMaxBytes
+		}
+		if out.Settings.AgentOfflineStop > 0 {
+			a.settings.OfflineStopSec = out.Settings.AgentOfflineStop
+		}
+		a.mu.Unlock()
+	}
 	if out.ManifestRequired {
 		_ = s.manifestPut(ctx)
 	}
@@ -542,7 +564,11 @@ func (e *snpEmitter) output(stream string, data []byte) {
 	if len(data) == 0 {
 		return
 	}
-	e.add(snp.JobEvent{Type: "output", Stream: stream, Encoding: "base64", Data: base64.StdEncoding.EncodeToString(data), Charset: "unknown", CharsetSource: "os_default"})
+	charset := "utf-8"
+	if runtime.GOOS == "windows" {
+		charset = "windows-31j"
+	}
+	e.add(snp.JobEvent{Type: "output", Stream: stream, Encoding: "base64", Data: base64.StdEncoding.EncodeToString(data), Charset: charset, CharsetSource: "os_default"})
 }
 
 func (e *snpEmitter) Flush(ctx context.Context) error {
@@ -555,31 +581,48 @@ func (e *snpEmitter) Flush(ctx context.Context) error {
 	e.buf = nil
 	jobID := e.jobID
 	e.mu.Unlock()
-	body, _ := json.Marshal(map[string]any{"events": batch})
-	res, err := e.s.c.do(ctx, "POST", "/node/v0/jobs/"+jobID+"/events", body, nil, snpDoOpts{})
-	if err != nil {
-		return err
-	}
-	if res.Status == 200 {
-		var out struct {
-			LastSeq int64 `json:"last_seq"`
-			Cancel  bool  `json:"cancel"`
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if len(batch) == 0 {
+			return nil
 		}
-		_ = json.Unmarshal(res.Body, &out)
-		e.mu.Lock()
-		if out.Cancel {
-			e.cancel = true
+		body, _ := json.Marshal(map[string]any{"events": batch})
+		res, err := e.s.c.do(ctx, "POST", "/node/v0/jobs/"+jobID+"/events", body, nil, snpDoOpts{})
+		if err != nil {
+			return err
 		}
-		e.mu.Unlock()
-		return nil
+		if res.Status == 200 {
+			var out struct {
+				LastSeq int64 `json:"last_seq"`
+				Cancel  bool  `json:"cancel"`
+			}
+			_ = json.Unmarshal(res.Body, &out)
+			e.mu.Lock()
+			if out.Cancel {
+				e.cancel = true
+			}
+			e.mu.Unlock()
+			return nil
+		}
+		lastErr = snpErrOf(res)
+		if res.Status == 409 {
+			// Sequence gap (JOB501): resend only events above the Server's last_seq.
+			var env snp.ErrorEnvelope
+			if json.Unmarshal(res.Body, &env) == nil && env.Error.LastSeq != nil {
+				last := *env.Error.LastSeq
+				var rest []snp.JobEvent
+				for _, ev := range batch {
+					if ev.Seq > last {
+						rest = append(rest, ev)
+					}
+				}
+				batch = rest
+				continue
+			}
+		}
+		return lastErr
 	}
-	if res.Status == 409 {
-		// resend from last_seq+1: unresend batch back to the front
-		var obj snp.ErrorObject
-		_ = json.Unmarshal(res.Body, &obj)
-		_ = obj
-	}
-	return snpErrOf(res)
+	return lastErr
 }
 
 func (a *Agent) snpRunJob(parent context.Context, s *snpSession, j snp.Job) {
@@ -632,6 +675,11 @@ func (a *Agent) snpRunJob(parent context.Context, s *snpSession, j snp.Job) {
 			output = map[string]any{}
 		}
 		output["timed_out"] = true
+		if j.Operation == "std.shell.exec" {
+			if _, ok := output["exit_code"]; !ok {
+				output["exit_code"] = -1
+			}
+		}
 		a.snpResult(parent, s, j.ID, "failed", em.seq, output, &snp.ErrorObject{Code: "JOB504", Name: "JOB_TIMEOUT", Retryable: true})
 	case engErr != nil:
 		obj := engErr.Object()

@@ -327,9 +327,13 @@ try {
 
     $target = $Version
     if ($target -eq '') {
-        Write-Host "最新リリースを確認しています: https://github.com/$Repo/releases/latest"
+        Write-Host "最新の Suzume リリースを確認しています: https://github.com/$Repo/releases"
         $headers = @{ 'User-Agent' = 'sagent-updater'; 'Accept' = 'application/vnd.github+json' }
-        $rel = Invoke-RestMethod -Uri ('https://api.github.com/repos/' + $Repo + '/releases/latest') -Headers $headers -UseBasicParsing
+        # Suzume チャンネル (v*-Suzume.*) は Pre-Release を含む Releases 一覧から選ぶ。
+        # /releases/latest は Pre-Release を除外し、旧 mcphub の安定版を返すため使わない。
+        $list = @(Invoke-RestMethod -Uri ('https://api.github.com/repos/' + $Repo + '/releases?per_page=30') -Headers $headers -UseBasicParsing)
+        $rel = $list | Where-Object { (-not $_.draft) -and ([string]$_.tag_name -match 'Suzume') } | Select-Object -First 1
+        if ($null -eq $rel) { throw 'Suzume リリース (v*-Suzume.*) が見つかりませんでした' }
         $target = [string]$rel.tag_name
         if ($target -eq '') { throw '最新リリースのタグを取得できませんでした' }
     }
@@ -361,7 +365,7 @@ try {
 
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $rand = [guid]::NewGuid().ToString('N')
-    $tmpDir = Join-Path $env:TEMP ('mcphub-update-' + $stamp + '-' + $rand)
+    $tmpDir = Join-Path $env:TEMP ('sagent-update-' + $stamp + '-' + $rand)
     New-Item -ItemType Directory -Force $tmpDir | Out-Null
     $base = 'https://github.com/' + $Repo + '/releases/download/' + $target
     $ProgressPreference = 'SilentlyContinue'

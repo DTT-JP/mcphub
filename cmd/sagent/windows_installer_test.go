@@ -129,6 +129,6 @@ func TestSelfUpdateRestartDoesNotUseTimeoutCommand(t *testing.T) {
 		"ping -n 2 127.0.0.1 >NUL",
 		"schtasks /Run /TN",
 		"-elevated-launch",
-		"mcphub-restart-",
+		"sagent-restart-",
 	)
 }

@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -418,6 +419,279 @@ func TestSNPEndToEndLoopback(t *testing.T) {
 	clip := adm.aiCall(t, 200, "GET", "/api/v1/devices/"+nodeID+"/clipboard", "")
 	if clip["text"] != "hello-snp" {
 		t.Fatalf("clipboard: %s", mustJSON(clip))
+	}
+
+	// ---- std.desktop.window (move / resize / minimize / restore / close) via legacy API ----
+	stOut := adm.aiCall(t, 200, "POST", "/api/v1/devices/"+nodeID+"/windows/102/state", `{"action":"move","x":300,"y":200}`)
+	if stOut["window_id"] != "102" {
+		t.Fatalf("window move: %s", mustJSON(stOut))
+	}
+	hl.mu.Lock()
+	if hl.windows["102"] == nil || hl.windows["102"].Rect.X != 300 || hl.windows["102"].Rect.Y != 200 {
+		hl.mu.Unlock()
+		t.Fatalf("window move not applied: %+v", hl.windows["102"])
+	}
+	hl.mu.Unlock()
+	adm.aiCall(t, 200, "POST", "/api/v1/devices/"+nodeID+"/windows/102/state", `{"action":"resize","width":640,"height":480}`)
+	hl.mu.Lock()
+	if hl.windows["102"].Rect.Width != 640 || hl.windows["102"].Rect.Height != 480 {
+		hl.mu.Unlock()
+		t.Fatalf("window resize not applied: %+v", hl.windows["102"])
+	}
+	hl.mu.Unlock()
+	adm.aiCall(t, 200, "POST", "/api/v1/devices/"+nodeID+"/windows/102/state", `{"action":"minimize"}`)
+	hl.mu.Lock()
+	if hl.windows["102"].State != "minimized" {
+		hl.mu.Unlock()
+		t.Fatal("window minimize not applied")
+	}
+	hl.mu.Unlock()
+	adm.aiCall(t, 200, "POST", "/api/v1/devices/"+nodeID+"/windows/102/state", `{"action":"restore"}`)
+	adm.aiCall(t, 200, "POST", "/api/v1/devices/"+nodeID+"/windows/102/state", `{"action":"close"}`)
+	hl.mu.Lock()
+	if hl.windows["102"] != nil {
+		hl.mu.Unlock()
+		t.Fatal("window close not applied")
+	}
+	hl.mu.Unlock()
+
+	// ---- input batch: element_id center fill, canonical keys, type_keys, wait, long_press, drag ----
+	inBatch := `{"capture_id":"` + capID + `","element_id":"el-101-ok","actions":[{"action":"click"},` +
+		`{"action":"key_press","key":"page_down"},{"action":"type_keys","text":"ab"},{"action":"wait","ms":5},` +
+		`{"action":"long_press","at":{"x":20,"y":20},"duration_ms":50},` +
+		`{"action":"drag","at":{"x":10,"y":10},"to":{"x":50,"y":50},"duration_ms":10}]}`
+	adm.aiCall(t, 200, "POST", "/api/v1/devices/"+nodeID+"/windows/101/input", inBatch)
+	hl.mu.Lock()
+	var sawClickCenter, sawKey, sawTypeKeys, sawWait, sawLongPress, sawDrag bool
+	for _, rec := range hl.inputLog {
+		k, _ := rec["kind"].(string)
+		switch k {
+		case "click":
+			if x, _ := rec["x"].(int); x == 100 {
+				if y, _ := rec["y"].(int); y == 540 {
+					sawClickCenter = true
+				}
+			}
+		case "key":
+			if rec["key"] == "page_down" {
+				sawKey = true
+			}
+		case "type_keys":
+			if rec["keys"] == "ab" {
+				sawTypeKeys = true
+			}
+		case "wait":
+			if rec["ms"] == 5 {
+				sawWait = true
+			}
+		case "long_press":
+			if rec["duration_ms"] == 50 {
+				sawLongPress = true
+			}
+		case "drag":
+			if rec["x1"] == 10 && rec["y1"] == 10 && rec["x2"] == 50 && rec["y2"] == 50 {
+				sawDrag = true
+			}
+		}
+	}
+	hl.mu.Unlock()
+	if !sawClickCenter || !sawKey || !sawTypeKeys || !sawWait || !sawLongPress || !sawDrag {
+		t.Fatalf("input batch coverage: center=%v key=%v type_keys=%v wait=%v long=%v drag=%v",
+			sawClickCenter, sawKey, sawTypeKeys, sawWait, sawLongPress, sawDrag)
+	}
+
+	// ---- live screenshot via an admin session (exercises the E2EE live frame format) ----
+	liveBody := adm.adminCall(t, 200, "POST", "/api/v1/devices/"+nodeID+"/windows/101/screenshot?live=1", `{}`)
+	liveB64, _ := liveBody["image_base64"].(string)
+	liveImg, _ := base64.StdEncoding.DecodeString(liveB64)
+	if len(liveImg) == 0 || !(bytes.HasPrefix(liveImg, []byte("\x89PNG")) || bytes.HasPrefix(liveImg, []byte("\xff\xd8"))) {
+		t.Fatalf("live frame invalid (%d bytes): %s", len(liveImg), mustJSON(liveBody))
+	}
+	if liveBody["capture_id"] == nil || liveBody["capture_id"] == "" {
+		t.Fatalf("live frame missing capture_id: %s", mustJSON(liveBody))
+	}
+
+	// ---- raw SNP operations: std.fs.mkdir/stat/list/write/read/move/delete ----
+	submitRaw := func(op string, args map[string]any, content []byte) string {
+		t.Helper()
+		body := map[string]any{"operation": op, "args": args}
+		if content != nil {
+			body["content_base64"] = base64.StdEncoding.EncodeToString(content)
+		}
+		b, _ := json.Marshal(body)
+		out := adm.adminCall(t, 201, "POST", "/api/admin/snp/nodes/"+nodeID+"/jobs", string(b))
+		return out["job_id"].(string)
+	}
+	waitRaw := func(jobID string) map[string]any {
+		t.Helper()
+		var last map[string]any
+		for i := 0; i < 400; i++ {
+			last = adm.adminCall(t, 200, "GET", "/api/admin/snp/jobs/"+jobID, "")
+			if rs, _ := last["result_state"].(string); rs != "" {
+				return last
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("raw SNP job %s did not finish: %s", jobID, mustJSON(last))
+		return nil
+	}
+	rawOutput := func(job map[string]any) map[string]any {
+		out, _ := job["output"].(map[string]any)
+		return out
+	}
+	rawErrCode := func(job map[string]any) string {
+		e, _ := job["error"].(map[string]any)
+		code, _ := e["code"].(string)
+		return code
+	}
+	fsBase := filepath.Join(t.TempDir(), "snpfs")
+	// mkdir (parents=true) -> created true, repeated -> created false
+	mk := waitRaw(submitRaw("std.fs.mkdir", map[string]any{"path_mode": "native", "path": fsBase, "parents": true}, nil))
+	if mk["result_state"] != "succeeded" || rawOutput(mk)["created"] != true {
+		t.Fatalf("mkdir: %s", mustJSON(mk))
+	}
+	mk2 := waitRaw(submitRaw("std.fs.mkdir", map[string]any{"path_mode": "native", "path": fsBase, "parents": true}, nil))
+	if mk2["result_state"] != "succeeded" || rawOutput(mk2)["created"] != false {
+		t.Fatalf("mkdir repeat: %s", mustJSON(mk2))
+	}
+	mk3 := waitRaw(submitRaw("std.fs.mkdir", map[string]any{"path_mode": "native", "path": fsBase, "parents": false}, nil))
+	if mk3["result_state"] != "failed" || rawErrCode(mk3) != "OPS714" {
+		t.Fatalf("mkdir existing parents=false: %s", mustJSON(mk3))
+	}
+	mk4 := waitRaw(submitRaw("std.fs.mkdir", map[string]any{"path_mode": "native", "path": filepath.Join(fsBase, "no", "parent"), "parents": false}, nil))
+	if mk4["result_state"] != "failed" || rawErrCode(mk4) != "OPS716" {
+		t.Fatalf("mkdir missing parent: %s", mustJSON(mk4))
+	}
+	// stat directory
+	stDir := waitRaw(submitRaw("std.fs.stat", map[string]any{"path_mode": "native", "path": fsBase}, nil))
+	if stDir["result_state"] != "succeeded" || rawOutput(stDir)["exists"] != true || rawOutput(stDir)["kind"] != "directory" {
+		t.Fatalf("stat dir: %s", mustJSON(stDir))
+	}
+	// std.fs.write with content over GET /content (Node-Range chunks, E2EE)
+	filePath := filepath.Join(fsBase, "a.txt")
+	content1 := []byte("hello-snp-content-0123456789")
+	sha1 := snp.SHA256Ref(content1)
+	wr := waitRaw(submitRaw("std.fs.write", map[string]any{
+		"path_mode": "native", "path": filePath, "if_mode": "create_only",
+		"content": map[string]any{"direction": "upload", "size": len(content1), "sha256": sha1, "mime_type": "application/octet-stream"},
+	}, content1))
+	if wr["result_state"] != "succeeded" || rawOutput(wr)["sha256"] != sha1 {
+		t.Fatalf("fs.write: %s", mustJSON(wr))
+	}
+	if disk, err := os.ReadFile(filePath); err != nil || !bytes.Equal(disk, content1) {
+		t.Fatalf("fs.write disk mismatch: %v %q", err, disk)
+	}
+	// create_only on existing -> OPS714
+	wrDup := waitRaw(submitRaw("std.fs.write", map[string]any{
+		"path_mode": "native", "path": filePath, "if_mode": "create_only",
+		"content": map[string]any{"direction": "upload", "size": len(content1), "sha256": sha1, "mime_type": "application/octet-stream"},
+	}, content1))
+	if wrDup["result_state"] != "failed" || rawErrCode(wrDup) != "OPS714" {
+		t.Fatalf("fs.write create_only existing: %s", mustJSON(wrDup))
+	}
+	// if_match mismatch -> DAT603
+	content2 := []byte("rewritten-snp-content-abcdef")
+	sha2 := snp.SHA256Ref(content2)
+	wrMis := waitRaw(submitRaw("std.fs.write", map[string]any{
+		"path_mode": "native", "path": filePath, "if_mode": "if_match", "if_match": "sha256:" + strings.Repeat("0", 64),
+		"content": map[string]any{"direction": "upload", "size": len(content2), "sha256": sha2, "mime_type": "application/octet-stream"},
+	}, content2))
+	if wrMis["result_state"] != "failed" || rawErrCode(wrMis) != "DAT603" {
+		t.Fatalf("fs.write if_match mismatch: %s", mustJSON(wrMis))
+	}
+	// if_match correct -> overwrite atomic
+	wrOk := waitRaw(submitRaw("std.fs.write", map[string]any{
+		"path_mode": "native", "path": filePath, "if_mode": "if_match", "if_match": sha1,
+		"content": map[string]any{"direction": "upload", "size": len(content2), "sha256": sha2, "mime_type": "application/octet-stream"},
+	}, content2))
+	if wrOk["result_state"] != "succeeded" {
+		t.Fatalf("fs.write if_match ok: %s", mustJSON(wrOk))
+	}
+	if disk, err := os.ReadFile(filePath); err != nil || !bytes.Equal(disk, content2) {
+		t.Fatalf("fs.write overwrite disk mismatch: %v", err)
+	}
+	// stat file
+	stFile := waitRaw(submitRaw("std.fs.stat", map[string]any{"path_mode": "native", "path": filePath}, nil))
+	if stFile["result_state"] != "succeeded" || rawOutput(stFile)["kind"] != "file" || rawOutput(stFile)["sha256"] != sha2 {
+		t.Fatalf("stat file: %s", mustJSON(stFile))
+	}
+	// list directory
+	ls := waitRaw(submitRaw("std.fs.list", map[string]any{"path_mode": "native", "path": fsBase}, nil))
+	if ls["result_state"] != "succeeded" || rawOutput(ls)["truncated"] != false {
+		t.Fatalf("fs.list: %s", mustJSON(ls))
+	}
+	if entries, ok := rawOutput(ls)["entries"].([]any); !ok || len(entries) != 1 {
+		t.Fatalf("fs.list entries: %s", mustJSON(ls))
+	} else if e0, _ := entries[0].(map[string]any); e0["name"] != "a.txt" || e0["kind"] != "file" {
+		t.Fatalf("fs.list entry: %s", mustJSON(ls))
+	}
+	// std.fs.read with content over PUT /content (Node-Range chunks, E2EE)
+	readJob := submitRaw("std.fs.read", map[string]any{
+		"path_mode": "native", "path": filePath,
+		"content": map[string]any{"direction": "download", "size": len(content2), "sha256": sha2, "mime_type": "application/octet-stream"},
+	}, nil)
+	rd := waitRaw(readJob)
+	if rd["result_state"] != "succeeded" {
+		t.Fatalf("fs.read: %s", mustJSON(rd))
+	}
+	ro := rawOutput(rd)
+	if int(ro["slice_size"].(float64)) != len(content2) || ro["sha256"] != sha2 || ro["eof"] != true {
+		t.Fatalf("fs.read output: %s", mustJSON(rd))
+	}
+	if int(rd["upload_total"].(float64)) != len(content2) {
+		t.Fatalf("fs.read upload_total: %s", mustJSON(rd))
+	}
+	gotContent := adm.adminCall(t, 200, "GET", "/api/admin/snp/jobs/"+readJob+"/content", "")
+	gotB64, _ := gotContent["data_base64"].(string)
+	gotBytes, _ := base64.StdEncoding.DecodeString(gotB64)
+	if !bytes.Equal(gotBytes, content2) {
+		t.Fatalf("fs.read round-trip content mismatch: %d bytes", len(gotBytes))
+	}
+	// std.fs.read slice (offset/length) metadata only
+	rdSlice := waitRaw(submitRaw("std.fs.read", map[string]any{"path_mode": "native", "path": filePath, "offset": 10, "length": 5}, nil))
+	if rdSlice["result_state"] != "succeeded" {
+		t.Fatalf("fs.read slice: %s", mustJSON(rdSlice))
+	}
+	so := rawOutput(rdSlice)
+	if int(so["slice_offset"].(float64)) != 10 || int(so["slice_size"].(float64)) != 5 || so["eof"] != false {
+		t.Fatalf("fs.read slice output: %s", mustJSON(rdSlice))
+	}
+	// fs.read on a directory -> OPS718
+	rdDir := waitRaw(submitRaw("std.fs.read", map[string]any{"path_mode": "native", "path": fsBase}, nil))
+	if rdDir["result_state"] != "failed" || rawErrCode(rdDir) != "OPS718" {
+		t.Fatalf("fs.read directory: %s", mustJSON(rdDir))
+	}
+	// std.fs.move then delete
+	movedPath := filepath.Join(fsBase, "b.txt")
+	mv := waitRaw(submitRaw("std.fs.move", map[string]any{
+		"src": map[string]any{"path_mode": "native", "path": filePath},
+		"dst": map[string]any{"path_mode": "native", "path": movedPath},
+	}, nil))
+	if mv["result_state"] != "succeeded" || rawOutput(mv)["moved"] != true {
+		t.Fatalf("fs.move: %s", mustJSON(mv))
+	}
+	if _, err := os.Stat(filePath); !os.IsNotExist(err) {
+		t.Fatalf("fs.move left the source behind: %v", err)
+	}
+	if disk, err := os.ReadFile(movedPath); err != nil || !bytes.Equal(disk, content2) {
+		t.Fatalf("fs.move lost the content: %v", err)
+	}
+	// delete non-empty directory -> OPS710
+	delNonEmpty := waitRaw(submitRaw("std.fs.delete", map[string]any{"path_mode": "native", "path": fsBase}, nil))
+	if delNonEmpty["result_state"] != "failed" || rawErrCode(delNonEmpty) != "OPS710" {
+		t.Fatalf("fs.delete non-empty dir: %s", mustJSON(delNonEmpty))
+	}
+	delFile := waitRaw(submitRaw("std.fs.delete", map[string]any{"path_mode": "native", "path": movedPath}, nil))
+	if delFile["result_state"] != "succeeded" || rawOutput(delFile)["deleted"] != true {
+		t.Fatalf("fs.delete file: %s", mustJSON(delFile))
+	}
+	delMiss := waitRaw(submitRaw("std.fs.delete", map[string]any{"path_mode": "native", "path": movedPath}, nil))
+	if delMiss["result_state"] != "failed" || rawErrCode(delMiss) != "OPS716" {
+		t.Fatalf("fs.delete missing: %s", mustJSON(delMiss))
+	}
+	delDir := waitRaw(submitRaw("std.fs.delete", map[string]any{"path_mode": "native", "path": fsBase}, nil))
+	if delDir["result_state"] != "succeeded" {
+		t.Fatalf("fs.delete empty dir: %s", mustJSON(delDir))
 	}
 
 	// ---- error envelopes: no message/message_ja, SNP codes ----

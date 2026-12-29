@@ -63,15 +63,63 @@ func (a *Agent) clipboardGet() (map[string]any, error) {
 	if a.backend.SecureDesktop() {
 		return nil, jobErr("secure_desktop", "UAC確認画面またはロック画面ではクリップボードを取得しません")
 	}
+	// SNP v0.2: concealed content (password managers etc.) returns {text:"", sensitive:true}.
+	if clipboardHasSensitiveContent() {
+		return map[string]any{"text": "", "truncated": false, "sensitive": true}, nil
+	}
 	text := clipboardGetText()
+	truncated := false
 	if len(text) > maxClipboardBytes {
 		end := maxClipboardBytes
 		for end > 0 && !utf8.RuneStart(text[end]) {
 			end--
 		}
 		text = text[:end]
+		truncated = true
 	}
-	return map[string]any{"text": text}, nil
+	return map[string]any{"text": text, "truncated": truncated, "sensitive": false}, nil
+}
+
+func clipboardFormatID(name string) uint32 {
+	p, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return 0
+	}
+	r, _, _ := pRegisterClipboardFmt.Call(uintptr(unsafe.Pointer(p)))
+	return uint32(r)
+}
+
+// clipboardHasSensitiveContent checks the standard Windows confidentiality
+// markers ExcludeClipboardContentFromMonitorProcessing and
+// CanIncludeInClipboardHistory=0 (password managers set these).
+func clipboardHasSensitiveContent() bool {
+	if id := clipboardFormatID("ExcludeClipboardContentFromMonitorProcessing"); id != 0 {
+		if ok, _, _ := pIsClipboardFormatAvailable.Call(uintptr(id)); ok != 0 {
+			return true
+		}
+	}
+	id := clipboardFormatID("CanIncludeInClipboardHistory")
+	if id == 0 {
+		return false
+	}
+	if ok, _, _ := pIsClipboardFormatAvailable.Call(uintptr(id)); ok == 0 {
+		return false
+	}
+	if !clipboardOpen() {
+		return false
+	}
+	defer pCloseClipboard.Call()
+	h, _, _ := pGetClipboardData.Call(uintptr(id))
+	if h == 0 {
+		return false
+	}
+	ptr, _, _ := pGlobalLock.Call(h)
+	if ptr == 0 {
+		return false
+	}
+	val := unsafeSlice[uint32](ptr, 1)[0]
+	pGlobalUnlock.Call(h)
+	return val == 0
 }
 
 func (a *Agent) clipboardSet(text string) error {
@@ -902,6 +950,23 @@ func (a *Agent) inputBatchOp(ctx context.Context, args map[string]any) (retErr e
 				list = append(list, keyInput(vks[i], keyUp))
 			}
 			if err := sendInputs(list); err != nil {
+				return err
+			}
+
+		case "type_keys":
+			text := strArg(act, "text")
+			if text == "" {
+				text = strArg(act, "keys")
+			}
+			if err := validateTypeKeysText(text); err != nil {
+				return err
+			}
+			var dm *int
+			if v, ok := act["delay_ms"].(float64); ok {
+				n := int(v)
+				dm = &n
+			}
+			if err := inputTypeKeys(InputOp{Text: text, DelayMs: dm}); err != nil {
 				return err
 			}
 

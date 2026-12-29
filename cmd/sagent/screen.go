@@ -223,6 +223,17 @@ func (c *captureRegistry) check(windowID, id string) (Rect, *jobError) {
 	return e.rect, nil
 }
 
+// checkSNP is check() with the SNP v0.2 capture_id TTL (maximum 300 seconds).
+func (c *captureRegistry) checkSNP(windowID, id string) (Rect, *jobError) {
+	c.mu.Lock()
+	e, ok := c.m[id]
+	c.mu.Unlock()
+	if !ok || e.windowID != windowID || c.now().Sub(e.at) > 300*time.Second {
+		return Rect{}, jobErr("stale_capture", "capture_id が無効です。撮影し直してください")
+	}
+	return e.rect, nil
+}
+
 func inRect(r Rect, p Point) bool {
 	return p.X >= 0 && p.Y >= 0 && p.X < r.Width && p.Y < r.Height
 }
@@ -241,6 +252,12 @@ var namedKeys = map[string]uint16{
 	"numpad*": 0x6A, "numpad+": 0x6B, "numpad-": 0x6D, "numpad.": 0x6E, "numpad/": 0x6F,
 	"-": 0xBD, "=": 0xBB, "[": 0xDB, "]": 0xDD, `\`: 0xDC, ";": 0xBA, "'": 0xDE, ",": 0xBC, ".": 0xBE, "/": 0xBF, "`": 0xC0,
 	"minus": 0xBD, "plus": 0xBB, "comma": 0xBC, "period": 0xBE, "slash": 0xBF,
+	// SNP canonical key names + documented aliases (operations.json $defs/key_name)
+	"super": 0x5B, "cmd": 0x5B, "command": 0x5B,
+	"apps": 0x5D, "page_up": 0x21, "page_down": 0x22, "equal": 0xBB, "backslash": 0xDC,
+	"semicolon": 0xBA, "quote": 0xDE, "bracket_left": 0xDB, "bracket_right": 0xDD, "backquote": 0xC0,
+	"numpad_add": 0x6B, "numpad_subtract": 0x6D, "numpad_multiply": 0x6A, "numpad_divide": 0x6F,
+	"numpad_decimal": 0x6E, "numpad_enter": 0x0D,
 }
 
 func resolveKey(name string) (uint16, bool) {
