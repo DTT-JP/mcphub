@@ -271,9 +271,18 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 			ID      json.RawMessage
 			Method  string
 			Params  struct {
-				Name          string
-				Arguments     map[string]any
-				URI           string
+				Name      string
+				Arguments map[string]any
+				URI       string
+				Ref       struct {
+					Type string `json:"type"`
+					Name string `json:"name"`
+					URI  string `json:"uri"`
+				} `json:"ref"`
+				Argument struct {
+					Name  string `json:"name"`
+					Value string `json:"value"`
+				} `json:"argument"`
 				Version       string          `json:"protocolVersion"`
 				Meta          map[string]any  `json:"_meta"`
 				Notifications json.RawMessage `json:"notifications"`
@@ -382,6 +391,13 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 			resultTTL(v, ttlPromptsListMs, "public")
 		case in.Method == "prompts/get":
 			v, me := h.mcpPromptGet(in.Params.Name, in.Params.Arguments)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			resultTTL(v, 0, "")
+		case in.Method == "completion/complete":
+			v, me := h.mcpComplete(s, in.Params.Ref.Type, in.Params.Ref.Name, in.Params.Ref.URI, in.Params.Argument.Name, in.Params.Argument.Value)
 			if me != nil {
 				rpcErr(200, me.code, me.msg, nil)
 				return
