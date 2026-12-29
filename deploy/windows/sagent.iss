@@ -21,7 +21,7 @@
 ; 必要なファイル (ISCC を実行するとき):
 ;   {#BinDir}\sagent.exe   … 必須
 ;   {#BinDir}\shubctl.exe         … 任意 (shubctl を選んだときだけ入る)
-;   ssinstall.ps1 / unssinstall.ps1 / spair.ps1 / supdate.ps1 … このスクリプトと同じフォルダ
+;   sinstall.ps1 / suninstall.ps1 / spair.ps1 / supdate.ps1 … このスクリプトと同じフォルダ
 
 #ifndef AppVersion
   #define AppVersion "0.2.2"
@@ -84,8 +84,8 @@ Name: "shubctl"; Description: "持ち主用 CLI (shubctl.exe) も一緒にイン
 Source: "{#BinDir}\sagent.exe"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: StopAgent
 Source: "{#BinDir}\shubctl.exe"; DestDir: "{app}"; Flags: ignoreversion; Tasks: shubctl
 Source: "{#BinDir}\shubctl.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: KeepExistingHubctl
-Source: "ssinstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "unssinstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "sinstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "suninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "spair.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "supdate.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -95,7 +95,7 @@ Name: "{group}\sMCPHub Agent を更新"; Filename: "powershell.exe"; Parameters:
 Name: "{group}\sMCPHub Agent をアンインストール"; Filename: "{uninstallexe}"
 
 [Run]
-; ssinstall.ps1 (postinstall なし) は Setup と同じ管理者の資格情報で実行される。
+; sinstall.ps1 (postinstall なし) は Setup と同じ管理者の資格情報で実行される。
 ; 一方、postinstall 付きの Run 行は Inno Setup の仕様で既定が runasoriginaluser
 ; (Setup を起動した元の非昇格ユーザー) になる。hardacl タスクはインストール先を
 ; 「管理者と SYSTEM だけ」に絞るので、非昇格のままだと sagent.exe を起動できず
@@ -103,7 +103,7 @@ Name: "{group}\sMCPHub Agent をアンインストール"; Filename: "{uninstall
 ; ペアリング画面も config.json / token.dat をインストール先に書くため管理者権限が必要。
 ; そのため runascurrentuser を付けて、Setup (管理者) と同じ資格情報で起動する。
 Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\ssinstall.ps1"" -Dir ""{app}"" -SkipCopy{code:GetInstallFlags}"; \
+  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\sinstall.ps1"" -Dir ""{app}"" -SkipCopy{code:GetInstallFlags}"; \
   StatusMsg: "常駐の設定 (ACL・タスクスケジューラ) を登録しています..."; \
   Flags: runhidden waituntilterminated
 
@@ -115,7 +115,7 @@ Filename: "{app}\{#MyAppExeName}"; \
 
 [UninstallRun]
 Filename: "powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\unssinstall.ps1"" -Dir ""{app}"" -SkipExeRemoval"; \
+  Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\suninstall.ps1"" -Dir ""{app}"" -SkipExeRemoval"; \
   Flags: runhidden waituntilterminated; RunOnceId: "UninstallAgent"
 
 [UninstallDelete]
