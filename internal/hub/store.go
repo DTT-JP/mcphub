@@ -159,7 +159,9 @@ func Open(dbPath string) (*Hub, error) {
 		CREATE TABLE IF NOT EXISTS board_reads(principal_id TEXT NOT NULL, thread_id TEXT NOT NULL REFERENCES board_threads(id) ON DELETE CASCADE,
 			last_read_seq INTEGER NOT NULL DEFAULT 0, read_at INTEGER NOT NULL, PRIMARY KEY(principal_id,thread_id));
 		CREATE TABLE IF NOT EXISTS ai_token_usage(principal_id TEXT NOT NULL, model TEXT NOT NULL, total_tokens INTEGER NOT NULL, at INTEGER NOT NULL);
-		CREATE INDEX IF NOT EXISTS ai_token_usage_idx ON ai_token_usage(principal_id,at);`); err != nil {
+		CREATE INDEX IF NOT EXISTS ai_token_usage_idx ON ai_token_usage(principal_id,at);
+		CREATE TABLE IF NOT EXISTS mcp_tasks(id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, tool TEXT NOT NULL, ref_kind TEXT NOT NULL CHECK(ref_kind IN('job','ai_task')), ref_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'working', status_message TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, ttl_ms INTEGER NOT NULL DEFAULT 0, poll_interval_ms INTEGER NOT NULL DEFAULT 0, result_json TEXT NOT NULL DEFAULT '', error_json TEXT NOT NULL DEFAULT '', input_requests TEXT NOT NULL DEFAULT '', pending_tool TEXT NOT NULL DEFAULT '', pending_args TEXT NOT NULL DEFAULT '', input_expires_at INTEGER NOT NULL DEFAULT 0);
+		CREATE TABLE IF NOT EXISTS hub_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);`); err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
 	}
 	// 承認、PC操作、OAuth、外部AI、主体拡張、ファイル版管理、呼び出し再通知で使う列
@@ -197,6 +199,10 @@ func Open(dbPath string) (*Hub, error) {
 		{"screen_logs", "detail", "TEXT NOT NULL DEFAULT ''"},
 		{"screen_logs", "window_title", "TEXT NOT NULL DEFAULT ''"},
 		{"screen_logs", "app", "TEXT NOT NULL DEFAULT ''"},
+		{"mcp_tasks", "input_requests", "TEXT NOT NULL DEFAULT ''"},
+		{"mcp_tasks", "pending_tool", "TEXT NOT NULL DEFAULT ''"},
+		{"mcp_tasks", "pending_args", "TEXT NOT NULL DEFAULT ''"},
+		{"mcp_tasks", "input_expires_at", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, c[0], c[1]).Scan(&n); err != nil {
 			return nil, err
@@ -234,7 +240,12 @@ func Open(dbPath string) (*Hub, error) {
 		CREATE TABLE IF NOT EXISTS guides(id TEXT PRIMARY KEY, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', when_to_use TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'builtin', sort_order INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL DEFAULT '');
 		CREATE TABLE IF NOT EXISTS guide_proposals(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, guide_id TEXT NOT NULL, action TEXT NOT NULL, base_version INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', when_to_use TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', author_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, decided_by TEXT, decided_at INTEGER, decision_reason TEXT NOT NULL DEFAULT '', revised_from TEXT NOT NULL DEFAULT '', applied_version INTEGER);
 		CREATE INDEX IF NOT EXISTS guide_proposals_guide ON guide_proposals(guide_id, seq);
-		CREATE INDEX IF NOT EXISTS guide_proposals_status ON guide_proposals(status, seq);`); err != nil {
+		CREATE INDEX IF NOT EXISTS guide_proposals_status ON guide_proposals(status, seq);
+		CREATE TABLE IF NOT EXISTS mcp_tasks(id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, tool TEXT NOT NULL, ref_kind TEXT NOT NULL CHECK(ref_kind IN('job','ai_task')), ref_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'working', status_message TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, ttl_ms INTEGER NOT NULL DEFAULT 0, poll_interval_ms INTEGER NOT NULL DEFAULT 0, result_json TEXT NOT NULL DEFAULT '', error_json TEXT NOT NULL DEFAULT '', input_requests TEXT NOT NULL DEFAULT '', pending_tool TEXT NOT NULL DEFAULT '', pending_args TEXT NOT NULL DEFAULT '', input_expires_at INTEGER NOT NULL DEFAULT 0);
+		DROP INDEX IF EXISTS mcp_tasks_ref;
+		CREATE UNIQUE INDEX IF NOT EXISTS mcp_tasks_ref ON mcp_tasks(ref_kind, ref_id) WHERE ref_id<>'';
+		CREATE INDEX IF NOT EXISTS mcp_tasks_owner ON mcp_tasks(owner_id, created_at DESC);
+		CREATE TABLE IF NOT EXISTS hub_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);`); err != nil {
 		return nil, fmt.Errorf("schema index: %w", err)
 	}
 	// 既存DBのadmin(Owner)に未設定の初期許可を補う(既存ルール保持・重複防止・挿入時のみgrants_version加算)
@@ -244,6 +255,10 @@ func Open(dbPath string) (*Hub, error) {
 	// builtin ガイドを冪等に投入する (既存の編集済みガイドは上書きしない)
 	if err := h.seedBuiltinGuides(); err != nil {
 		return nil, fmt.Errorf("guides seed: %w", err)
+	}
+	// #72: MRTR（Multi Round-Trip Requests）の requestState 署名鍵を初回だけ作る。
+	if _, err := db.Exec(`INSERT OR IGNORE INTO hub_meta(key,value) VALUES('mrtr_state_key',?)`, randString(32)); err != nil {
+		return nil, fmt.Errorf("hub_meta: %w", err)
 	}
 	// 前回の起動で実行中だった依頼は続けられない
 	if _, err := db.Exec(`UPDATE ai_tasks SET state='failed',result='Hubが再起動しました' WHERE state='running'`); err != nil {
@@ -394,6 +409,13 @@ func (h *Hub) Cleanup() {
 	old := h.now().Add(-time.Duration(h.setting("history_retention_hours")) * time.Hour).Unix()
 	h.db.Exec(`DELETE FROM jobs WHERE state IN('succeeded','failed','cancelled','unknown') AND updated_at<?`, old)
 	h.db.Exec(`DELETE FROM ai_tasks WHERE state<>'running' AND created_at<?`, old)
+	// #71: 完了済み MCP タスクのうち TTL を過ぎたものを片付ける。
+	// #72: 確認期限（input_expires_at）を過ぎた input_required のタスクは先に取り消す。
+	nowUnix := h.now().Unix()
+	h.db.Exec(`UPDATE mcp_tasks SET state='cancelled',status_message='確認の期限が切れたためキャンセルしました',updated_at=?,
+		input_requests='',pending_tool='',pending_args='',input_expires_at=0
+		WHERE state='input_required' AND input_expires_at>0 AND input_expires_at<=?`, nowUnix, nowUnix)
+	h.db.Exec(`DELETE FROM mcp_tasks WHERE state IN('completed','failed','cancelled') AND ttl_ms>0 AND created_at+ttl_ms/1000<?`, nowUnix)
 	h.db.Exec(`DELETE FROM approvals WHERE state<>'pending' AND expires_at<? AND coalesce(valid_until,0)<?`, old, h.now().Unix())
 	h.db.Exec(`DELETE FROM tokens WHERE type IN('oauth_access','oauth_refresh') AND expires_at<?`, h.now().Unix())
 	h.db.Exec(`DELETE FROM tokens WHERE type IN('session','ai','device') AND expires_at IS NOT NULL AND expires_at<?`, h.now().Unix())

@@ -348,5 +348,25 @@
     "default": 80,
     "min": 1,
     "max": 100
+  },
+  "mcp_task_ttl_sec": {
+    "default": 86400,
+    "min": 60,
+    "max": 2592000
+  },
+  "mcp_task_poll_interval_ms": {
+    "default": 1000,
+    "min": 100,
+    "max": 60000
+  },
+  "mcp_task_confirm_sec": {
+    "default": 600,
+    "min": 30,
+    "max": 86400
+  },
+  "mcp_mrtr_state_sec": {
+    "default": 300,
+    "min": 30,
+    "max": 3600
   }
 }
