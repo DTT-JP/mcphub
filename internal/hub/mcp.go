@@ -290,7 +290,8 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 				name = string(b)
 			}
 			switch {
-			case header != version || r.Header.Get("Mcp-Method") != in.Method || (in.Method == "tools/call" && name != in.Params.Name):
+			case header != version || r.Header.Get("Mcp-Method") != in.Method ||
+				((in.Method == "tools/call" || in.Method == "prompts/get") && name != in.Params.Name):
 				rpcErr(400, -32020, "Header mismatch", nil)
 				return
 			case version != mcpModern:
@@ -315,13 +316,15 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 			h.serveSubscription(w, r, s, in.ID, in.Params.Notifications)
 		case modern && in.Method == "server/discover":
 			result(map[string]any{"supportedVersions": []string{mcpModern}, "capabilities": map[string]any{
-				"tools": map[string]any{}, "resources": map[string]any{"subscribe": true}}}, true)
+				"tools": map[string]any{}, "resources": map[string]any{"subscribe": true},
+				"prompts": map[string]any{"listChanged": true}}}, true)
 		case !modern && in.Method == "initialize":
 			v := in.Params.Version
 			if !slices.Contains(mcpLegacy, v) {
 				v = mcpLegacy[0]
 			}
-			result(map[string]any{"protocolVersion": v, "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": info}, false)
+			result(map[string]any{"protocolVersion": v, "capabilities": map[string]any{
+				"tools": map[string]any{}, "prompts": map[string]any{"listChanged": true}}, "serverInfo": info}, false)
 		case !modern && in.Method == "ping":
 			result(map[string]any{}, false)
 		case in.Method == "tools/list":
@@ -343,6 +346,20 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 			result(h.mcpResourceTemplatesList(), true)
 		case in.Method == "resources/read":
 			v, me := h.mcpResourceRead(api, r, s, in.Params.URI)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			result(v, false)
+		case in.Method == "prompts/list":
+			v, me := h.mcpPromptsList()
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			result(v, true)
+		case in.Method == "prompts/get":
+			v, me := h.mcpPromptGet(in.Params.Name, in.Params.Arguments)
 			if me != nil {
 				rpcErr(200, me.code, me.msg, nil)
 				return

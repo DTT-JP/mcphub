@@ -607,5 +607,6 @@ func (h *Hub) decideGuideProposal(r *http.Request, s *session) (int, any, *apiEr
 	}
 	h.audit(s.ID, "guide.approve", p.GuideID, true, fmt.Sprintf("proposal=%s version=%d", id, applied))
 	h.publishDomainEvent("guide", id, "approved")
+	h.emitPromptsListChanged()
 	return 200, map[string]any{"id": id, "status": "approved", "guide_id": p.GuideID, "applied_version": applied}, nil
 }

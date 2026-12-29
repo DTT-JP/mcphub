@@ -18,6 +18,8 @@ const (
 	resFiles   = "mcphub://files"
 	resBoard   = "mcphub://board"
 	resJobsPfx = "mcphub://jobs/"
+	// 購読者への一覧変化通知 (resources ではなく prompts/list_changed) を表す内部キー
+	subPromptsListChanged = "#prompts_list_changed"
 
 	// 1つの接続に溜める通知の上限(溢れたら古い分は塊として1件にまとめる)
 	subPendingMax = 64
@@ -32,6 +34,7 @@ type subFilter struct {
 
 type subscriber struct {
 	principal Principal
+	prompts   bool
 	uris      map[string]bool
 	mu        sync.Mutex
 	pending   map[string]struct{}
@@ -112,6 +115,17 @@ func (h *Hub) emit(uri string, to ...string) {
 	}
 }
 
+// emitPromptsListChanged は promptsListChanged を購読した接続へ prompts/list_changed を知らせる。
+func (h *Hub) emitPromptsListChanged() {
+	h.subMu.Lock()
+	defer h.subMu.Unlock()
+	for sub := range h.subs {
+		if sub.prompts {
+			sub.add(subPromptsListChanged)
+		}
+	}
+}
+
 func containsString(list []string, s string) bool {
 	for _, x := range list {
 		if x == s {
@@ -153,6 +167,9 @@ func (h *Hub) serveSubscription(w http.ResponseWriter, r *http.Request, s *sessi
 	if f.ToolsListChanged { // 道具一覧は固定だが、要求されたら honor する(変化しないので通知は来ない)
 		ack["toolsListChanged"] = true
 	}
+	if f.PromptsListChanged {
+		ack["promptsListChanged"] = true
+	}
 	uris := map[string]bool{}
 	seen := map[string]bool{}
 	var subList []string
@@ -171,7 +188,7 @@ func (h *Hub) serveSubscription(w http.ResponseWriter, r *http.Request, s *sessi
 		ack["resourceSubscriptions"] = subList
 	}
 
-	sub := &subscriber{principal: s.Principal, uris: uris, pending: map[string]struct{}{},
+	sub := &subscriber{principal: s.Principal, prompts: f.PromptsListChanged, uris: uris, pending: map[string]struct{}{},
 		wake: make(chan struct{}, 1), done: make(chan struct{})}
 	honored := len(ack) > 0
 	if honored {
@@ -269,6 +286,12 @@ func (h *Hub) serveSubscription(w http.ResponseWriter, r *http.Request, s *sessi
 				if !h.Active(s.Principal) {
 					graceful("principal_inactive")
 					return
+				}
+				if uri == subPromptsListChanged {
+					if !send(note("notifications/prompts/list_changed", nil)) {
+						return
+					}
+					continue
 				}
 				if !h.subAllowed(s.Principal, uri) {
 					continue

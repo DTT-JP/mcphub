@@ -26,6 +26,11 @@ func (e *env) mcpRPC(token string, modern bool, method string, params map[string
 	if modern {
 		r.Header.Set("MCP-Protocol-Version", mcpModern)
 		r.Header.Set("Mcp-Method", method)
+		if method == "tools/call" || method == "prompts/get" {
+			if name, _ := params["name"].(string); name != "" {
+				r.Header.Set("Mcp-Name", name)
+			}
+		}
 	}
 	w := httptest.NewRecorder()
 	e.h.Handler().ServeHTTP(w, r)
