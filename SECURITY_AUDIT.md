@@ -128,7 +128,7 @@ subscriptions/listen・CIMD・直接転送。
 
 ## 4. 残存リスク・実機でしか確認できない事項
 - **Windows 実機での動作は未確認**: トレイ、PrintWindow/BitBlt の見た目、DPI/マルチモニタ、SendInput、CreateProcessWithTokenW、UAC/ロック画面検出、DPAPI、タスクスケジューラ、install.ps1 / Inno Setup
-- **WGC(Windows.Graphics.Capture)は拡張ポイント(`captureHook`)のみ** で本実装は未確認
+- **WGC(Windows.Graphics.Capture)は本実装済み (Issue #75) だが実機動作は未確認**: CGO なしの syscall (combase.dll / d3d11.dll) で実装し、不支持・拒否・失敗・タイムアウト時は GDI (PrintWindow/BitBlt) に自動フォールバックする。Linux CI はクロスビルドと選択/フォールバックの単体テストまで。Windows 実機での撮影結果・重なり・ライブ fps の確認が残る
 - エージェントのテストは Linux のシンボリックリンクでリンク・ジャンクション相当を検証した。Windows の 8.3 短縮名・ジャンクション・ハードリンク・代替データストリームの実挙動は実機確認が必要(`GetFinalPathNameByHandleW` で解決して不一致なら拒否する設計)
 - 直接転送は中断後の再開(レジューム)に未対応(失敗したら最初から)。1 GiB 以上の転送は `transfer_max_bytes` で制御
 - 購読・レート制限・CIMD キャッシュはプロセス内メモリ(Hub は単一プロセス前提。複数プロセスにする場合は共有ストアが必要)

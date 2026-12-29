@@ -189,18 +189,20 @@ func evData(ev map[string]any) []byte {
 // ---- 偽のバックエンド ----
 
 type fakeBackend struct {
-	mu          sync.Mutex
-	wins        []Window
-	rects       map[string]Rect
-	captureImg  []byte
-	captureErr  error
-	captureLog  []string
-	captureOpts []CaptureOpts
-	obscured    bool
-	secure      bool
-	inputs      []InputOp
-	states      []WindowStateOp
-	cmd         func(ctx context.Context, req CommandReq, emit func(string, []byte)) (int, error)
+	mu              sync.Mutex
+	wins            []Window
+	rects           map[string]Rect
+	captureImg      []byte
+	captureErr      error
+	captureMode     string
+	captureFallback string
+	captureLog      []string
+	captureOpts     []CaptureOpts
+	obscured        bool
+	secure          bool
+	inputs          []InputOp
+	states          []WindowStateOp
+	cmd             func(ctx context.Context, req CommandReq, emit func(string, []byte)) (int, error)
 }
 
 func (f *fakeBackend) Windows() ([]Window, error) {
@@ -227,19 +229,19 @@ func (f *fakeBackend) WindowMeta(id string) (string, string) {
 	return "", ""
 }
 
-func (f *fakeBackend) Capture(id string, maxBytes int64, opts CaptureOpts) ([]byte, string, Rect, error) {
+func (f *fakeBackend) Capture(id string, maxBytes int64, opts CaptureOpts) (CaptureFrame, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.captureLog = append(f.captureLog, id)
 	f.captureOpts = append(f.captureOpts, opts)
 	if f.captureErr != nil {
-		return nil, "", Rect{}, f.captureErr
+		return CaptureFrame{}, f.captureErr
 	}
 	r, ok := f.rects[id]
 	if !ok {
-		return nil, "", Rect{}, jobErr("not_found", "ウィンドウがありません")
+		return CaptureFrame{}, jobErr("not_found", "ウィンドウがありません")
 	}
-	return f.captureImg, "image/png", r, nil
+	return CaptureFrame{Image: f.captureImg, MimeType: "image/png", Rect: r, Mode: f.captureMode, FallbackReason: f.captureFallback}, nil
 }
 
 func (f *fakeBackend) Input(op InputOp, rect Rect) error {

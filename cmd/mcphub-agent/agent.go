@@ -462,7 +462,7 @@ func (a *Agent) execute(ctx context.Context, j job, em *emitter) (*execResult, e
 		b, err := json.Marshal(ws)
 		return &execResult{stdout: b}, err
 	case "screenshot":
-		opts, je := normalizeCaptureOpts(strArg(j.Args, "format"), int(numArg(j.Args, "quality", 0)), int(numArg(j.Args, "max_width", 0)))
+		opts, je := normalizeCaptureOptsMode(strArg(j.Args, "format"), int(numArg(j.Args, "quality", 0)), int(numArg(j.Args, "max_width", 0)), strArg(j.Args, "capture_mode"))
 		if je != nil {
 			return nil, je
 		}
