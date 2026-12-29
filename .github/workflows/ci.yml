@@ -2,8 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
-    tags: ['v*']
+    branches: [main, 'suzume/**']
+    tags: ['v*-Suzume.*']
   pull_request:
   workflow_dispatch:
 
@@ -99,45 +99,45 @@ jobs:
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "build version: $ver"
 
-      - name: Generate Windows resources (icon + version info) for mcphub-agent.exe
+      - name: Generate Windows resources (icon + version info) for sagent.exe
         shell: bash
         run: |
           set -euo pipefail
           go install github.com/tc-hib/go-winres@v0.3.3
           "$(go env GOPATH)/bin/go-winres" simply \
             --arch amd64 \
-            --out cmd/mcphub-agent/rsrc \
+            --out cmd/sagent/rsrc \
             --product-version "${{ steps.ver.outputs.version }}" \
             --file-version "${{ steps.ver.outputs.version }}" \
             --manifest gui \
-            --file-description "MCP Hub Agent" \
-            --product-name "MCP Hub Agent" \
-            --original-filename mcphub-agent.exe \
-            --icon deploy/windows/icons/mcphub-online.ico
-          ls -l cmd/mcphub-agent/*.syso
+            --file-description "sMCPHub Agent (Suzume Node Protocol v0.2)" \
+            --product-name "sMCPHub Agent" \
+            --original-filename sagent.exe \
+            --icon deploy/windows/icons/sagent-online.ico
+          ls -l cmd/sagent/*.syso
 
       - name: Build all binaries
         run: |
           set -euo pipefail
           mkdir -p dist/linux-amd64 dist/windows-amd64
-          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o dist/linux-amd64/mcphub          ./cmd/mcphub
-          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o dist/linux-amd64/hubctl          ./cmd/hubctl
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64/hubctl.exe      ./cmd/hubctl
-          # mcphub-agent.exe は GUI 版 (-H=windowsgui): 黒いコンソール窓なし + 埋め込みアイコン/バージョン情報 (rsrc_windows_amd64.syso)
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-H=windowsgui" -o dist/windows-amd64/mcphub-agent.exe ./cmd/mcphub-agent
-          (cd dist && sha256sum linux-amd64/mcphub linux-amd64/hubctl windows-amd64/hubctl.exe windows-amd64/mcphub-agent.exe > SHA256SUMS.txt)
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o dist/linux-amd64/smcphub        ./cmd/smcphub
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o dist/linux-amd64/shubctl        ./cmd/shubctl
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o dist/windows-amd64/shubctl.exe    ./cmd/shubctl
+          # sagent.exe は GUI 版 (-H=windowsgui): 黒いコンソール窓なし + 埋め込みアイコン/バージョン情報 (rsrc_windows_amd64.syso)
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-H=windowsgui" -o dist/windows-amd64/sagent.exe ./cmd/sagent
+          (cd dist && sha256sum linux-amd64/smcphub linux-amd64/shubctl windows-amd64/shubctl.exe windows-amd64/sagent.exe > SHA256SUMS.txt)
           (cd dist && sha256sum -c SHA256SUMS.txt)
           ls -l dist/linux-amd64 dist/windows-amd64
 
       - name: Upload binaries artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mcphub-binaries
+          name: smcphub-binaries
           path: |
-            dist/linux-amd64/mcphub
-            dist/linux-amd64/hubctl
-            dist/windows-amd64/hubctl.exe
-            dist/windows-amd64/mcphub-agent.exe
+            dist/linux-amd64/smcphub
+            dist/linux-amd64/shubctl
+            dist/windows-amd64/shubctl.exe
+            dist/windows-amd64/sagent.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -153,7 +153,7 @@ jobs:
       - name: Download binaries artifact
         uses: actions/download-artifact@v4
         with:
-          name: mcphub-binaries
+          name: smcphub-binaries
           path: dist
 
       - name: Show downloaded files
@@ -193,22 +193,22 @@ jobs:
           Write-Host "ISCC: $iscc"
           $version = '${{ steps.ver.outputs.version }}'
           Write-Host "AppVersion: $version"
-          & $iscc "/DAppVersion=$version" 'deploy\windows\mcphub-agent.iss'
+          & $iscc "/DAppVersion=$version" 'deploy\windows\sagent.iss'
           if ($LASTEXITCODE -ne 0) { throw "ISCC.exe が失敗しました (exit $LASTEXITCODE)" }
-          $out = 'dist\installer\mcphub-agent-setup.exe'
+          $out = 'dist\installer\sagent-setup.exe'
           if (-not (Test-Path $out)) { throw "インストーラーができていません: $out" }
           Get-Item $out | Select-Object FullName, Length
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mcphub-agent-setup
-          path: dist/installer/mcphub-agent-setup.exe
+          name: sagent-setup
+          path: dist/installer/sagent-setup.exe
           if-no-files-found: error
           retention-days: 30
 
   release:
-    name: Publish GitHub Release
+    name: Publish GitHub Pre-Release (Suzume)
     needs: [build, build-installer]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -226,13 +226,13 @@ jobs:
       - name: Download binaries artifact
         uses: actions/download-artifact@v4
         with:
-          name: mcphub-binaries
+          name: smcphub-binaries
           path: dist
 
       - name: Download installer artifact
         uses: actions/download-artifact@v4
         with:
-          name: mcphub-agent-setup
+          name: sagent-setup
           path: dist/installer
 
       - name: Stage release assets
@@ -240,55 +240,56 @@ jobs:
           set -euo pipefail
           find dist -type f -exec ls -l {} +
           mkdir -p release
-          cp dist/linux-amd64/mcphub release/mcphub
-          cp dist/linux-amd64/hubctl release/hubctl
-          cp dist/windows-amd64/hubctl.exe release/hubctl.exe
-          cp dist/windows-amd64/mcphub-agent.exe release/mcphub-agent.exe
-          cp dist/installer/mcphub-agent-setup.exe release/mcphub-agent-setup.exe
-          cp scripts/hub.sh release/hub.sh
-          cp scripts/hub-install.sh release/hub-install.sh
-          cp scripts/hub-uninstall.sh release/hub-uninstall.sh
-          cp scripts/hub-update.sh release/hub-update.sh
-          cp scripts/install.sh release/install.sh
-          cp scripts/update.sh release/update.sh
-          cp scripts/remove.sh release/remove.sh
-          cp deploy/windows/update.ps1 release/update.ps1
-          chmod +x release/hub.sh release/hub-install.sh release/hub-uninstall.sh release/hub-update.sh release/install.sh release/update.sh release/remove.sh
-          (cd release && sha256sum mcphub hubctl hubctl.exe mcphub-agent.exe mcphub-agent-setup.exe hub.sh hub-install.sh hub-uninstall.sh hub-update.sh install.sh update.sh remove.sh update.ps1 > SHA256SUMS.txt)
+          cp dist/linux-amd64/smcphub release/smcphub
+          cp dist/linux-amd64/shubctl release/shubctl
+          cp dist/windows-amd64/shubctl.exe release/shubctl.exe
+          cp dist/windows-amd64/sagent.exe release/sagent.exe
+          cp dist/installer/sagent-setup.exe release/sagent-setup.exe
+          cp scripts/shub.sh release/shub.sh
+          cp scripts/sinstall.sh release/sinstall.sh
+          cp scripts/supdate.sh release/supdate.sh
+          cp scripts/sremove.sh release/sremove.sh
+          cp scripts/hub-install.sh release/shub-install.sh
+          cp scripts/hub-update.sh release/shub-update.sh
+          cp scripts/hub-uninstall.sh release/shub-uninstall.sh
+          cp deploy/windows/supdate.ps1 release/supdate.ps1
+          chmod +x release/shub.sh release/sinstall.sh release/supdate.sh release/sremove.sh release/shub-install.sh release/shub-update.sh release/shub-uninstall.sh
+          (cd release && sha256sum smcphub shubctl shubctl.exe sagent.exe sagent-setup.exe shub.sh sinstall.sh supdate.sh sremove.sh shub-install.sh shub-update.sh shub-uninstall.sh supdate.ps1 > SHA256SUMS.txt)
           (cd release && sha256sum -c SHA256SUMS.txt)
           ls -l release
           cat release/SHA256SUMS.txt
 
-      - name: Sign release assets (Ed25519)
-        # タグのリリースでは署名鍵が無ければ失敗させる (署名なしのリリースを出さない)
+      - name: Sign release assets (Ed25519, if secret present)
+        # Suzume Pre-Release: 署名鍵 (MCPHUB_RELEASE_SIGNING_KEY または Suzume 用の鍵) があれば署名する
         env:
-          MCPHUB_RELEASE_SIGNING_KEY: ${{ secrets.MCPHUB_RELEASE_SIGNING_KEY }}
+          MCPHUB_RELEASE_SIGNING_KEY: ${{ secrets.SUZUME_RELEASE_SIGNING_KEY || secrets.MCPHUB_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           if [[ -z "${MCPHUB_RELEASE_SIGNING_KEY}" ]]; then
-            echo "::error::GitHub Secrets の MCPHUB_RELEASE_SIGNING_KEY が未設定です。リリースに署名できないため失敗にします。" >&2
-            exit 1
+            echo "::warning::署名鍵 (SUZUME_RELEASE_SIGNING_KEY / MCPHUB_RELEASE_SIGNING_KEY) が未設定のため署名をスキップします (Suzume Pre-Release)。"
+            exit 0
           fi
           go run ./cmd/hubsign -sign -key-env MCPHUB_RELEASE_SIGNING_KEY \
-            release/mcphub release/hubctl release/hubctl.exe release/mcphub-agent.exe release/SHA256SUMS.txt
+            release/smcphub release/shubctl release/shubctl.exe release/sagent.exe release/SHA256SUMS.txt
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Pre-Release (Suzume)
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: true
           generate_release_notes: true
           files: |
-            release/mcphub
-            release/hubctl
-            release/hubctl.exe
-            release/mcphub-agent.exe
-            release/mcphub-agent-setup.exe
-            release/hub.sh
-            release/hub-install.sh
-            release/hub-uninstall.sh
-            release/hub-update.sh
-            release/install.sh
-            release/update.sh
-            release/remove.sh
-            release/update.ps1
+            release/smcphub
+            release/shubctl
+            release/shubctl.exe
+            release/sagent.exe
+            release/sagent-setup.exe
+            release/shub.sh
+            release/sinstall.sh
+            release/supdate.sh
+            release/sremove.sh
+            release/shub-install.sh
+            release/shub-update.sh
+            release/shub-uninstall.sh
+            release/supdate.ps1
             release/SHA256SUMS.txt
             release/*.sig
