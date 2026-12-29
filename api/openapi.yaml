@@ -426,7 +426,7 @@ paths:
       responses: {'200': {description: "{id, status, guide_id, applied_version?}"}, '409': {description: すでに処理済み}}
 
   /mcp:
-    post: {summary: MCPの入口(同じ権限チェックを通る。2026-07-28 の subscriptions/listen は SSE を返す), requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: JSON-RPC または text/event-stream}}}
+    post: {summary: "MCPの入口(同じ権限チェックを通る。2026-07-28 の subscriptions/listen は SSE を返す。Tasks 拡張 tasks/get・tasks/result・tasks/list・tasks/cancel・tasks/update と MRTR の input_required に対応)", requestBody: {$ref: '#/components/requestBodies/Json'}, responses: {'200': {description: JSON-RPC または text/event-stream}}}
 
 components:
   securitySchemes:

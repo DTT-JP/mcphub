@@ -47,3 +47,10 @@ CREATE TABLE IF NOT EXISTS guides(id TEXT PRIMARY KEY, title TEXT NOT NULL, summ
 CREATE TABLE IF NOT EXISTS guide_proposals(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, guide_id TEXT NOT NULL, action TEXT NOT NULL, base_version INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', when_to_use TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', author_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, decided_by TEXT, decided_at INTEGER, decision_reason TEXT NOT NULL DEFAULT '', revised_from TEXT NOT NULL DEFAULT '', applied_version INTEGER);
 CREATE INDEX IF NOT EXISTS guide_proposals_guide ON guide_proposals(guide_id, seq);
 CREATE INDEX IF NOT EXISTS guide_proposals_status ON guide_proposals(status, seq);
+-- #71: MCP Tasks 拡張（tasks/*）。command_run / ai_task / ファイル転送の非同期処理を標準タスクへ写像する。
+-- #72: input_required（MRTR / Elicitation）用に input_requests・pending_args・input_expires_at を持つ。
+CREATE TABLE IF NOT EXISTS mcp_tasks(id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, tool TEXT NOT NULL, ref_kind TEXT NOT NULL CHECK(ref_kind IN('job','ai_task')), ref_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'working', status_message TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, ttl_ms INTEGER NOT NULL DEFAULT 0, poll_interval_ms INTEGER NOT NULL DEFAULT 0, result_json TEXT NOT NULL DEFAULT '', error_json TEXT NOT NULL DEFAULT '', input_requests TEXT NOT NULL DEFAULT '', pending_tool TEXT NOT NULL DEFAULT '', pending_args TEXT NOT NULL DEFAULT '', input_expires_at INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS mcp_tasks_ref ON mcp_tasks(ref_kind, ref_id) WHERE ref_id<>'';
+CREATE INDEX IF NOT EXISTS mcp_tasks_owner ON mcp_tasks(owner_id, created_at DESC);
+-- #72: MRTR の requestState 署名鍵（mrtr_state_key）などを保存する。
+CREATE TABLE IF NOT EXISTS hub_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);

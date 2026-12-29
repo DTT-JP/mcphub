@@ -9,7 +9,7 @@ type settingMeta struct {
 	Deprecated  bool
 }
 
-// settingsMeta は config/settings.json の全 70 キーに対する日本語メタ情報。
+// settingsMeta は config/settings.json の全 74 キーに対する日本語メタ情報。
 var settingsMeta = map[string]settingMeta{
 	// 認証・セッション
 	"challenge_sec": {
@@ -450,5 +450,31 @@ var settingsMeta = map[string]settingMeta{
 		Description: "一覧 API の limit パラメータで指定できる上限件数。",
 		Unit:        "件",
 		Category:    "list",
+	},
+
+	// MCP Tasks 拡張
+	"mcp_task_ttl_sec": {
+		Title:       "MCP タスク保持期間",
+		Description: "MCP Tasks 拡張（tasks/*）で作ったタスクを保持する秒数（完了後この時間を過ぎると取得できなくなる）。",
+		Unit:        "秒",
+		Category:    "mcp",
+	},
+	"mcp_task_poll_interval_ms": {
+		Title:       "MCP タスク推奨ポーリング間隔",
+		Description: "tasks/get の応答に含める pollIntervalMs（クライアントが tasks/get を呼ぶ推奨間隔）。",
+		Unit:        "ミリ秒",
+		Category:    "mcp",
+	},
+	"mcp_task_confirm_sec": {
+		Title:       "MCP タスクの実行元確認期限",
+		Description: "input_required になった MCP タスク（実行元ユーザーへの確認待ち）が答えをもらえないまま取り消されるまでの秒数。",
+		Unit:        "秒",
+		Category:    "mcp",
+	},
+	"mcp_mrtr_state_sec": {
+		Title:       "MRTR requestState 有効期間",
+		Description: "MRTR（Multi Round-Trip Requests）の requestState が有効な秒数（再試行はこの時間内に届く必要がある）。",
+		Unit:        "秒",
+		Category:    "mcp",
 	},
 }

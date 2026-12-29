@@ -100,6 +100,12 @@ func textContent(s string) map[string]any { return map[string]any{"type": "text"
 
 // callTool は引数を REST の要求に組み替えて、同じ入口に通す。
 func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[string]any) map[string]any {
+	res, _, _ := h.callToolRaw(r, api, t, args)
+	return res
+}
+
+// callToolRaw は callTool と同じ処理をして、REST の状態コードと応答本文も返す（MCP Tasks 用）。
+func (h *Hub) callToolRaw(r *http.Request, api http.Handler, t tool, args map[string]any) (map[string]any, int, []byte) {
 	bad := func(msg string) map[string]any {
 		return map[string]any{"isError": true, "content": []any{textContent(msg)}}
 	}
@@ -111,7 +117,7 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 	if t.name == "guide_propose" {
 		if gid, _ := rest["guide_id"].(string); gid != "" {
 			if gid == "." || gid == ".." {
-				return bad("guide_id が不正です")
+				return bad("guide_id が不正です"), 0, nil
 			}
 			path = "/api/v1/guides/" + url.PathEscape(gid) + "/proposals"
 			delete(rest, "guide_id")
@@ -128,7 +134,7 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 		if strings.Contains(path, "{"+name+"}") {
 			v, _ := rest[name].(string)
 			if v == "" || v == "." || v == ".." {
-				return bad(name + " が必要です")
+				return bad(name + " が必要です"), 0, nil
 			}
 			path = strings.Replace(path, "{"+name+"}", url.PathEscape(v), 1)
 			delete(rest, name)
@@ -169,7 +175,7 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 			offset = 0
 		}
 		if offset > 1<<40 {
-			return bad("offset が大きすぎます")
+			return bad("offset が大きすぎます"), 0, nil
 		}
 		head.Set("Range", "bytes="+jsonNumber(offset)+"-"+jsonNumber(offset+length-1))
 	case "device_file_write":
@@ -191,7 +197,7 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 	}
 	req, err := http.NewRequestWithContext(r.Context(), t.method, path, bytes.NewReader(body))
 	if err != nil {
-		return bad("引数が不正です")
+		return bad("引数が不正です"), 0, nil
 	}
 	req.Header = head
 	for _, k := range []string{"Authorization", "CF-Connecting-IP"} {
@@ -241,7 +247,7 @@ func (h *Hub) callTool(r *http.Request, api http.Handler, t tool, args map[strin
 			res["structuredContent"] = sc
 		}
 	}
-	return res
+	return res, w.status, out
 }
 
 func jsonNumber(f float64) string { b, _ := json.Marshal(int64(f)); return string(b) }
@@ -286,6 +292,11 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 				Version       string          `json:"protocolVersion"`
 				Meta          map[string]any  `json:"_meta"`
 				Notifications json.RawMessage `json:"notifications"`
+				TaskID         string         `json:"taskId"`
+				Cursor         string         `json:"cursor"`
+				Limit          int            `json:"limit"`
+				RequestState   string         `json:"requestState"`
+				InputResponses map[string]any `json:"inputResponses"`
 			}
 		}
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
@@ -312,9 +323,11 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 				b, _ := base64.StdEncoding.DecodeString(strings.TrimSuffix(enc, "?="))
 				name = string(b)
 			}
+			taskMethod := in.Method == "tasks/get" || in.Method == "tasks/update" || in.Method == "tasks/cancel"
 			switch {
 			case header != version || r.Header.Get("Mcp-Method") != in.Method ||
-				((in.Method == "tools/call" || in.Method == "prompts/get") && name != in.Params.Name):
+				((in.Method == "tools/call" || in.Method == "prompts/get") && name != in.Params.Name) ||
+				(taskMethod && name != "" && name != in.Params.TaskID):
 				rpcErr(400, -32020, "Header mismatch", nil)
 				return
 			case version != mcpModern:
@@ -341,14 +354,18 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 		case modern && in.Method == "server/discover":
 			resultTTL(map[string]any{"supportedVersions": []string{mcpModern}, "capabilities": map[string]any{
 				"tools": map[string]any{}, "resources": map[string]any{"subscribe": true},
-				"prompts": map[string]any{"listChanged": true}}}, ttlFixedListMs, "public")
+				"prompts": map[string]any{"listChanged": true},
+				"tasks":   mcpTasksCapability(),
+				// 2026-07-28 の拡張交渉は capabilities.extensions に載せる
+				"extensions": map[string]any{mcpTasksExtension: map[string]any{}}}}, ttlFixedListMs, "public")
 		case !modern && in.Method == "initialize":
 			v := in.Params.Version
 			if !slices.Contains(mcpLegacy, v) {
 				v = mcpLegacy[0]
 			}
 			resultTTL(map[string]any{"protocolVersion": v, "capabilities": map[string]any{
-				"tools": map[string]any{}, "prompts": map[string]any{"listChanged": true}}, "serverInfo": info}, 0, "")
+				"tools": map[string]any{}, "prompts": map[string]any{"listChanged": true},
+				"tasks": mcpTasksCapability()}, "serverInfo": info}, 0, "")
 		case !modern && in.Method == "ping":
 			resultTTL(map[string]any{}, 0, "")
 		case in.Method == "tools/list":
@@ -370,7 +387,54 @@ func (h *Hub) mcp(api http.Handler) http.HandlerFunc {
 				rpcErr(200, -32602, "unknown tool", nil)
 				return
 			}
-			resultTTL(h.callTool(r, api, tools[i], in.Params.Arguments), 0, "")
+			v, rt, me := h.mcpToolCall(r, api, s, tools[i], in.Params.Arguments, in.Params.Meta, in.Params.RequestState, in.Params.InputResponses, modern)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			if rt != "" && rt != "complete" && modern {
+				// #71: CreateTaskResult (resultType:"task") / #72: InputRequiredResult (resultType:"input_required")
+				v["resultType"] = rt
+				v["_meta"] = map[string]any{"io.modelcontextprotocol/serverInfo": info}
+				reply(200, "result", v)
+				return
+			}
+			resultTTL(v, 0, "")
+		case in.Method == "tasks/get":
+			v, me := h.mcpTaskGet(s, in.Params.TaskID)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			resultTTL(v, 0, "")
+		case in.Method == "tasks/result":
+			v, me := h.mcpTaskResult(s, in.Params.TaskID)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			resultTTL(v, 0, "")
+		case in.Method == "tasks/list":
+			v, me := h.mcpTaskList(s, in.Params.Cursor, in.Params.Limit)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			resultTTL(v, 0, "")
+		case in.Method == "tasks/cancel":
+			v, me := h.mcpTaskCancel(r, api, s, in.Params.TaskID)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			resultTTL(v, 0, "")
+		case in.Method == "tasks/update":
+			v, me := h.mcpTaskUpdate(r, api, s, in.Params.TaskID, in.Params.InputResponses)
+			if me != nil {
+				rpcErr(200, me.code, me.msg, nil)
+				return
+			}
+			resultTTL(v, 0, "")
 		case in.Method == "resources/list":
 			resultTTL(h.mcpResourcesList(s), ttlResourcesListMs, "private")
 		case in.Method == "resources/templates/list":
