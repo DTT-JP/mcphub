@@ -139,7 +139,7 @@ func TestSelfUpdateRestartDoesNotUseTimeoutCommand(t *testing.T) {
 func TestSuzumeInstallerProtectsSNPState(t *testing.T) {
 	iss := readRepoFile(t, "deploy/windows/sagent.iss")
 	mustContain(t, "sagent.iss", iss,
-		"0.3.0-Suzume.4",
+		"0.3.0-Suzume.5",
 		"snp_state.json",
 		"token.dat",
 		"[::1]",

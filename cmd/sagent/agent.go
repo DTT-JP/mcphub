@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const agentVersion = "0.3.0-Suzume.4"
+const agentVersion = "0.3.0-Suzume.5"
 
 // exitError はコマンドが 0 以外で終わったことを表す。
 type exitError struct{ code int }
@@ -674,8 +674,45 @@ func strArg(args map[string]any, key string) string {
 	return s
 }
 
+// numValue converts a numeric map value into float64. JSON-decoded job args
+// arrive as float64, while in-memory arg maps built by buildLegacyInputArgs
+// carry Go ints (and callers may use json.Number with UseNumber), so every
+// numeric shape must be accepted or coordinates/durations silently read as 0.
+func numValue(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int8:
+		return float64(n), true
+	case int16:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint8:
+		return float64(n), true
+	case uint16:
+		return float64(n), true
+	case uint32:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	}
+	return 0, false
+}
+
 func numArg(args map[string]any, key string, def float64) float64 {
-	if f, ok := args[key].(float64); ok {
+	if f, ok := numValue(args[key]); ok {
 		return f
 	}
 	return def
@@ -687,7 +724,7 @@ func boolArg(args map[string]any, key string) bool {
 }
 
 func intPtrArg(args map[string]any, key string) *int {
-	if f, ok := args[key].(float64); ok && f == float64(int(f)) {
+	if f, ok := numValue(args[key]); ok && f == float64(int(f)) {
 		v := int(f)
 		return &v
 	}
@@ -699,8 +736,8 @@ func parsePoint(v any) *Point {
 	if !ok {
 		return nil
 	}
-	x, ok1 := m["x"].(float64)
-	y, ok2 := m["y"].(float64)
+	x, ok1 := numValue(m["x"])
+	y, ok2 := numValue(m["y"])
 	if !ok1 || !ok2 || x != float64(int(x)) || y != float64(int(y)) {
 		return nil
 	}

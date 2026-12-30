@@ -255,8 +255,9 @@ func parseInputActions(raw any) ([]inputAction, float64, *snp.EngineError) {
 			return nil, 0, e
 		}
 		switch a.Kind {
-		case "click", "double_click", "right_click":
-			// coordinates optional (current pointer / element center)
+		case "click", "double_click", "right_click", "mouse_down", "mouse_up", "move":
+			// coordinates optional (current pointer / element center); move requires
+			// x,y when no element_id is supplied (checked in Input)
 		case "scroll":
 			a.DeltaX, _, e = intField("delta_x")
 			if e == nil {
@@ -569,4 +570,210 @@ func parseCoordInt(v any, def int) int {
 		return int(f)
 	}
 	return def
+}
+
+// parsePointArg reads a point from {"at":{x,y}} / nestedKey or flat x/y keys.
+// It accepts every numeric shape via numArg (float64 from JSON, Go ints from
+// buildLegacyInputArgs, json.Number).
+func parsePointArg(m map[string]any, xKey, yKey string, nestedKey string) (Point, bool) {
+	if nested, ok := m[nestedKey].(map[string]any); ok {
+		x := int(numArg(nested, "x", 0))
+		y := int(numArg(nested, "y", 0))
+		return Point{X: x, Y: y}, true
+	}
+	if _, hasX := m[xKey]; hasX {
+		return Point{X: int(numArg(m, xKey, 0)), Y: int(numArg(m, yKey, 0))}, true
+	}
+	return Point{}, false
+}
+
+// legacyKeyName maps a canonical SNP key name to the legacy resolveKey name.
+// Legacy "menu" means Alt (VK_MENU); the SNP canonical "menu" (Apps key) uses
+// the legacy alias "apps".
+func legacyKeyName(canonical string) string {
+	if canonical == "menu" {
+		return "apps"
+	}
+	return canonical
+}
+
+// buildLegacyInputArgs converts validated SNP actions into the legacy batch
+// arg map consumed by Agent.inputBatchOp, converting coordinates into the
+// legacy window/screen-relative pixel convention and flipping the scroll sign.
+// Values are written as Go ints/float64 directly (no JSON round trip), so
+// inputBatchOp must read them type-agnostically (numArg/parsePointArg).
+// cursorAbs returns the current pointer position in absolute screen pixels.
+func buildLegacyInputArgs(args map[string]any, screen bool, base snp.Rect, actions []inputAction, coordMode string, cursorAbs func() (int, int)) (map[string]any, *snp.EngineError) {
+	legacy := map[string]any{"coord_mode": "pixel", "capture_id": sStr(args, "capture_id"), "element_id": sStr(args, "element_id")}
+	if screen {
+		sc := sStr(args, "screen")
+		if sc == "" {
+			sc = "screen"
+		}
+		legacy["window_id"] = sc
+	} else {
+		legacy["window_id"] = sStr(args, "window_id")
+	}
+	// toLegacy converts an SNP-space resolved point to legacy coordinates:
+	// window: relative to the window rect (same as SNP); screen: legacy adds
+	// base.X/base.Y, so pass abs-base.
+	toLegacy := func(x, y float64, has bool) (int, int, bool, *snp.EngineError) {
+		if !has {
+			return 0, 0, false, nil
+		}
+		px, py, e := resolvePoint(x, y, coordMode, base, screen)
+		if e != nil {
+			return 0, 0, false, e
+		}
+		if screen {
+			px -= base.X
+			py -= base.Y
+		}
+		return px, py, true, nil
+	}
+	cursorLegacy := func() (int, int) {
+		var cx, cy int
+		if cursorAbs != nil {
+			cx, cy = cursorAbs()
+		}
+		return cx - base.X, cy - base.Y
+	}
+	conv := make([]any, 0, len(actions)*2)
+	for _, a := range actions {
+		m := map[string]any{}
+		switch a.Kind {
+		case "click", "double_click", "right_click", "long_press":
+			x, y, has, e := toLegacy(a.X, a.Y, a.HasXY)
+			if e != nil {
+				return nil, e
+			}
+			if !has {
+				if a.Kind == "click" {
+					// SNP allows click without coordinates (current pointer): legacy
+					// mouse_down/mouse_up without a point use the current position.
+					conv = append(conv,
+						map[string]any{"action": "mouse_down", "button": a.Button},
+						map[string]any{"action": "mouse_up", "button": a.Button})
+					continue
+				}
+				x, y = cursorLegacy()
+			}
+			switch a.Kind {
+			case "long_press":
+				m["action"] = "long_press"
+				m["duration_ms"] = a.DurationMS
+			case "click":
+				m["action"] = "click"
+				if a.Button != "" {
+					m["button"] = a.Button
+				}
+			case "double_click":
+				m["action"] = "double_click"
+				if a.Button != "" {
+					m["button"] = a.Button
+				}
+			case "right_click":
+				m["action"] = "right_click"
+			}
+			m["x"], m["y"] = x, y
+		case "mouse_down", "mouse_up":
+			x, y, has, e := toLegacy(a.X, a.Y, a.HasXY)
+			if e != nil {
+				return nil, e
+			}
+			m["action"] = a.Kind
+			m["button"] = a.Button
+			if has {
+				m["x"], m["y"] = x, y
+			}
+		case "move":
+			x, y, _, e := toLegacy(a.X, a.Y, a.HasXY)
+			if e != nil {
+				return nil, e
+			}
+			m["action"] = "move"
+			m["x"], m["y"] = x, y
+		case "mouse_move_rel":
+			m["action"] = "mouse_move_rel"
+			m["dx"], m["dy"] = a.DX, a.DY
+		case "scroll":
+			m["action"] = "scroll"
+			if a.HasXY {
+				x, y, _, e := toLegacy(a.X, a.Y, true)
+				if e != nil {
+					return nil, e
+				}
+				m["x"], m["y"] = x, y
+			}
+			// SNP positive delta_y = down; legacy positive = wheel up.
+			m["delta_x"], m["delta_y"] = a.DeltaX, -a.DeltaY
+		case "drag", "swipe":
+			x1, y1, _, e := toLegacy(a.X1, a.Y1, a.HasFrom)
+			if e != nil {
+				return nil, e
+			}
+			x2, y2, _, e := toLegacy(a.X2, a.Y2, a.HasTo)
+			if e != nil {
+				return nil, e
+			}
+			m["action"] = a.Kind
+			m["x1"], m["y1"], m["x2"], m["y2"] = x1, y1, x2, y2
+			m["duration_ms"] = a.DurationMS
+			if a.Button != "" {
+				m["button"] = a.Button
+			}
+		case "pinch":
+			m["action"] = "pinch"
+			m["scale"] = a.Scale
+			if a.DurationMS > 0 {
+				m["duration_ms"] = a.DurationMS
+			}
+			if a.HasXY {
+				x, y, _, e := toLegacy(a.X, a.Y, true)
+				if e != nil {
+					return nil, e
+				}
+				m["x"], m["y"] = x, y
+			}
+		case "key":
+			m["action"] = "key_press"
+			m["keys"] = []any{legacyKeyName(a.Key)}
+		case "key_down", "key_up":
+			ks := make([]any, 0, len(a.Keys))
+			for _, k := range a.Keys {
+				ks = append(ks, legacyKeyName(k))
+			}
+			m["action"] = a.Kind
+			m["keys"] = ks
+		case "type_keys":
+			m["action"] = "type_keys"
+			m["text"] = a.KeysText
+			m["delay_ms"] = a.DelayMS
+		case "type_text":
+			m["action"] = "type_text"
+			m["text"] = a.Text
+		case "paste":
+			if a.HasData64 {
+				return nil, snp.NewError("OPS718", "paste with data_base64 is not supported on this Node")
+			}
+			m["action"] = "paste"
+			m["text"] = a.Text
+			if a.RestoreCB != nil {
+				m["restore_clipboard"] = *a.RestoreCB
+			}
+		case "wait":
+			m["action"] = "wait"
+			m["ms"] = a.MS
+		case "system_action":
+			// Legacy inputBatchOp reads kind from "type" (takes precedence over
+			// "action") and the action name from "action".
+			m["type"] = "system_action"
+			m["action"] = a.SysAction
+		default:
+			return nil, snp.NewError("TRN101", "unsupported action kind: "+a.Kind)
+		}
+		conv = append(conv, m)
+	}
+	legacy["actions"] = conv
+	return legacy, nil
 }

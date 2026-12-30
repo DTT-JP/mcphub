@@ -432,18 +432,6 @@ func scalePointCoord(p Point, coordMode string, base Rect) Point {
 	return Point{X: base.X + p.X, Y: base.Y + p.Y}
 }
 
-func parsePointArg(m map[string]any, xKey, yKey string, nestedKey string) (Point, bool) {
-	if nested, ok := m[nestedKey].(map[string]any); ok {
-		x := int(numArg(nested, "x", 0))
-		y := int(numArg(nested, "y", 0))
-		return Point{X: x, Y: y}, true
-	}
-	if _, hasX := m[xKey]; hasX {
-		return Point{X: int(numArg(m, xKey, 0)), Y: int(numArg(m, yKey, 0))}, true
-	}
-	return Point{}, false
-}
-
 func resolveActionKeys(act map[string]any) ([]string, error) {
 	if k, ok := act["key"].(string); ok && k != "" {
 		return []string{k}, nil
@@ -962,7 +950,7 @@ func (a *Agent) inputBatchOp(ctx context.Context, args map[string]any) (retErr e
 				return err
 			}
 			var dm *int
-			if v, ok := act["delay_ms"].(float64); ok {
+			if v, ok := numValue(act["delay_ms"]); ok {
 				n := int(v)
 				dm = &n
 			}

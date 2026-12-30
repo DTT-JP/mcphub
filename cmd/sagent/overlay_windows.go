@@ -76,6 +76,14 @@ type actorOverlayWin struct {
 	ready chan struct{}
 	cmdCh chan overlayCmd
 	ok    bool
+
+	// UI-loop-thread-only state used to skip redundant window updates (a
+	// repeated SetWindowPos/SetWindowTextW on the layered topmost window can
+	// make the overlay flicker/blink the cursor while input jobs run).
+	shown   bool
+	shownLb string
+	shownRc ovRect
+	hasRect bool
 }
 
 type ovMsg struct {
@@ -180,23 +188,40 @@ func (o *actorOverlayWin) apply(c overlayCmd) {
 		return
 	}
 	if !c.show {
-		procShowWindow.Call(hwnd, ovSwHide)
+		if o.shown {
+			procShowWindow.Call(hwnd, ovSwHide)
+			o.shown = false
+		}
 		return
 	}
-	text, _ := syscall.UTF16PtrFromString(c.label)
-	if child != 0 {
-		procSetWindowTextW.Call(child, uintptr(unsafe.Pointer(text)))
-	}
 	x, y, w, h := 0, 0, 0, 0
+	var rc ovRect
+	hasRect := false
 	if c.rect != nil && c.rect.W > 0 && c.rect.H > 0 {
+		rc = *c.rect
+		hasRect = true
 		x, y, w, h = c.rect.X-2, c.rect.Y-2, c.rect.W+4, c.rect.H+4
 	} else {
 		sw, _, _ := procGetSystemMetrics.Call(ovSmCxScreen)
 		sh, _, _ := procGetSystemMetrics.Call(ovSmCyScreen)
 		w, h = int(sw), int(sh)
 	}
+	// 既に同じラベル・同じ矩形で表示中なら何もしない (無駄な SetWindowPos/再描画を避ける)
+	if o.shown && o.shownLb == c.label && o.hasRect == hasRect && (!hasRect || o.shownRc == rc) {
+		return
+	}
+	if o.shownLb != c.label {
+		text, _ := syscall.UTF16PtrFromString(c.label)
+		if child != 0 {
+			procSetWindowTextW.Call(child, uintptr(unsafe.Pointer(text)))
+		}
+		o.shownLb = c.label
+	}
 	procSetWindowPos.Call(hwnd, ovHwndTopmost, uintptr(x), uintptr(y), uintptr(w), uintptr(h), ovSwpNoActivate|ovSwpShowWindow)
-	procShowWindow.Call(hwnd, ovSwShowNoActive)
+	if !o.shown {
+		procShowWindow.Call(hwnd, ovSwShowNoActive)
+	}
+	o.shown, o.shownRc, o.hasRect = true, rc, hasRect
 }
 
 func (o *actorOverlayWin) show(label string, rect *ovRect) {

@@ -94,20 +94,7 @@ func sBool(m map[string]any, k string) bool {
 }
 
 func sNum(m map[string]any, k string) (float64, bool) {
-	if f, ok := m[k].(float64); ok {
-		return f, true
-	}
-	if n, ok := m[k].(json.Number); ok {
-		f, err := n.Float64()
-		return f, err == nil
-	}
-	if i, ok := m[k].(int); ok {
-		return float64(i), true
-	}
-	if i, ok := m[k].(int64); ok {
-		return float64(i), true
-	}
-	return 0, false
+	return numValue(m[k])
 }
 
 func (a *Agent) snpNodeInfo(s *snpSession) map[string]any {
