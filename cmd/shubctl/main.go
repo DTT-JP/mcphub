@@ -1,4 +1,4 @@
-// hubctl は MCP Hub の持ち主用ツール。鍵はファイル保存で、本人鍵はPINで暗号化する。
+// shubctl は MCP Hub の持ち主用ツール。鍵はファイル保存で、本人鍵はPINで暗号化する。
 // 対話画面 (TUI) と、非対話のサブコマンド、従来の生API呼び出しを1つのバイナリにまとめる。
 // 指紋などで守るクライアントは docs/CLIENT.md の手順で作る。
 package main
@@ -37,7 +37,7 @@ import (
 const (
 	minPIN     = 6
 	iterations = 600_000
-	// Version はこの hubctl の版。Hub と共通の internal/hub.Version に集約する (#31)。
+	// Version はこの shubctl の版。Hub と共通の internal/hub.Version に集約する (#31)。
 	Version = hub.Version
 )
 
@@ -84,7 +84,7 @@ func must[T any](v T, err error) T {
 }
 
 // file は shubctl の設定 (client.json) を置く場所。
-// 旧 hubctl (Suzume 前) の <UserConfigDir>/mcphub/client.json とは別にしてある
+// 旧 shubctl (Suzume 前) の <UserConfigDir>/mcphub/client.json とは別にしてある
 // (同じファイルを読むと、古い Hub の URL で古いサーバーに繋がってしまう)。
 func file() string {
 	return filepath.Join(must(os.UserConfigDir()), "smcphub", "client.json")
@@ -449,7 +449,7 @@ func newState(raw, pin string) *state {
 func load() *state {
 	b, err := os.ReadFile(file())
 	if err != nil {
-		log.Fatalf("まだ登録されていません（%s がありません）。\n先に `hubctl pair <URL> <名前>` を実行し、表示された英数字 8 文字コード (XXXX-XXXX) を\nサーバーで `mcphub pair XXXX-XXXX`（2台目以降は既存の端末で `hubctl approve XXXX-XXXX`）で承認してください。", file())
+		log.Fatalf("まだ登録されていません（%s がありません）。\n先に `shubctl pair <URL> <名前>` を実行し、表示された英数字 8 文字コード (XXXX-XXXX) を\nサーバーで `smcphub pair XXXX-XXXX`（2台目以降は既存の端末で `shubctl approve XXXX-XXXX`）で承認してください。", file())
 	}
 	s := &state{}
 	must(0, json.Unmarshal(b, s))
@@ -486,15 +486,15 @@ var (
 	pairWaitTimeout  = 15 * time.Minute
 )
 
-// runPair は `hubctl pair <URL> <名前>` (と非推奨の別名 register)。
+// runPair は `shubctl pair <URL> <名前>` (と非推奨の別名 register)。
 // 鍵を生成して POST /api/v1/pairing を呼び、英数字8文字コード (XXXX-XXXX) を大きく表示し、
 // 承認を待って、承認後にログインする。
 func runPair(rawURL, name string, deprecated bool) error {
 	if deprecated {
-		fmt.Fprintln(os.Stderr, "注意: `hubctl register` は非推奨です。同じ動きの `hubctl pair <URL> <名前>` を使ってください。")
+		fmt.Fprintln(os.Stderr, "注意: `shubctl register` は非推奨です。同じ動きの `shubctl pair <URL> <名前>` を使ってください。")
 	}
 	if strings.TrimSpace(name) == "" {
-		return fmt.Errorf("使い方: hubctl pair <URL> <名前>")
+		return fmt.Errorf("使い方: shubctl pair <URL> <名前>")
 	}
 	s, b := register(rawURL, "/api/v1/pairing", map[string]string{"name": name, "kind": "client"})
 	var p struct {
@@ -515,7 +515,7 @@ func runPair(rawURL, name string, deprecated bool) error {
 	fmt.Println()
 	fmt.Println("  承認するには:")
 	fmt.Printf("    1台目 (Owner 不在):  サーバーで  sudo -u smcphub smcphub -config /etc/smcphub/hub.toml pair %s\n", code)
-	fmt.Printf("    2台目以降:           既存の端末で  hubctl approve %s\n", code)
+	fmt.Printf("    2台目以降:           既存の端末で  shubctl approve %s\n", code)
 	fmt.Println("                         (既存の WebUI の「8文字コードで承認」でも可)")
 	fmt.Println("==================================================")
 	fmt.Println()
@@ -564,13 +564,24 @@ func execArgs(a []string) error {
 	}
 	switch r.cmd {
 	case "help":
+		// `shubctl help snp` / `shubctl help snp approve` must work without client.json.
+		if len(r.args) > 0 && r.args[0] == "snp" {
+			if len(r.args) > 1 {
+				if h := snpSubHelp(r.args[1]); h != "" {
+					fmt.Println(h)
+					return nil
+				}
+			}
+			fmt.Println(snpHelpText())
+			return nil
+		}
 		fmt.Print(helpText())
 		return nil
 	case "version":
 		if len(r.args) > 0 && (r.args[0] == "--all" || r.args[0] == "-a" || r.args[0] == "all") {
 			return cliVersionAll(load())
 		}
-		fmt.Printf("hubctl v%s\n", Version)
+		fmt.Printf("shubctl v%s\n", Version)
 		return nil
 	case "tui-or-help":
 		if isTTY() {
@@ -580,7 +591,7 @@ func execArgs(a []string) error {
 		return nil
 	case "tui":
 		if !isTTY() {
-			return errors.New("TUI は対話端末（TTY）でのみ開けます。コマンドの一覧は `hubctl help` です")
+			return errors.New("TUI は対話端末（TTY）でのみ開けます。コマンドの一覧は `shubctl help` です")
 		}
 		return runTUI()
 	case "raw":
@@ -598,6 +609,18 @@ func execArgs(a []string) error {
 	case "clients":
 		return cliClients(load())
 	case "snp":
+		// Support `shubctl snp [--help|-h|help]` and `shubctl snp <sub> --help`
+		// before load() so they work even when client.json is absent.
+		if len(r.args) == 0 || isSNPHelpArg(r.args[0]) {
+			fmt.Println(snpHelpText())
+			return nil
+		}
+		if len(r.args) > 1 && isSNPHelpArg(r.args[1]) {
+			if h := snpSubHelp(r.args[0]); h != "" {
+				fmt.Println(h)
+				return nil
+			}
+		}
 		return cliSNP(load(), r.args)
 	case "client":
 		return cliClient(load(), r.args)
@@ -685,7 +708,7 @@ func parseRoute(a []string) (route, error) {
 	head := a[0]
 	if m := strings.ToUpper(head); m == "GET" || m == "POST" || m == "PUT" || m == "DELETE" || m == "PATCH" {
 		if len(a) < 2 || len(a) > 4 {
-			return route{}, fmt.Errorf("使い方: hubctl %s <パス> [JSON] [If-Match]", m)
+			return route{}, fmt.Errorf("使い方: shubctl %s <パス> [JSON] [If-Match]", m)
 		}
 		r := route{cmd: "raw", method: m, path: a[1]}
 		if len(a) > 2 {
@@ -698,7 +721,7 @@ func parseRoute(a []string) (route, error) {
 	}
 	switch head {
 	case "help", "-h", "--help", "usage":
-		return route{cmd: "help"}, nil
+		return route{cmd: "help", args: a[1:]}, nil
 	case "version", "-version", "--version", "-v":
 		return route{cmd: "version", args: a[1:]}, nil
 	case "tui", "ui", "menu":
@@ -711,10 +734,10 @@ func parseRoute(a []string) (route, error) {
 		"ai-tasks", "ai-task", "sessions", "session", "oauth", "snp":
 		return route{cmd: head, args: a[1:]}, nil
 	}
-	return route{}, fmt.Errorf("不明なコマンドです: %s\n`hubctl help` で使い方を確認できます。", head)
+	return route{}, fmt.Errorf("不明なコマンドです: %s\n`shubctl help` で使い方を確認できます。", head)
 }
 
-// runRaw は従来の生API呼び出し: hubctl GET|POST|PUT|DELETE|PATCH /api/... [JSON] [If-Match]。
+// runRaw は従来の生API呼び出し: shubctl GET|POST|PUT|DELETE|PATCH /api/... [JSON] [If-Match]。
 func runRaw(r route) error {
 	s := load()
 	var body []byte
@@ -739,10 +762,10 @@ func runLegacy(r route) error {
 	if a[0] == "pair" || a[0] == "register" {
 		deprecated := a[0] == "register"
 		if deprecated && len(a) == 4 {
-			return fmt.Errorf("旧来の `hubctl register <URL> <コード> <名前>` は廃止されました。\n  端末側: hubctl pair <URL> <名前>  で英数字 8 文字コード (XXXX-XXXX) を表示\n  サーバー側 (1台目): mcphub pair XXXX-XXXX  (Owner を自動作成)\n  2台目以降: 既存の端末で hubctl approve XXXX-XXXX")
+			return fmt.Errorf("旧来の `shubctl register <URL> <コード> <名前>` は廃止されました。\n  端末側: shubctl pair <URL> <名前>  で英数字 8 文字コード (XXXX-XXXX) を表示\n  サーバー側 (1台目): smcphub pair XXXX-XXXX  (Owner を自動作成)\n  2台目以降: 既存の端末で shubctl approve XXXX-XXXX")
 		}
 		if len(a) != 3 {
-			return fmt.Errorf("使い方: hubctl pair <URL> <名前>")
+			return fmt.Errorf("使い方: shubctl pair <URL> <名前>")
 		}
 		return runPair(a[1], a[2], deprecated)
 	}
@@ -774,5 +797,5 @@ func runLegacy(r route) error {
 		load().transfer("/api/v1/devices/"+a[1]+"/file-pull", body)
 		return nil
 	}
-	return fmt.Errorf("使い方:\n  hubctl pair <URL> <名前>\n  hubctl upload <ファイル> [upload_id]\n  hubctl download <ファイルID> <保存先>\n  hubctl push <PCのID> <PCのパス> [共有名]\n  hubctl pull <PCのID> <ファイルID> <PCのパス> [上書き前のsha256]\n  hubctl <METHOD> <パス> [JSON] [If-Match]\nコマンドの一覧は `hubctl help` です。")
+	return fmt.Errorf("使い方:\n  shubctl pair <URL> <名前>\n  shubctl upload <ファイル> [upload_id]\n  shubctl download <ファイルID> <保存先>\n  shubctl push <PCのID> <PCのパス> [共有名]\n  shubctl pull <PCのID> <ファイルID> <PCのパス> [上書き前のsha256]\n  shubctl <METHOD> <パス> [JSON] [If-Match]\nコマンドの一覧は `shubctl help` です。")
 }

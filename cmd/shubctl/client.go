@@ -31,7 +31,7 @@ type HubMeta struct {
 	Name             string `json:"name"`
 	Version          string `json:"version"`
 	APIVersion       string `json:"api_version"`
-	MinHubctlVersion string `json:"min_hubctl_version"`
+	MinHubctlVersion string `json:"min_shubctl_version"`
 	MinWebUIVersion  string `json:"min_webui_version"`
 	MinAgentVersion  string `json:"min_agent_version"`
 	Time             string `json:"time"`
@@ -49,8 +49,8 @@ func (s *state) getMeta() (*HubMeta, error) {
 	return &m, nil
 }
 
-// hubctlSemverLess は v 付き/なしの x.y.z を比べ、a < b なら true。
-func hubctlSemverLess(a, b string) bool {
+// shubctlSemverLess は v 付き/なしの x.y.z を比べ、a < b なら true。
+func shubctlSemverLess(a, b string) bool {
 	parse := func(s string) [3]int {
 		s = strings.TrimPrefix(strings.TrimSpace(s), "v")
 		if i := strings.IndexAny(s, "-+"); i >= 0 {
@@ -80,7 +80,7 @@ func agentVersionLabel(p Principal, meta *HubMeta) string {
 		return "-"
 	}
 	v := "v" + strings.TrimPrefix(p.AgentVersion, "v")
-	if meta != nil && meta.MinAgentVersion != "" && hubctlSemverLess(p.AgentVersion, meta.MinAgentVersion) {
+	if meta != nil && meta.MinAgentVersion != "" && shubctlSemverLess(p.AgentVersion, meta.MinAgentVersion) {
 		v += " ⚠要更新"
 	}
 	return v

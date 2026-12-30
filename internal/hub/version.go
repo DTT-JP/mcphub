@@ -7,7 +7,7 @@ import (
 
 const (
 	// Version is the canonical semver string (without leading "v") shared by Hub, MCP, and CLIs.
-	Version = "0.3.0-Suzume.3"
+	Version = "0.3.0-Suzume.4"
 
 	// APIVersion is the current HTTP API major version segment.
 	APIVersion = "v1"

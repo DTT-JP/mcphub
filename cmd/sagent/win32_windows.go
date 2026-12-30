@@ -49,6 +49,7 @@ var (
 	pDefWindowProcW                = modUser32.NewProc("DefWindowProcW")
 	pDestroyWindow                 = modUser32.NewProc("DestroyWindow")
 	pGetMessageW                   = modUser32.NewProc("GetMessageW")
+	pIsDialogMessageW              = modUser32.NewProc("IsDialogMessageW")
 	pTranslateMessage              = modUser32.NewProc("TranslateMessage")
 	pDispatchMessageW              = modUser32.NewProc("DispatchMessageW")
 	pPostQuitMessage               = modUser32.NewProc("PostQuitMessage")

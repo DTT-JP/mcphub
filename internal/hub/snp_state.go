@@ -140,6 +140,16 @@ func (h *Hub) snpInit() error {
 	if _, err := h.db.Exec(snpSchema); err != nil {
 		return err
 	}
+	// One-shot backfill: standard std.* manifest operations that are still
+	// 'pending' on owner-approved (active) nodes are auto-approved so jobs
+	// queued on existing nodes (e.g. NotePC-i5) start executing as soon as the
+	// Hub runs this version. Explicit admin denies (denied/rejected) and
+	// non-std (dev.*, x.*) operations are never touched.
+	if _, err := h.db.Exec(`UPDATE snp_manifest_ops SET status='approved'
+		WHERE status='pending' AND name LIKE 'std.%'
+		  AND node_id IN (SELECT node_id FROM snp_nodes WHERE status='active')`); err != nil {
+		return err
+	}
 	h.snpReplay = snp.NewReplayCache(180 * time.Second)
 	if err := h.snpLoadServerKeys(); err != nil {
 		return err

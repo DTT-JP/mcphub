@@ -1,4 +1,4 @@
-// v0.2.2 #40: hubctl TUI の追加画面 (操作 / メール / 掲示板 /
+// v0.2.2 #40: shubctl TUI の追加画面 (操作 / メール / 掲示板 /
 // 共有ファイル / ブリーフィング・ガイド / 設定・端末・セッション) の読み込み・キー操作・表示。
 package main
 
@@ -465,7 +465,7 @@ func (m *tuiModel) keyFiles(k string) (tea.Model, tea.Cmd) {
 			"版: " + fmt.Sprintf("%d", intField(v, "version")),
 			"作成: " + fmtTime(strField(v, "created_at")),
 			"SHA-256: " + orDash(strField(v, "sha256")),
-			"取得: hubctl files get " + id + " -o <保存先>",
+			"取得: shubctl files get " + id + " -o <保存先>",
 		}
 		return detailMsg{title: "ファイル " + id, lines: lines}
 	}
@@ -490,7 +490,7 @@ func fileStatsLines(st map[string]any) []string {
 		fmt.Sprintf("ファイル %d 件 / 全 %d 版 / アップロード中 %d 件 (%s)",
 			int64Field(st, "file_count"), int64Field(st, "version_count"), int64Field(st, "upload_pending_count"), humanBytes(int64Field(st, "upload_pending_bytes"))),
 		"",
-		"詳細は CLI: hubctl files stats",
+		"詳細は CLI: shubctl files stats",
 	}
 }
 
@@ -567,7 +567,7 @@ func (m *tuiModel) keyGuides(k string) (tea.Model, tea.Cmd) {
 				if note := strField(p, "note"); note != "" {
 					lines = append(lines, "  メモ: "+note)
 				}
-				lines = append(lines, "  CLI: hubctl guide approve "+strField(p, "id")+"  /  reject "+strField(p, "id"))
+				lines = append(lines, "  CLI: shubctl guide approve "+strField(p, "id")+"  /  reject "+strField(p, "id"))
 				lines = append(lines, "")
 			}
 			return detailMsg{title: "ガイド変更提案 (承認待ち)", lines: lines}
@@ -602,7 +602,7 @@ func (m *tuiModel) keySettings(k string) (tea.Model, tea.Cmd) {
 				"",
 				"説明: " + orDash(meta.Description),
 				"",
-				"変更: hubctl setting " + key + " <値>",
+				"変更: shubctl setting " + key + " <値>",
 			}
 			m.detail = &detailState{title: "設定 " + key, lines: lines}
 		}
@@ -736,7 +736,7 @@ func (m *tuiModel) settingsLines(w, avail int) []string {
 		for i, c := range m.clients {
 			rows[i] = []string{c.ID, c.Name, fmtTime(c.CreatedAt)}
 		}
-		list := renderList(w, fmt.Sprintf("端末 (hubctl クライアント) — %d 台   (x/Delete で削除)", len(m.clients)),
+		list := renderList(w, fmt.Sprintf("端末 (shubctl クライアント) — %d 台   (x/Delete で削除)", len(m.clients)),
 			[]string{"ID", "名前", "登録"}, rows, m.cursor[scrSettings], avail-1, "クライアントは登録されていません。")
 		return append([]string{head}, list...)
 	case 2:
@@ -758,7 +758,7 @@ func (m *tuiModel) settingsLines(w, avail int) []string {
 			meta := m.settings[k]
 			rows[i] = []string{k, orDash(meta.Title), settingValueText(meta), fmt.Sprintf("%d〜%d", meta.Min, meta.Max), orDash(meta.Category)}
 		}
-		list := renderList(w, fmt.Sprintf("設定 — %d 件   (Enter で説明, 変更は hubctl setting <キー> <値>)", len(m.settingKeys)),
+		list := renderList(w, fmt.Sprintf("設定 — %d 件   (Enter で説明, 変更は shubctl setting <キー> <値>)", len(m.settingKeys)),
 			[]string{"キー", "名前", "現在値", "範囲", "分類"}, rows, m.cursor[scrSettings], avail-1, "設定がありません。")
 		return append([]string{head}, list...)
 	}
@@ -809,12 +809,12 @@ func logRowDetailLines(it logRow) []string {
 		}
 	}
 	if it.JobID != "" {
-		lines = append(lines, "ジョブ: "+it.JobID+"  (CLI: hubctl job "+it.JobID+")")
+		lines = append(lines, "ジョブ: "+it.JobID+"  (CLI: shubctl job "+it.JobID+")")
 	}
 	if it.Image != nil {
 		if u, _ := it.Image["url"].(string); u != "" {
 			lines = append(lines, "画像: "+u)
-			lines = append(lines, "  (画像は必要なときだけ取得: hubctl screen image "+it.ID+")")
+			lines = append(lines, "  (画像は必要なときだけ取得: shubctl screen image "+it.ID+")")
 		}
 	}
 	return lines
@@ -855,7 +855,7 @@ func screenHelp(scr screenID) string {
 	case scrBoard:
 		return "掲示板: スレッド一覧。Enter でスレッドと投稿を読みます。"
 	case scrFiles:
-		return "共有ファイル: 一覧と使用量。Enter で詳細、s で容量の内訳。取得は CLI の hubctl files get <ID>。"
+		return "共有ファイル: 一覧と使用量。Enter で詳細、s で容量の内訳。取得は CLI の shubctl files get <ID>。"
 	case scrGrants:
 		return "権限: AI・持ち主の権限をチェックボックスで編集。Space 切替 / p プリセット / s 保存 / [ ] 対象切替。"
 	case scrApprovals:
@@ -863,11 +863,11 @@ func screenHelp(scr screenID) string {
 	case scrStops:
 		return "緊急停止: n 追加 / d・Enter 解除（y/n 確認あり）。"
 	case scrAudit:
-		return "監査ログ: 監査 action の履歴（新しい順）。Enter で詳細全文。統合ログは「操作」タブと CLI hubctl logs。"
+		return "監査ログ: 監査 action の履歴（新しい順）。Enter で詳細全文。統合ログは「操作」タブと CLI shubctl logs。"
 	case scrGuides:
 		return "ブリーフィング・ガイド: ブリーフィングの要約と使い方ガイド。\n  Enter でガイド本文、p で承認待ちの変更提案を表示。"
 	case scrSettings:
-		return "設定・端末・セッション: v で 設定→端末→セッション を切替。\n  設定: Enter で説明（変更は hubctl setting <キー> <値>）。端末: x でクライアント削除。セッション: x で失効。"
+		return "設定・端末・セッション: v で 設定→端末→セッション を切替。\n  設定: Enter で説明（変更は shubctl setting <キー> <値>）。端末: x でクライアント削除。セッション: x で失効。"
 	}
 	return ""
 }

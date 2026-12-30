@@ -191,10 +191,10 @@ func TestHubctlPairRoundTrip(t *testing.T) {
 func TestHelpTextPairingFlow(t *testing.T) {
 	h := helpText()
 	for _, want := range []string{
-		"hubctl pair <URL> <名前>",
+		"shubctl pair <URL> <名前>",
 		"XXXX-XXXX",
-		"mcphub pair XXXX-XXXX",
-		"hubctl approve",
+		"smcphub pair XXXX-XXXX",
+		"shubctl approve",
 		"非推奨",
 		"owner",
 	} {
@@ -202,7 +202,7 @@ func TestHelpTextPairingFlow(t *testing.T) {
 			t.Errorf("ヘルプに %q がない", want)
 		}
 	}
-	if strings.Contains(h, "hubctl register <URL> <コード> <名前>") {
+	if strings.Contains(h, "shubctl register <URL> <コード> <名前>") {
 		t.Error("ヘルプに旧 bootstrap 方式の register <URL> <コード> <名前> が残っている")
 	}
 }

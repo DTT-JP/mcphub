@@ -299,7 +299,7 @@ func TestCLIServiceRestart(t *testing.T) {
 	if err := cliService([]string{"restart"}); err != nil {
 		t.Fatalf("restart: %v", err)
 	}
-	if len(calls) != 2 || calls[0] != "systemctl restart mcphub" || !strings.Contains(calls[1], "is-active") {
+	if len(calls) != 2 || calls[0] != "systemctl restart smcphub" || !strings.Contains(calls[1], "is-active") {
 		t.Errorf("systemctl 呼び出し = %v", calls)
 	}
 	if err := cliService([]string{"status"}); err != nil {
@@ -344,7 +344,7 @@ func TestTUIWaveCThirteenTabs(t *testing.T) {
 	m.meta = &HubMeta{Version: "0.2.2", MinHubctlVersion: "0.2.0"}
 	m.status = "ok"
 	v := m.View()
-	if !strings.Contains(v, "Hub v0.2.2 / hubctl v"+Version) {
+	if !strings.Contains(v, "Hub v0.2.2 / shubctl v"+Version) {
 		t.Errorf("ヘッダーに版がない: %q", strings.SplitN(v, "\n", 2)[0])
 	}
 	// 全画面のヘルプが空でない

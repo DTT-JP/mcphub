@@ -648,7 +648,7 @@ func clipboardOpen() bool {
 		if ok, _, _ := pOpenClipboard.Call(0); ok != 0 {
 			return true
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 	return false
 }

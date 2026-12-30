@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -567,6 +568,46 @@ func (h *Hub) snpEnsureJob(node *snpNode, jobID, kind, rawArgs, requesterID stri
 	}
 	j, _ := h.snpLoadJob(jobID)
 	return j
+}
+
+// snpQueuedHint explains why a queued job is not being dispatched to an SNP
+// node: the mapped manifest operation is not approved (or not declared).
+// Returns "" when the job is not an SNP job, is already deliverable, or the
+// node is not an SNP node.
+func (h *Hub) snpQueuedHint(device, jobID string) string {
+	if device == "" || jobID == "" {
+		return ""
+	}
+	var nodeID string
+	if h.db.QueryRow(`SELECT node_id FROM snp_nodes WHERE node_id=? AND status='active'`, device).Scan(&nodeID) != nil {
+		return ""
+	}
+	var kind, rawArgs string
+	if h.db.QueryRow(`SELECT kind,args FROM jobs WHERE id=?`, jobID).Scan(&kind, &rawArgs) != nil {
+		return ""
+	}
+	var a jobArgs
+	if json.Unmarshal([]byte(rawArgs), &a) != nil {
+		return ""
+	}
+	op, _, ok := snpLegacyToSNP(kind, a.Args)
+	if !ok {
+		return ""
+	}
+	var status string
+	err := h.db.QueryRow(`SELECT status FROM snp_manifest_ops WHERE node_id=? AND name=?`, nodeID, op).Scan(&status)
+	switch {
+	case err == sql.ErrNoRows:
+		return fmt.Sprintf("端末 %s はこの操作 (%s) をマニフェストに宣言していないため実行できません。", nodeID, op)
+	case err != nil:
+		return ""
+	case status == "approved":
+		return ""
+	case status == "denied" || status == "rejected":
+		return fmt.Sprintf("この操作 (%s) は持ち主が拒否しています (status=%s)。承認し直すには: `shubctl snp approve-ops %s %s`", op, status, nodeID, op)
+	default:
+		return fmt.Sprintf("この操作 (%s) は端末のマニフェストで未承認 (status=%s) のため実行されていません。持ち主が承認すると実行されます: `shubctl snp approve-ops %s %s`", op, status, nodeID, op)
+	}
 }
 
 // snpExclusiveHeld reports whether the exclusive lock group of job j is held

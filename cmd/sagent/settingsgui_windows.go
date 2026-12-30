@@ -89,6 +89,11 @@ func settingsWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 		s.submitted = false
 		pDestroyWindow.Call(hwnd)
 		return 0
+	case 0x0040 /* DM_GETDEFID */ :
+		// 素の CreateWindowExW ウィンドウでは DefWindowProc が DM_GETDEFID に
+		// 応えないため、IsDialogMessageW の Enter 判定用に既定ボタン
+		// (idSetBtnOK = 「登録画面を開く」) を明示的に返す。
+		return (0x534B /* DC_HASDEFID */ << 16) | idSetBtnOK
 	case wmDestroy:
 		for _, h := range []*uintptr{&s.fontUI, &s.fontBold, &s.fontSmall, &s.brushBg} {
 			if *h != 0 {
@@ -191,6 +196,12 @@ func showSettingsModal(dir, curURL, curName, hint string) (submitted bool, hubUR
 		r, _, _ := pGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(r) <= 0 {
 			break
+		}
+		// IsDialogMessageW で Enter → 既定ボタン (idSetBtnOK)、Tab → 次へ移動、
+		// Esc → WM_CLOSE を処理する。無いと EDIT に Enter が WM_CHAR '\r' と
+		// して渡りエラー音になる。
+		if r, _, _ := pIsDialogMessageW.Call(hwnd, uintptr(unsafe.Pointer(&msg))); r != 0 {
+			continue
 		}
 		pTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))

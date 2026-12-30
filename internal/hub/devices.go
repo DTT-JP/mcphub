@@ -4,6 +4,7 @@ package hub
 import (
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -99,15 +100,11 @@ func (h *Hub) deviceItems(records []deviceRecord, viewer Principal) []map[string
 			}
 		}
 		online, stopped, metrics := h.agentStatus(d.ID)
-		caps := []string{}
-		_ = json.Unmarshal([]byte(d.CapsJSON), &caps)
-		if caps == nil {
-			caps = []string{}
-		}
+		devOS, devCaps, devDisplay := h.snpDeviceProfile(d.ID, d.OS, d.Display, d.CapsJSON)
 		m := map[string]any{
 			"id": d.ID, "name": d.Name, "kind": "device", "disabled": d.Disabled,
 			"sign": sg, "online": online, "stopped": stopped,
-			"os": d.OS, "display": d.Display, "capabilities": caps,
+			"os": devOS, "display": devDisplay, "capabilities": devCaps,
 		}
 		if metrics.hasInfo {
 			m["agent_version"] = metrics.version
@@ -140,4 +137,90 @@ func findDeviceRecord(records []deviceRecord, id string) (deviceRecord, bool) {
 // onlineWithin は last_seen_at が一定秒数以内かを返す (directory と同じ 300 秒基準)。
 func onlineWithin(lastSeen sql.NullInt64, now time.Time, windowSec int64) bool {
 	return lastSeen.Valid && lastSeen.Int64 > 0 && (now.Unix()-lastSeen.Int64) <= windowSec
+}
+
+// snpDeviceProfile synthesizes os/display/capabilities for a Suzume Node
+// Protocol (SNP v0.2) device when the legacy principals columns are empty.
+// SNP pairing never writes principals.os/capabilities, so briefing and
+// /api/v1/devices read the node's platform and approved manifest operations
+// (std.desktop.windows, std.shell.exec, ...) instead. Non-SNP devices are
+// returned unchanged.
+func (h *Hub) snpDeviceProfile(deviceID, curOS, curDisplay, capsJSON string) (osName string, caps []string, display string) {
+	osName, display = curOS, curDisplay
+	caps = []string{}
+	if capsJSON != "" {
+		_ = json.Unmarshal([]byte(capsJSON), &caps)
+	}
+	if caps == nil {
+		caps = []string{}
+	}
+	var platform string
+	if err := h.db.QueryRow(`SELECT coalesce(platform,'') FROM snp_nodes WHERE node_id=?`, deviceID).Scan(&platform); err != nil {
+		return osName, caps, display
+	}
+	if osName == "" && platform != "" {
+		osName = snpPlatformOS(platform)
+	}
+	if len(caps) == 0 {
+		rows, err := h.db.Query(`SELECT name FROM snp_manifest_ops WHERE node_id=? AND status='approved' ORDER BY rowid`, deviceID)
+		if err == nil {
+			for rows.Next() {
+				var name string
+				if rows.Scan(&name) == nil && name != "" {
+					caps = append(caps, name)
+				}
+			}
+			rows.Close()
+		}
+	}
+	if display == "" && len(caps) > 0 {
+		display = snpDisplayFromCaps(caps)
+	}
+	return osName, caps, display
+}
+
+// snpPlatformOS maps snp_nodes.platform (e.g. "windows/amd64") to the legacy
+// principals.os vocabulary (windows, macos, linux, android, ios).
+func snpPlatformOS(platform string) string {
+	p := strings.ToLower(strings.TrimSpace(platform))
+	if i := strings.IndexAny(p, "/_- "); i > 0 {
+		p = p[:i]
+	}
+	switch p {
+	case "darwin", "macos":
+		return "macos"
+	case "windows", "linux", "android", "ios":
+		return p
+	}
+	return p
+}
+
+// snpDisplayFromCaps derives the legacy display environment from approved SNP
+// operations: any desktop/screen/input operation implies a desktop session,
+// otherwise the node is headless.
+func snpDisplayFromCaps(caps []string) string {
+	for _, c := range caps {
+		switch c {
+		case "std.desktop.screenshot", "std.desktop.windows", "std.desktop.monitors",
+			"std.desktop.elements", "std.desktop.window", "std.input.send", "std.input.send_screen":
+			return "desktop"
+		}
+	}
+	return "headless"
+}
+
+// snpSyncDeviceProfile mirrors the synthesized SNP profile into the legacy
+// principals columns when they are still empty, so /api/admin/principals and
+// other consumers that read the columns directly see the same values.
+func (h *Hub) snpSyncDeviceProfile(nodeID string) {
+	osName, caps, display := h.snpDeviceProfile(nodeID, "", "", "")
+	if osName == "" && display == "" && len(caps) == 0 {
+		return
+	}
+	b, _ := json.Marshal(caps)
+	_, _ = h.db.Exec(`UPDATE principals SET
+		os=CASE WHEN coalesce(os,'')='' THEN ? ELSE os END,
+		display=CASE WHEN coalesce(display,'')='' THEN ? ELSE display END,
+		capabilities=CASE WHEN coalesce(capabilities,'') IN ('','[]') THEN ? ELSE capabilities END
+		WHERE id=? AND kind='device'`, osName, display, string(b), nodeID)
 }

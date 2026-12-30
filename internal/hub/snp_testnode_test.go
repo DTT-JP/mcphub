@@ -109,7 +109,12 @@ func (d pc) mustSNP(t *testing.T, status int, method, path string, body any, hdr
 // e.newPC creates a simulated node named "win" via the full SNP pairing flow.
 func (e *env) newPC() pc { return e.newPCNamed("win") }
 
-func (e *env) newPCNamed(name string) pc {
+func (e *env) newPCNamed(name string) pc { return e.newPCWithOps(name, snpTestOps, true) }
+
+// newPCWithOps runs the full SNP pairing flow and publishes the given manifest
+// operations. With manualApprove=false it skips the admin approve loop so tests
+// can verify Hub-side auto-approval of standard std.* operations.
+func (e *env) newPCWithOps(name string, manifestOps []string, manualApprove bool) pc {
 	e.t.Helper()
 	key, err := snp.NewKey()
 	if err != nil {
@@ -170,7 +175,13 @@ func (e *env) newPCNamed(name string) pc {
 	d.mustSNP(e.t, 200, "GET", "/node/v0/manifest", nil, nil)
 	// publish manifest
 	var ops []any
-	for _, op := range snpTestOps {
+	for _, op := range manifestOps {
+		if op == "dev.acme.hello" {
+			ops = append(ops, map[string]any{
+				"name": op, "input_schema": map[string]any{"type": "object"}, "output_schema": map[string]any{"type": "object"},
+			})
+			continue
+		}
 		mo, ok := snp.ManifestOperationFor(op)
 		if !ok {
 			e.t.Fatalf("missing std op %s", op)
@@ -186,10 +197,12 @@ func (e *env) newPCNamed(name string) pc {
 	if mw.Code != 200 {
 		e.t.Fatalf("PUT manifest = %d %s", mw.Code, mw.Body.String())
 	}
-	e.reauth()
-	for _, op := range snpTestOps {
-		if aw := e.raw("PUT", "/api/admin/snp/nodes/"+d.id+"/manifest/operations/"+op, e.admin, []byte(`{"status":"approved"}`)); aw.Code != 204 {
-			e.t.Fatalf("approve %s = %d %s", op, aw.Code, aw.Body.String())
+	if manualApprove {
+		e.reauth()
+		for _, op := range manifestOps {
+			if aw := e.raw("PUT", "/api/admin/snp/nodes/"+d.id+"/manifest/operations/"+op, e.admin, []byte(`{"status":"approved"}`)); aw.Code != 204 {
+				e.t.Fatalf("approve %s = %d %s", op, aw.Code, aw.Body.String())
+			}
 		}
 	}
 	d.beat()

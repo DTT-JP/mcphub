@@ -375,16 +375,16 @@ func (e errString) Error() string { return string(e) }
 func TestHelpText(t *testing.T) {
 	h := helpText()
 	for _, want := range []string{
-		"hubctl status", "hubctl approve", "hubctl devices",
-		"hubctl device disable", "hubctl device enable", "hubctl device rm",
-		"hubctl ai add", "hubctl ai token", "hubctl ai rm",
-		"hubctl grants", "hubctl grant", "hubctl approvals", "hubctl allow", "hubctl deny",
-		"hubctl audit", "hubctl clients", "hubctl client rm",
+		"shubctl status", "shubctl approve", "shubctl devices",
+		"shubctl device disable", "shubctl device enable", "shubctl device rm",
+		"shubctl ai add", "shubctl ai token", "shubctl ai rm",
+		"shubctl grants", "shubctl grant", "shubctl approvals", "shubctl allow", "shubctl deny",
+		"shubctl audit", "shubctl clients", "shubctl client rm",
 		"pc-view", "pc-full", "files", "mail", "none",
 		"device.view", "screen.view", "input.control", "file.read", "file.write", "file.delete",
 		"cmd.run", "cmd.admin", "mail.use", "ai.invoke",
-		"hubctl register", "hubctl pair", "hubctl upload", "hubctl download", "hubctl push", "hubctl pull",
-		"mcphub recover", "reauth_required", "x/Delete 抹消", "? ヘルプ",
+		"shubctl register", "shubctl pair", "shubctl upload", "shubctl download", "shubctl push", "shubctl pull",
+		"smcphub recover", "reauth_required", "x/Delete 抹消", "? ヘルプ",
 	} {
 		if !strings.Contains(h, want) {
 			t.Errorf("ヘルプに %q がない", want)
@@ -568,7 +568,7 @@ func TestTUIHelpToggle(t *testing.T) {
 	}
 	// ヘルプ表示が空でない
 	v := m.View()
-	if !strings.Contains(v, "ヘルプ") || !strings.Contains(v, "hubctl v"+Version) {
+	if !strings.Contains(v, "ヘルプ") || !strings.Contains(v, "shubctl v"+Version) {
 		t.Error("ヘルプ画面の表示がおかしい")
 	}
 	// ? でもう一度押すと閉じる

@@ -52,7 +52,7 @@ func printRawJSON(b []byte) error {
 func cliBadges(s *state, args []string) error {
 	wantJSON, rest := extractJSONFlag(args)
 	if len(rest) > 0 {
-		return errors.New("使い方: hubctl badges [--json]")
+		return errors.New("使い方: shubctl badges [--json]")
 	}
 	b, _, err := s.api("GET", "/api/admin/badges", nil)
 	if err != nil {
@@ -85,7 +85,7 @@ func cliActivity(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) > 0 && args[0] == "review" {
 		if len(args) < 3 {
-			return errors.New("使い方: hubctl activity review <ID> <ok|note> [メモ]")
+			return errors.New("使い方: shubctl activity review <ID> <ok|note> [メモ]")
 		}
 		note := ""
 		if len(args) > 3 {
@@ -200,7 +200,7 @@ func cliBoard(s *state, args []string) error {
 			return err
 		}
 		if len(pos) > 0 {
-			return errors.New("使い方: hubctl board threads [--q 語] [--limit N] [--pinned] [--json]\n  読む: hubctl board thread <ID>   投稿: hubctl board post <ID> <本文>")
+			return errors.New("使い方: shubctl board threads [--q 語] [--limit N] [--pinned] [--json]\n  読む: shubctl board thread <ID>   投稿: shubctl board post <ID> <本文>")
 		}
 		limit, err := intFlag(pos, vals, set, "limit", 30, "")
 		if err != nil {
@@ -231,7 +231,7 @@ func cliBoard(s *state, args []string) error {
 			return printRawJSON(b)
 		}
 		if len(out.Items) == 0 {
-			fmt.Println("掲示板のスレッドはありません。\n  作成: hubctl board new \"タイトル\" --body \"本文\"")
+			fmt.Println("掲示板のスレッドはありません。\n  作成: shubctl board new \"タイトル\" --body \"本文\"")
 			return nil
 		}
 		rows := make([][]string, len(out.Items))
@@ -241,7 +241,7 @@ func cliBoard(s *state, args []string) error {
 		}
 		fmt.Printf("掲示板スレッド — %d 件\n", len(out.Items))
 		printTable([]string{"ID", "状態", "投稿", "作成者", "更新", "タイトル"}, rows)
-		fmt.Println("\n  読む: hubctl board thread <ID>   投稿: hubctl board post <ID> --body \"本文\"")
+		fmt.Println("\n  読む: shubctl board thread <ID>   投稿: shubctl board post <ID> --body \"本文\"")
 		return nil
 
 	case "thread", "show":
@@ -250,13 +250,13 @@ func cliBoard(s *state, args []string) error {
 			return err
 		}
 		if len(pos) != 1 {
-			return errors.New("使い方: hubctl board thread <スレッドID> [--json]")
+			return errors.New("使い方: shubctl board thread <スレッドID> [--json]")
 		}
 		id := strings.TrimSpace(pos[0])
 		b, _, err := s.api("GET", "/api/admin/board/threads/"+url.PathEscape(id), nil)
 		if err != nil {
 			if statusOf(err) == 404 {
-				return fmt.Errorf("スレッド %s は見つかりません。\n  次: hubctl board threads で一覧を確認してください", id)
+				return fmt.Errorf("スレッド %s は見つかりません。\n  次: shubctl board threads で一覧を確認してください", id)
 			}
 			return err
 		}
@@ -277,7 +277,7 @@ func cliBoard(s *state, args []string) error {
 			author := firstNonEmpty(strField(p, "author_name"), strField(p, "author_id"))
 			fmt.Printf("[%s] %s (%s)\n%s\n\n", fmtTime(strField(p, "created_at")), orDash(author), strField(p, "id"), strField(p, "body"))
 		}
-		fmt.Printf("  投稿: hubctl board post %s --body \"本文\"\n", id)
+		fmt.Printf("  投稿: shubctl board post %s --body \"本文\"\n", id)
 		return nil
 
 	case "new":
@@ -286,7 +286,7 @@ func cliBoard(s *state, args []string) error {
 			return err
 		}
 		if len(pos) < 1 {
-			return errors.New("使い方: hubctl board new \"タイトル\" --body \"本文\" [--json]")
+			return errors.New("使い方: shubctl board new \"タイトル\" --body \"本文\" [--json]")
 		}
 		title := strings.Join(pos, " ")
 		body := vals["body"]
@@ -310,7 +310,7 @@ func cliBoard(s *state, args []string) error {
 		}
 		var out map[string]any
 		_ = json.Unmarshal(b, &out)
-		fmt.Printf("スレッドを作成しました: %s — %s\n  読む: hubctl board thread %s\n", orDash(strField(out, "id")), title, orDash(strField(out, "id")))
+		fmt.Printf("スレッドを作成しました: %s — %s\n  読む: shubctl board thread %s\n", orDash(strField(out, "id")), title, orDash(strField(out, "id")))
 		return nil
 
 	case "post", "reply":
@@ -319,7 +319,7 @@ func cliBoard(s *state, args []string) error {
 			return err
 		}
 		if len(pos) < 1 {
-			return errors.New("使い方: hubctl board post <スレッドID> [--body \"本文\" | 本文...] [--reply-to 投稿ID] [--json]")
+			return errors.New("使い方: shubctl board post <スレッドID> [--body \"本文\" | 本文...] [--reply-to 投稿ID] [--json]")
 		}
 		tid := strings.TrimSpace(pos[0])
 		body := vals["body"]
@@ -334,7 +334,7 @@ func cliBoard(s *state, args []string) error {
 			body = strings.Join(pos[1:], " ")
 		}
 		if strings.TrimSpace(body) == "" {
-			return errors.New("本文がありません。--body \"本文\" を指定してください（例: hubctl board post " + tid + " --body \"了解です\"）")
+			return errors.New("本文がありません。--body \"本文\" を指定してください（例: shubctl board post " + tid + " --body \"了解です\"）")
 		}
 		payload := map[string]any{"body": body}
 		if v := vals["reply-to"]; v != "" {
@@ -363,13 +363,13 @@ func cliBoard(s *state, args []string) error {
 			return err
 		}
 		if len(pos) < 1 {
-			return fmt.Errorf("使い方: hubctl board %s <スレッドID> [on|off] [--json]", field)
+			return fmt.Errorf("使い方: shubctl board %s <スレッドID> [on|off] [--json]", field)
 		}
 		tid := pos[0]
 		b, _, err := s.api("GET", "/api/admin/board/threads/"+url.PathEscape(tid), nil)
 		if err != nil {
 			if statusOf(err) == 404 {
-				return fmt.Errorf("スレッド %s は見つかりません。\n  次: hubctl board threads で一覧を確認してください", tid)
+				return fmt.Errorf("スレッド %s は見つかりません。\n  次: shubctl board threads で一覧を確認してください", tid)
 			}
 			return err
 		}
@@ -386,7 +386,7 @@ func cliBoard(s *state, args []string) error {
 			case "off", "false", "0", "no":
 				want = false
 			default:
-				return fmt.Errorf("%s は on か off で指定してください（例: hubctl board %s %s on）", pos[1], field, tid)
+				return fmt.Errorf("%s は on か off で指定してください（例: shubctl board %s %s on）", pos[1], field, tid)
 			}
 		}
 		upd, _, err := s.api("PUT", "/api/admin/board/threads/"+url.PathEscape(tid), map[string]bool{jsonKey: want})
@@ -410,7 +410,7 @@ func cliBoard(s *state, args []string) error {
 			return err
 		}
 		if len(pos) != 1 {
-			return errors.New("使い方: hubctl board delete <スレッドID> [--post <投稿ID>] [--json]")
+			return errors.New("使い方: shubctl board delete <スレッドID> [--post <投稿ID>] [--json]")
 		}
 		uri := "/api/admin/board/threads/" + url.PathEscape(pos[0])
 		if pid := vals["post"]; pid != "" {
@@ -419,7 +419,7 @@ func cliBoard(s *state, args []string) error {
 		b, _, err := s.api("DELETE", uri, nil)
 		if err != nil {
 			if statusOf(err) == 404 {
-				return fmt.Errorf("対象は見つかりません: %v\n  次: hubctl board threads で一覧を確認してください", err)
+				return fmt.Errorf("対象は見つかりません: %v\n  次: shubctl board threads で一覧を確認してください", err)
 			}
 			return err
 		}
@@ -437,7 +437,7 @@ func cliBoard(s *state, args []string) error {
 		return nil
 
 	}
-	return errors.New("使い方: hubctl board <threads|thread|new|post|pin|lock|delete> ...\n  一覧: hubctl board threads")
+	return errors.New("使い方: shubctl board <threads|thread|new|post|pin|lock|delete> ...\n  一覧: shubctl board threads")
 }
 
 func boardError(err error) error {
@@ -452,7 +452,7 @@ func boardError(err error) error {
 func cliDeviceCaps(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) < 1 {
-		return errors.New("使い方: hubctl device caps <端末ID|名前> --os <os> --display <display> --caps a,b,c [--json]")
+		return errors.New("使い方: shubctl device caps <端末ID|名前> --os <os> --display <display> --caps a,b,c [--json]")
 	}
 	devQuery := args[0]
 	fs := flag.NewFlagSet("device caps", flag.ContinueOnError)
@@ -498,7 +498,7 @@ func cliDeviceCaps(s *state, args []string) error {
 func cliScreen(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) == 0 {
-		return errors.New("使い方: hubctl screen <logs|image> ...")
+		return errors.New("使い方: shubctl screen <logs|image> ...")
 	}
 	switch args[0] {
 	case "logs":
@@ -571,7 +571,7 @@ func cliScreen(s *state, args []string) error {
 
 	case "image":
 		if len(args) < 2 {
-			return errors.New("使い方: hubctl screen image <ログID> [-o 保存先]")
+			return errors.New("使い方: shubctl screen image <ログID> [-o 保存先]")
 		}
 		logID := args[1]
 		safeName := filepath.Base(logID)
@@ -593,7 +593,7 @@ func cliScreen(s *state, args []string) error {
 		fmt.Printf("画像を保存しました: %s (%d bytes)\n", *outPath, len(b))
 		return nil
 	default:
-		return errors.New("使い方: hubctl screen <logs|image> ...")
+		return errors.New("使い方: shubctl screen <logs|image> ...")
 	}
 }
 
@@ -602,7 +602,7 @@ func cliScreen(s *state, args []string) error {
 func cliClipboard(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) < 2 {
-		return errors.New("使い方: hubctl clipboard <get|set> <端末ID|名前> [テキスト] [--json]")
+		return errors.New("使い方: shubctl clipboard <get|set> <端末ID|名前> [テキスト] [--json]")
 	}
 	principals, err := s.listPrincipals()
 	if err != nil {
@@ -628,7 +628,7 @@ func cliClipboard(s *state, args []string) error {
 		}
 		if json.Unmarshal(b, &jobOut) == nil {
 			if jobOut.JobID != "" {
-				fmt.Printf("ジョブを受け付けました: %s (状態: %s)\n確認: hubctl job %s\n", jobOut.JobID, orDash(jobOut.State), jobOut.JobID)
+				fmt.Printf("ジョブを受け付けました: %s (状態: %s)\n確認: shubctl job %s\n", jobOut.JobID, orDash(jobOut.State), jobOut.JobID)
 				return nil
 			}
 			fmt.Println(jobOut.Text)
@@ -637,7 +637,7 @@ func cliClipboard(s *state, args []string) error {
 		return printRawJSON(b)
 	case "set":
 		if len(args) < 3 {
-			return errors.New("使い方: hubctl clipboard set <端末ID|名前> <テキスト>")
+			return errors.New("使い方: shubctl clipboard set <端末ID|名前> <テキスト>")
 		}
 		text := strings.Join(args[2:], " ")
 		b, _, err := s.api("PUT", "/api/v1/devices/"+url.PathEscape(dev.ID)+"/clipboard", map[string]any{"text": text})
@@ -658,7 +658,7 @@ func cliClipboard(s *state, args []string) error {
 		fmt.Printf("%s のクリップボードを更新しました (%d bytes)\n", principalLabel(dev), len(text))
 		return nil
 	default:
-		return errors.New("使い方: hubctl clipboard <get|set> <端末ID|名前> [テキスト]")
+		return errors.New("使い方: shubctl clipboard <get|set> <端末ID|名前> [テキスト]")
 	}
 }
 
@@ -676,7 +676,7 @@ func cliMail(s *state, args []string) error {
 			return err
 		}
 		if len(pos) > 0 {
-			return errors.New("使い方: hubctl mail list [--box inbox|sent|others|all|unread] [--unread] [--q 語] [--limit N] [--json]")
+			return errors.New("使い方: shubctl mail list [--box inbox|sent|others|all|unread] [--unread] [--q 語] [--limit N] [--json]")
 		}
 		limit, err := intFlag(pos, vals, set, "limit", 30, "")
 		if err != nil {
@@ -734,7 +734,7 @@ func cliMail(s *state, args []string) error {
 		}
 		fmt.Printf("メール [%s] — %d 件\n", box, len(out.Items))
 		printTable([]string{"", "ID", "日時", "差出人", "件名"}, rows)
-		fmt.Println("\n  読む: hubctl mail get <ID>   送信: hubctl mail send --to 宛先 --subject 件名 --body 本文")
+		fmt.Println("\n  読む: shubctl mail get <ID>   送信: shubctl mail send --to 宛先 --subject 件名 --body 本文")
 		return nil
 
 	case "get", "read":
@@ -743,12 +743,12 @@ func cliMail(s *state, args []string) error {
 			return err
 		}
 		if len(pos) != 1 {
-			return errors.New("使い方: hubctl mail get <メールID> [--json]")
+			return errors.New("使い方: shubctl mail get <メールID> [--json]")
 		}
 		b, _, err := s.api("GET", "/api/admin/mail/"+url.PathEscape(pos[0]), nil)
 		if err != nil {
 			if statusOf(err) == 404 {
-				return fmt.Errorf("メール %s は見つかりません。\n  次: hubctl mail list で一覧を確認してください", pos[0])
+				return fmt.Errorf("メール %s は見つかりません。\n  次: shubctl mail list で一覧を確認してください", pos[0])
 			}
 			return err
 		}
@@ -787,7 +787,7 @@ func cliMail(s *state, args []string) error {
 		}
 		return nil
 	}
-	return errors.New("使い方: hubctl mail <list|get|send> ...\n  一覧: hubctl mail list [--box inbox|sent|others|all|unread] [--unread] [--q 語]\n  詳細: hubctl mail get <ID>\n  送信: hubctl mail send --to 宛先,宛先 --subject 件名 --body 本文 [--cc] [--bcc]")
+	return errors.New("使い方: shubctl mail <list|get|send> ...\n  一覧: shubctl mail list [--box inbox|sent|others|all|unread] [--unread] [--q 語]\n  詳細: shubctl mail get <ID>\n  送信: shubctl mail send --to 宛先,宛先 --subject 件名 --body 本文 [--cc] [--bcc]")
 }
 
 func cliMailSend(s *state, args []string, wantJSON bool) error {
@@ -800,7 +800,7 @@ func cliMailSend(s *state, args []string, wantJSON bool) error {
 	}
 	toList := splitCSV(vals["to"])
 	if len(toList) == 0 {
-		return errors.New("--to を1件以上指定してください（例: hubctl mail send --to owner --subject \"件名\" --body \"本文\"）")
+		return errors.New("--to を1件以上指定してください（例: shubctl mail send --to owner --subject \"件名\" --body \"本文\"）")
 	}
 	all, err := s.listPrincipals()
 	if err != nil {
@@ -890,14 +890,14 @@ func cliGuides(s *state, args []string) error {
 		rows[i] = []string{g.ID, g.Title, truncateWidth(g.Summary, 44)}
 	}
 	printTable([]string{"ID", "タイトル", "概要"}, rows)
-	fmt.Println("\n  読む: hubctl guide <ID>   変更提案: hubctl guide proposals [--status pending]")
+	fmt.Println("\n  読む: shubctl guide <ID>   変更提案: shubctl guide proposals [--status pending]")
 	return nil
 }
 
 func cliGuide(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) < 1 {
-		return errors.New("使い方:\n  hubctl guide <ID>                       ガイド本文を表示\n  hubctl guide proposals [--status pending] [--guide ID]\n  hubctl guide proposal <提案ID>\n  hubctl guide approve <提案ID> [--reason 理由]\n  hubctl guide reject <提案ID> [--reason 理由]")
+		return errors.New("使い方:\n  shubctl guide <ID>                       ガイド本文を表示\n  shubctl guide proposals [--status pending] [--guide ID]\n  shubctl guide proposal <提案ID>\n  shubctl guide approve <提案ID> [--reason 理由]\n  shubctl guide reject <提案ID> [--reason 理由]")
 	}
 	switch args[0] {
 	case "proposals", "proposal-list":
@@ -906,7 +906,7 @@ func cliGuide(s *state, args []string) error {
 			return err
 		}
 		if len(pos) > 0 {
-			return errors.New("使い方: hubctl guide proposals [--status pending|approved|rejected|withdrawn|all] [--guide ガイドID] [--json]")
+			return errors.New("使い方: shubctl guide proposals [--status pending|approved|rejected|withdrawn|all] [--guide ガイドID] [--json]")
 		}
 		params := url.Values{}
 		if v := vals["status"]; v != "" && v != "all" {
@@ -937,7 +937,7 @@ func cliGuide(s *state, args []string) error {
 			rows[i] = []string{strField(p, "id"), orDash(strField(p, "action")), orDash(strField(p, "status")), orDash(strField(p, "guide_id")), orDash(firstNonEmpty(strField(p, "author_name"), strField(p, "author_id"))), truncateWidth(orDash(strField(p, "title")), 36)}
 		}
 		printTable([]string{"提案ID", "種類", "状態", "ガイド", "提案者", "タイトル"}, rows)
-		fmt.Println("\n  詳細: hubctl guide proposal <提案ID>   承認/拒否: hubctl guide approve|reject <提案ID> [--reason 理由]")
+		fmt.Println("\n  詳細: shubctl guide proposal <提案ID>   承認/拒否: shubctl guide approve|reject <提案ID> [--reason 理由]")
 		return nil
 
 	case "proposal":
@@ -946,13 +946,13 @@ func cliGuide(s *state, args []string) error {
 			return err
 		}
 		if len(pos) != 1 {
-			return errors.New("使い方: hubctl guide proposal <提案ID> [--json]")
+			return errors.New("使い方: shubctl guide proposal <提案ID> [--json]")
 		}
 		id := pos[0]
 		b, _, err := s.api("GET", "/api/v1/guides/proposals/"+url.PathEscape(id), nil)
 		if err != nil {
 			if statusOf(err) == 404 {
-				return fmt.Errorf("提案 %s は見つかりません。\n  次: hubctl guide proposals で一覧を確認してください", id)
+				return fmt.Errorf("提案 %s は見つかりません。\n  次: shubctl guide proposals で一覧を確認してください", id)
 			}
 			return err
 		}
@@ -981,7 +981,7 @@ func cliGuide(s *state, args []string) error {
 			fmt.Println(strField(cur, "body"))
 		}
 		if s := strField(p, "status"); s == "pending" {
-			fmt.Printf("\n  承認: hubctl guide approve %s   拒否: hubctl guide reject %s --reason \"理由\"\n", id, id)
+			fmt.Printf("\n  承認: shubctl guide approve %s   拒否: shubctl guide reject %s --reason \"理由\"\n", id, id)
 		}
 		return nil
 
@@ -992,7 +992,7 @@ func cliGuide(s *state, args []string) error {
 			return err
 		}
 		if len(pos) != 1 {
-			return fmt.Errorf("使い方: hubctl guide %s <提案ID> [--reason 理由] [--json]", decision)
+			return fmt.Errorf("使い方: shubctl guide %s <提案ID> [--reason 理由] [--json]", decision)
 		}
 		id := pos[0]
 		body := map[string]string{"decision": decision}
@@ -1002,10 +1002,10 @@ func cliGuide(s *state, args []string) error {
 		b, _, err := s.api("POST", "/api/admin/guides/proposals/"+url.PathEscape(id)+"/decision", body)
 		if err != nil {
 			if statusOf(err) == 409 {
-				return fmt.Errorf("提案 %s はすでに処理済みです。\n  次: hubctl guide proposal %s で状態を確認してください", id, id)
+				return fmt.Errorf("提案 %s はすでに処理済みです。\n  次: shubctl guide proposal %s で状態を確認してください", id, id)
 			}
 			if statusOf(err) == 404 {
-				return fmt.Errorf("提案 %s は見つかりません。\n  次: hubctl guide proposals で一覧を確認してください", id)
+				return fmt.Errorf("提案 %s は見つかりません。\n  次: shubctl guide proposals で一覧を確認してください", id)
 			}
 			return err
 		}
@@ -1026,7 +1026,7 @@ func cliGuide(s *state, args []string) error {
 	b, _, err := s.api("GET", "/api/v1/guides/"+url.PathEscape(id), nil)
 	if err != nil {
 		if statusOf(err) == 404 {
-			return fmt.Errorf("ガイド %s は見つかりません。\n  次: hubctl guides で一覧を確認してください", id)
+			return fmt.Errorf("ガイド %s は見つかりません。\n  次: shubctl guides で一覧を確認してください", id)
 		}
 		return err
 	}
@@ -1067,7 +1067,7 @@ func cliUpdate(args []string) error {
 	selfPath, selfErr := os.Executable()
 	if !*checkOnly && selfErr == nil {
 		if err := selfupdate.CheckWritable(selfPath); err != nil {
-			return fmt.Errorf("書き込み権限がありません: %w\n`sudo hubctl update` で実行してください（または `sudo bash update.sh`）", err)
+			return fmt.Errorf("書き込み権限がありません: %w\n`sudo shubctl update` で実行してください（または `sudo bash update.sh`）", err)
 		}
 	}
 	effectivePub := strings.TrimSpace(*pubKey)
@@ -1075,7 +1075,7 @@ func cliUpdate(args []string) error {
 		effectivePub = selfupdate.DefaultPubKey
 	}
 	opts := selfupdate.Options{ExpectedPubKey: effectivePub}
-	res, m, err := selfupdate.CheckAuto(*manifestURL, "hubctl", Version, opts)
+	res, m, err := selfupdate.CheckAuto(*manifestURL, "shubctl", Version, opts)
 	if err != nil {
 		return err
 	}
@@ -1108,17 +1108,17 @@ func cliUpdate(args []string) error {
 	if err := selfupdate.ApplyManifest(m, Version, effectivePub, opts); err != nil {
 		return err
 	}
-	fmt.Printf("hubctl を %s に更新しました。\n", res.LatestVersion)
+	fmt.Printf("shubctl を %s に更新しました。\n", res.LatestVersion)
 
-	// Linux で同じディレクトリに mcphub があれば一緒に更新し、VERSION 更新とサービス再起動を行う (#13)
+	// Linux で同じディレクトリに smcphub があれば一緒に更新し、VERSION 更新とサービス再起動を行う (#13)
 	if runtime.GOOS == "linux" && selfErr == nil {
-		mcphubPath := filepath.Join(filepath.Dir(selfPath), "mcphub")
-		if _, statErr := os.Stat(mcphubPath); statErr == nil {
-			if mRes, mMan, mErr := selfupdate.CheckAuto(*manifestURL, "mcphub", Version, opts); mErr == nil && mRes.UpdateAvailable && mRes.AssetURL != "" {
-				if err := selfupdate.ApplyToPath(mMan, mcphubPath, opts); err != nil {
-					fmt.Fprintf(os.Stderr, "警告: mcphub の更新に失敗しました: %v\n", err)
+		smcphubPath := filepath.Join(filepath.Dir(selfPath), "smcphub")
+		if _, statErr := os.Stat(smcphubPath); statErr == nil {
+			if mRes, mMan, mErr := selfupdate.CheckAuto(*manifestURL, "smcphub", Version, opts); mErr == nil && mRes.UpdateAvailable && mRes.AssetURL != "" {
+				if err := selfupdate.ApplyToPath(mMan, smcphubPath, opts); err != nil {
+					fmt.Fprintf(os.Stderr, "警告: smcphub の更新に失敗しました: %v\n", err)
 				} else {
-					fmt.Printf("mcphub を %s に更新しました。\n", mRes.LatestVersion)
+					fmt.Printf("smcphub を %s に更新しました。\n", mRes.LatestVersion)
 				}
 			}
 			v := strings.TrimSpace(res.LatestVersion)
@@ -1132,21 +1132,21 @@ func cliUpdate(args []string) error {
 			}
 			if os.Geteuid() == 0 {
 				if _, lookErr := exec.LookPath("systemctl"); lookErr == nil {
-					if exec.Command("systemctl", "is-active", "--quiet", "mcphub").Run() == nil {
-						if err := exec.Command("systemctl", "restart", "mcphub").Run(); err == nil {
+					if exec.Command("systemctl", "is-active", "--quiet", "smcphub").Run() == nil {
+						if err := exec.Command("systemctl", "restart", "smcphub").Run(); err == nil {
 							time.Sleep(500 * time.Millisecond)
-							if exec.Command("systemctl", "is-active", "--quiet", "mcphub").Run() == nil {
-								fmt.Println("mcphub サービスを再起動しました。")
+							if exec.Command("systemctl", "is-active", "--quiet", "smcphub").Run() == nil {
+								fmt.Println("smcphub サービスを再起動しました。")
 							} else {
-								fmt.Println("警告: 再起動後に mcphub が active になっていません。ログ: journalctl -u mcphub -n 50 --no-pager")
+								fmt.Println("警告: 再起動後に smcphub が active になっていません。ログ: journalctl -u smcphub -n 50 --no-pager")
 							}
 						} else {
-							fmt.Printf("警告: mcphub の再起動に失敗しました: %v\n", err)
+							fmt.Printf("警告: smcphub の再起動に失敗しました: %v\n", err)
 						}
 					}
 				}
 			} else {
-				fmt.Println("mcphub サービスを再起動するには: sudo systemctl restart mcphub")
+				fmt.Println("smcphub サービスを再起動するには: sudo systemctl restart smcphub")
 			}
 		}
 	}

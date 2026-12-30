@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -36,10 +37,11 @@ const (
 	idBtnCopyCmd  = 311
 	idBtnCancel   = 312
 
-	wmPairApproved = wmApp + 10
-	wmPairExpired  = wmApp + 11
-	wmPairFailed   = wmApp + 12
-	wmPairReady    = wmApp + 13
+	wmPairApproved   = wmApp + 10
+	wmPairExpired    = wmApp + 11
+	wmPairFailed     = wmApp + 12
+	wmPairReady      = wmApp + 13
+	wmPairDaemonDone = wmApp + 14
 
 	pairTimerNote  = 2
 	pairTimerClose = 3
@@ -66,6 +68,7 @@ type pairWindow struct {
 	pairingID string
 	nodeID    string
 	failMsg   string
+	daemonErr string
 }
 
 var (
@@ -83,6 +86,18 @@ func (s *pairWindow) getFail() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.failMsg
+}
+
+func (s *pairWindow) setDaemonErr(msg string) {
+	s.mu.Lock()
+	s.daemonErr = msg
+	s.mu.Unlock()
+}
+
+func (s *pairWindow) getDaemonErr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.daemonErr
 }
 
 func (s *pairWindow) setPairing(code, pairingID string) {
@@ -190,15 +205,37 @@ func pairWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 		if nodeID != "" {
 			status += "  (node_id: " + nodeID + ")"
 		}
-		setControlText(s.lblStatus, status)
+		setControlText(s.lblStatus, status+"  常駐を開始しています…")
 		if nodeID != "" {
 			setControlText(s.lblNode, "node_id: "+nodeID)
 		}
 		enableControl(s.btnCopy, false)
 		enableControl(s.btnCopyCmd, false)
 		enableControl(s.btnCancel, false)
-		if err := launchDaemonAfterPair(s.dir); err != nil {
+		// 常駐の起動 (schtasks /End + Sleep + /Run、フォールバックで最大3秒待ち)
+		// は UI スレッドで同期実行すると画面が固まるため、ゴルーチンで行い
+		// 結果を PostMessage で戻す。
+		dir := s.dir
+		go func() {
+			err := launchDaemonAfterPair(dir)
+			if err != nil {
+				s.setDaemonErr(err.Error())
+			} else {
+				s.setDaemonErr("")
+			}
+			pPostMessageW.Call(hwnd, wmPairDaemonDone, 0, 0)
+		}()
+		return 0
+	case wmPairDaemonDone:
+		nodeID := s.getNodeID()
+		if s.getDaemonErr() != "" {
 			setControlText(s.lblStatus, "接続しました！常駐を自動で開始できませんでした。スタートメニューから sMCPHub Agent を起動してください。")
+		} else {
+			status := pairStatusApproved() + "  常駐を開始しました。"
+			if nodeID != "" {
+				status += "  (node_id: " + nodeID + ")"
+			}
+			setControlText(s.lblStatus, status)
 		}
 		pSetTimer.Call(hwnd, pairTimerClose, 1800, 0)
 		return 0
@@ -324,6 +361,11 @@ func createPairWindow(s *pairWindow) uintptr {
 // runPairGUI はネイティブのペアリング画面を出して SNP の承認を待つ。
 // 戻り値: handled=true なら GUI で処理済み (exitCode をそのまま終了コードにする)。
 func runPairGUI(ctx context.Context, base, name, cfgPath, dir string) (handled bool, exitCode int) {
+	// Win32 のウィンドウは作成した OS スレッドに紐づく。LockOSThread が無いと
+	// GC/スケジューラでメインゴルーチンが別スレッドへ移り、GetMessageW が
+	// ウィンドウのメッセージを受け取れず数秒で「応答なし」になる。
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	// Discovery と signed_bundle を fail-closed で検証してから画面を出す。
 	dctx, dcancel := context.WithTimeout(ctx, 30*time.Second)
 	_, _, derr := snpDiscover(dctx, base, nil)
@@ -350,6 +392,9 @@ func runPairGUI(ctx context.Context, base, name, cfgPath, dir string) (handled b
 		r, _, _ := pGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(r) <= 0 {
 			break
+		}
+		if r, _, _ := pIsDialogMessageW.Call(hwnd, uintptr(unsafe.Pointer(&msg))); r != 0 {
+			continue
 		}
 		pTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		pDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"mcphub/internal/snp"
@@ -76,6 +77,7 @@ func (h *Hub) snpHeartbeat(c *snpCtx) {
 		return
 	}
 	_, _ = h.db.Exec(`UPDATE principals SET last_seen_at=? WHERE id=? AND (last_seen_at IS NULL OR last_seen_at<?)`, now, n.ID, now-60)
+	h.snpSyncDeviceProfile(n.ID)
 	// Legacy devices list / online checks read h.agents[deviceID].
 	info := map[string]any{"version": n.Software, "platform": n.Platform}
 	if in.Metrics.CPUPercent != nil {
@@ -303,6 +305,17 @@ func (h *Hub) snpManifestPut(c *snpCtx) {
 		string(c.plain), mhash, now, c.node.ID)
 
 	// Operations: keep approval while the exact definition hash is unchanged.
+	// Standard std.* operations on an owner-approved (active) node are
+	// auto-approved so fresh SNP nodes work without manual manifest approval;
+	// non-std (dev.*, x.*) stay pending for manual review, and an explicit
+	// admin deny (denied/rejected) is always preserved.
+	autoApprove := c.node.Status == "active"
+	statusFor := func(opName string) string {
+		if autoApprove && isStdSNPOperation(opName) {
+			return "approved"
+		}
+		return "pending"
+	}
 	tx, err := h.db.Begin()
 	if err != nil {
 		c.writeError(500, "SYS803", "manifest could not be stored")
@@ -316,9 +329,13 @@ func (h *Hub) snpManifestPut(c *snpCtx) {
 		err := tx.QueryRow(`SELECT hash,status FROM snp_manifest_ops WHERE node_id=? AND name=?`, c.node.ID, op.name).Scan(&oldHash, &oldStatus)
 		switch {
 		case err == sql.ErrNoRows:
-			_, err = tx.Exec(`INSERT INTO snp_manifest_ops(node_id,name,hash,status,operation) VALUES(?,?,?,'pending',?)`, c.node.ID, op.name, op.hash, op.raw)
+			_, err = tx.Exec(`INSERT INTO snp_manifest_ops(node_id,name,hash,status,operation) VALUES(?,?,?,?,?)`, c.node.ID, op.name, op.hash, statusFor(op.name), op.raw)
 		case err == nil && oldHash != op.hash:
-			_, err = tx.Exec(`UPDATE snp_manifest_ops SET hash=?,status='pending',operation=? WHERE node_id=? AND name=?`, op.hash, op.raw, c.node.ID, op.name)
+			newStatus := statusFor(op.name)
+			if oldStatus == "denied" || oldStatus == "rejected" {
+				newStatus = oldStatus // never override an explicit admin deny
+			}
+			_, err = tx.Exec(`UPDATE snp_manifest_ops SET hash=?,status=?,operation=? WHERE node_id=? AND name=?`, op.hash, newStatus, op.raw, c.node.ID, op.name)
 		case err == nil:
 			_, err = tx.Exec(`UPDATE snp_manifest_ops SET operation=? WHERE node_id=? AND name=?`, op.raw, c.node.ID, op.name)
 		}
@@ -377,6 +394,7 @@ func (h *Hub) snpManifestPut(c *snpCtx) {
 		c.writeError(500, "SYS803", "manifest could not be stored")
 		return
 	}
+	h.snpSyncDeviceProfile(c.node.ID)
 	_ = mountsJSON
 	opStatus, _ := h.snpManifestStatus(c.node.ID)
 	docStatus, _ := h.snpDocStatus(c.node.ID)
@@ -427,6 +445,13 @@ func (h *Hub) snpApprovedOperation(nodeID, op string) (operationJSON, hash strin
 		return "", "", false
 	}
 	return operationJSON, hash, status == "approved"
+}
+
+// isStdSNPOperation reports whether name is one of the standard SNP v0.2
+// operations (std.*). Only std.* operations are auto-approved on
+// owner-approved nodes; vendor extensions (dev.*, x.*) require manual approval.
+func isStdSNPOperation(name string) bool {
+	return strings.HasPrefix(name, "std.")
 }
 
 // ---- POST /node/v0/events (non-job notifications) ----

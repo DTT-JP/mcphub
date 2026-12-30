@@ -1,4 +1,4 @@
-// v0.2.2 #40: hubctl の CLI 大幅強化 (WebUI 相当の操作)。
+// v0.2.2 #40: shubctl の CLI 大幅強化 (WebUI 相当の操作)。
 // 掲示板・共有ファイル・ガイド提案・統合ログ・設定・AI タスク・ジョブ・
 // セッション・OAuth 要求・サービス再起動の各サブコマンド。すべて --json 対応。
 package main
@@ -204,7 +204,7 @@ func cliLogs(s *state, args []string) error {
 		return err
 	}
 	if len(pos) > 0 {
-		return fmt.Errorf("使い方: hubctl logs [--kind K] [--limit N] [--actor 名前|ID] [--result ok|fail] [--q 語] [--before カーソル] [--include-read] [--json]\n  種別: all, op, command, mail, board, file, approval, stop, security, admin")
+		return fmt.Errorf("使い方: shubctl logs [--kind K] [--limit N] [--actor 名前|ID] [--result ok|fail] [--q 語] [--before カーソル] [--include-read] [--json]\n  種別: all, op, command, mail, board, file, approval, stop, security, admin")
 	}
 	limit, err := intFlag(pos, vals, set, "limit", 50, "")
 	if err != nil {
@@ -246,7 +246,7 @@ func cliLogs(s *state, args []string) error {
 	}
 	if len(page.Items) == 0 {
 		fmt.Println("条件に合うログはありません。")
-		fmt.Println("  例: hubctl logs --kind command --limit 20   /   hubctl logs --include-read")
+		fmt.Println("  例: shubctl logs --kind command --limit 20   /   shubctl logs --include-read")
 		return nil
 	}
 	rows := make([][]string, len(page.Items))
@@ -258,16 +258,16 @@ func cliLogs(s *state, args []string) error {
 	}
 	printTable([]string{"ID", "時刻", "種別", "実行者", "PC", "結果", "要約"}, rows)
 	if page.HasMore && page.NextBefore != "" {
-		fmt.Printf("\n  続き (%d件): hubctl logs --kind %s --before %s\n", page.Limit, orDash(vals["kind"]), page.NextBefore)
+		fmt.Printf("\n  続き (%d件): shubctl logs --kind %s --before %s\n", page.Limit, orDash(vals["kind"]), page.NextBefore)
 	}
-	fmt.Println("  詳細: hubctl log <ID>   (例: hubctl log " + page.Items[0].ID + ")")
+	fmt.Println("  詳細: shubctl log <ID>   (例: shubctl log " + page.Items[0].ID + ")")
 	return nil
 }
 
 func cliLog(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) != 1 {
-		return errors.New("使い方: hubctl log <ID>\n  ID は `hubctl logs` の表示から選びます（audit:123 または画面ログID）。")
+		return errors.New("使い方: shubctl log <ID>\n  ID は `shubctl logs` の表示から選びます（audit:123 または画面ログID）。")
 	}
 	id := strings.TrimSpace(args[0])
 	if seqStr, ok := strings.CutPrefix(id, "audit:"); ok || isAllDigits(id) {
@@ -276,7 +276,7 @@ func cliLog(s *state, args []string) error {
 		}
 		seq, err := strconv.ParseInt(seqStr, 10, 64)
 		if err != nil || seq < 0 {
-			return fmt.Errorf("監査ログIDが不正です: %s\n  例: hubctl log audit:12", id)
+			return fmt.Errorf("監査ログIDが不正です: %s\n  例: shubctl log audit:12", id)
 		}
 		b, _, err := s.api("GET", fmt.Sprintf("/api/admin/audit?order=desc&limit=1&before=%d", seq+1), nil)
 		if err != nil {
@@ -298,7 +298,7 @@ func cliLog(s *state, args []string) error {
 			} `json:"items"`
 		}
 		if json.Unmarshal(b, &out) != nil || len(out.Items) == 0 || out.Items[0].Seq != seq {
-			return fmt.Errorf("監査ログ audit:%d は見つかりません。\n  次: hubctl logs --include-read --limit 20 で一覧を確認してください", seq)
+			return fmt.Errorf("監査ログ audit:%d は見つかりません。\n  次: shubctl logs --include-read --limit 20 で一覧を確認してください", seq)
 		}
 		it := out.Items[0]
 		res := "OK"
@@ -323,7 +323,7 @@ func cliLog(s *state, args []string) error {
 	b, _, err := s.api("GET", "/api/admin/screen/logs/"+url.PathEscape(id), nil)
 	if err != nil {
 		if statusOf(err) == 404 {
-			return fmt.Errorf("ログ %s は見つかりません。\n  ID は `hubctl logs` の表示から選んでください。", id)
+			return fmt.Errorf("ログ %s は見つかりません。\n  ID は `shubctl logs` の表示から選んでください。", id)
 		}
 		return err
 	}
@@ -353,7 +353,7 @@ func cliLog(s *state, args []string) error {
 		fmt.Printf("  コマンド全文: %s\n", cmd)
 	}
 	if id, _ := it["job_id"].(string); id != "" {
-		fmt.Printf("  ジョブ: %s (詳細: hubctl job %s)\n", id, id)
+		fmt.Printf("  ジョブ: %s (詳細: shubctl job %s)\n", id, id)
 	}
 	if ad, ok := it["action_detail"]; ok && ad != nil {
 		if b, err := json.Marshal(ad); err == nil {
@@ -364,7 +364,7 @@ func cliLog(s *state, args []string) error {
 		fmt.Printf("  要約  : %s\n", ps)
 	}
 	if img, ok := it["image_url"].(string); ok && img != "" {
-		fmt.Printf("  画像  : %s (保存: hubctl screen image %s)\n", img, id)
+		fmt.Printf("  画像  : %s (保存: shubctl screen image %s)\n", img, id)
 	}
 	return nil
 }
@@ -431,7 +431,7 @@ func cliSettings(s *state, args []string) error {
 		return err
 	}
 	if len(pos) > 0 {
-		return errors.New("使い方: hubctl settings [--q 語] [--category 分類] [--json]\n  変更: hubctl setting <キー> <値>")
+		return errors.New("使い方: shubctl settings [--q 語] [--category 分類] [--json]\n  変更: shubctl setting <キー> <値>")
 	}
 	metas, raw, err := s.getSettingsMap()
 	if err != nil {
@@ -468,15 +468,15 @@ func cliSettings(s *state, args []string) error {
 	}
 	fmt.Printf("設定 — %d 件\n", len(rows))
 	printTable([]string{"キー", "名前", "現在値", "範囲", "既定"}, rows)
-	fmt.Println("\n  変更: hubctl setting <キー> <値>   (例: hubctl setting job_queue_expire_sec 300)")
-	fmt.Println("  詳細: hubctl setting <キー>")
+	fmt.Println("\n  変更: shubctl setting <キー> <値>   (例: shubctl setting job_queue_expire_sec 300)")
+	fmt.Println("  詳細: shubctl setting <キー>")
 	return nil
 }
 
 func cliSetting(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) < 1 || len(args) > 2 {
-		return errors.New("使い方:\n  hubctl setting <キー>         いまの値と説明を表示\n  hubctl setting <キー> <値>    値を変更（整数）")
+		return errors.New("使い方:\n  shubctl setting <キー>         いまの値と説明を表示\n  shubctl setting <キー> <値>    値を変更（整数）")
 	}
 	metas, _, err := s.getSettingsMap()
 	if err != nil {
@@ -499,7 +499,7 @@ func cliSetting(s *state, args []string) error {
 		}
 	}
 	if !ok {
-		return fmt.Errorf("設定キー %q は見つかりません。\n  次: hubctl settings で一覧を確認してください", args[0])
+		return fmt.Errorf("設定キー %q は見つかりません。\n  次: shubctl settings で一覧を確認してください", args[0])
 	}
 	if len(args) == 1 {
 		if wantJSON {
@@ -514,12 +514,12 @@ func cliSetting(s *state, args []string) error {
 		if m.Category != "" {
 			fmt.Printf("  分類  : %s\n", m.Category)
 		}
-		fmt.Printf("  変更  : hubctl setting %s <値>\n", key)
+		fmt.Printf("  変更  : shubctl setting %s <値>\n", key)
 		return nil
 	}
 	val, convErr := strconv.ParseInt(strings.TrimSpace(args[1]), 10, 64)
 	if convErr != nil {
-		return fmt.Errorf("値は整数で指定してください: %q\n  例: hubctl setting %s %d", args[1], key, m.Default)
+		return fmt.Errorf("値は整数で指定してください: %q\n  例: shubctl setting %s %d", args[1], key, m.Default)
 	}
 	b, _, err := s.api("PUT", "/api/admin/settings", map[string]int64{key: val})
 	if err != nil {
@@ -604,7 +604,7 @@ func cliFiles(s *state, args []string) error {
 			return printRawJSON(b)
 		}
 		if len(out.Items) == 0 {
-			fmt.Println("共有ファイルはありません。\n  追加: hubctl upload <ファイル>")
+			fmt.Println("共有ファイルはありません。\n  追加: shubctl upload <ファイル>")
 			return nil
 		}
 		names := map[string]string{}
@@ -623,7 +623,7 @@ func cliFiles(s *state, args []string) error {
 		}
 		fmt.Printf("共有ファイル — %d 件\n", len(out.Items))
 		printTable([]string{"ID", "名前", "サイズ", "版", "所有者", "作成"}, rows)
-		fmt.Println("\n  容量: hubctl files stats   取得: hubctl files get <ID> [-o 保存先]   削除: hubctl files rm <ID>")
+		fmt.Println("\n  容量: shubctl files stats   取得: shubctl files get <ID> [-o 保存先]   削除: shubctl files rm <ID>")
 		return nil
 	case "stats":
 		b, _, err := s.api("GET", "/api/admin/files/stats", nil)
@@ -682,7 +682,7 @@ func cliFiles(s *state, args []string) error {
 			return err
 		}
 		if len(pos) != 1 {
-			return errors.New("使い方: hubctl files get <ファイルID> [-o 保存先] [--json]")
+			return errors.New("使い方: shubctl files get <ファイルID> [-o 保存先] [--json]")
 		}
 		id := strings.TrimSpace(pos[0])
 		metaRaw, _, merr := s.api("GET", "/api/admin/files/"+url.PathEscape(id), nil)
@@ -698,7 +698,7 @@ func cliFiles(s *state, args []string) error {
 		data, _, err := s.api("GET", "/api/admin/files/"+url.PathEscape(id)+"/content", nil)
 		if err != nil {
 			if statusOf(err) == 404 {
-				return fmt.Errorf("ファイル %s は見つかりません。\n  次: hubctl files で一覧を確認してください", id)
+				return fmt.Errorf("ファイル %s は見つかりません。\n  次: shubctl files で一覧を確認してください", id)
 			}
 			return err
 		}
@@ -716,7 +716,7 @@ func cliFiles(s *state, args []string) error {
 			}
 		}
 		if err := os.WriteFile(out, data, 0o600); err != nil {
-			return fmt.Errorf("保存に失敗しました: %v\n  次: -o で書き込み可能なパスを指定してください（例: hubctl files get %s -o ./out.bin）", err, id)
+			return fmt.Errorf("保存に失敗しました: %v\n  次: -o で書き込み可能なパスを指定してください（例: shubctl files get %s -o ./out.bin）", err, id)
 		}
 		fmt.Printf("保存しました: %s (%s)\n", out, humanBytes(int64(len(data))))
 		return nil
@@ -726,13 +726,13 @@ func cliFiles(s *state, args []string) error {
 			return err
 		}
 		if len(pos) != 1 {
-			return errors.New("使い方: hubctl files rm <ファイルID> [--json]")
+			return errors.New("使い方: shubctl files rm <ファイルID> [--json]")
 		}
 		id := strings.TrimSpace(pos[0])
 		b, _, err := s.api("DELETE", "/api/admin/files/"+url.PathEscape(id), nil)
 		if err != nil {
 			if statusOf(err) == 404 {
-				return fmt.Errorf("ファイル %s は見つかりません。\n  次: hubctl files で一覧を確認してください", id)
+				return fmt.Errorf("ファイル %s は見つかりません。\n  次: shubctl files で一覧を確認してください", id)
 			}
 			return err
 		}
@@ -745,7 +745,7 @@ func cliFiles(s *state, args []string) error {
 		fmt.Printf("削除しました: %s\n", id)
 		return nil
 	}
-	return errors.New("使い方: hubctl files [--json] | files stats | files get <ID> [-o 保存先] | files rm <ID>")
+	return errors.New("使い方: shubctl files [--json] | files stats | files get <ID> [-o 保存先] | files rm <ID>")
 }
 
 // ---- ジョブ・AI タスク (jobs / job / ai-tasks / ai-task) ----
@@ -774,7 +774,7 @@ func cliJobs(s *state, args []string) error {
 		return err
 	}
 	if len(pos) > 0 {
-		return errors.New("使い方: hubctl jobs [--status queued|running|awaiting_approval|succeeded|failed|cancelled|unknown] [--device PC] [--limit N] [--q 語] [--json]\n  詳細: hubctl job <ID>")
+		return errors.New("使い方: shubctl jobs [--status queued|running|awaiting_approval|succeeded|failed|cancelled|unknown] [--device PC] [--limit N] [--q 語] [--json]\n  詳細: shubctl job <ID>")
 	}
 	limit, err := intFlag(pos, vals, set, "limit", 30, "")
 	if err != nil {
@@ -823,7 +823,7 @@ func cliJobs(s *state, args []string) error {
 		rows[i] = []string{j.ID, jobKindJP(j.Kind), j.State, truncateWidth(orDash(what), 52), orDash(firstNonEmpty(j.DeviceName, j.DeviceID)), fmtTime(j.UpdatedAt)}
 	}
 	printTable([]string{"ID", "種類", "状態", "内容", "PC", "更新"}, rows)
-	fmt.Println("\n  詳細: hubctl job <ID>   中止: hubctl job cancel <ID>")
+	fmt.Println("\n  詳細: shubctl job <ID>   中止: shubctl job cancel <ID>")
 	return nil
 }
 
@@ -860,16 +860,16 @@ func jobKindJP(k string) string {
 func cliJob(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) < 1 {
-		return errors.New("使い方: hubctl job <ジョブID> [--json]   中止: hubctl job cancel <ジョブID>")
+		return errors.New("使い方: shubctl job <ジョブID> [--json]   中止: shubctl job cancel <ジョブID>")
 	}
 	if args[0] == "cancel" {
 		if len(args) < 2 {
-			return errors.New("使い方: hubctl job cancel <ジョブID>")
+			return errors.New("使い方: shubctl job cancel <ジョブID>")
 		}
 		b, _, err := s.api("POST", "/api/admin/jobs/"+url.PathEscape(args[1])+"/cancel", map[string]any{})
 		if err != nil {
 			if statusOf(err) == 404 {
-				return fmt.Errorf("ジョブ %s は見つかりません。\n  次: hubctl jobs で一覧を確認してください", args[1])
+				return fmt.Errorf("ジョブ %s は見つかりません。\n  次: shubctl jobs で一覧を確認してください", args[1])
 			}
 			return err
 		}
@@ -883,7 +883,7 @@ func cliJob(s *state, args []string) error {
 	b, _, err := s.api("GET", "/api/admin/jobs/"+url.PathEscape(id), nil)
 	if err != nil {
 		if statusOf(err) == 404 {
-			return fmt.Errorf("ジョブ %s は見つかりません。\n  次: hubctl jobs で一覧を確認してください", id)
+			return fmt.Errorf("ジョブ %s は見つかりません。\n  次: shubctl jobs で一覧を確認してください", id)
 		}
 		return err
 	}
@@ -936,7 +936,7 @@ func cliAITasks(s *state, args []string) error {
 		return err
 	}
 	if len(pos) > 0 {
-		return errors.New("使い方: hubctl ai-tasks [--status running|succeeded|failed|cancelled] [--limit N] [--json]\n  詳細: hubctl ai-task <ID>")
+		return errors.New("使い方: shubctl ai-tasks [--status running|succeeded|failed|cancelled] [--limit N] [--json]\n  詳細: shubctl ai-task <ID>")
 	}
 	limit, err := intFlag(pos, vals, set, "limit", 30, "")
 	if err != nil {
@@ -971,20 +971,20 @@ func cliAITasks(s *state, args []string) error {
 		rows[i] = []string{t.ID, orDash(t.State), orDash(firstNonEmpty(t.RequesterName, t.RequesterID)), orDash(truncateWidth(t.Model, 30)), fmtTime(t.CreatedAt)}
 	}
 	printTable([]string{"ID", "状態", "依頼元", "モデル", "作成"}, rows)
-	fmt.Println("\n  詳細: hubctl ai-task <ID>")
+	fmt.Println("\n  詳細: shubctl ai-task <ID>")
 	return nil
 }
 
 func cliAITask(s *state, args []string) error {
 	wantJSON, args := extractJSONFlag(args)
 	if len(args) < 1 {
-		return errors.New("使い方: hubctl ai-task <タスクID> [--json]\n  ID は `hubctl ai-tasks` の表示から選びます。")
+		return errors.New("使い方: shubctl ai-task <タスクID> [--json]\n  ID は `shubctl ai-tasks` の表示から選びます。")
 	}
 	id := strings.TrimSpace(args[0])
 	b, _, err := s.api("GET", "/api/admin/ai/tasks/"+url.PathEscape(id), nil)
 	if err != nil {
 		if statusOf(err) == 404 {
-			return fmt.Errorf("AI タスク %s は見つかりません。\n  次: hubctl ai-tasks で一覧を確認してください", id)
+			return fmt.Errorf("AI タスク %s は見つかりません。\n  次: shubctl ai-tasks で一覧を確認してください", id)
 		}
 		return err
 	}
@@ -1015,7 +1015,7 @@ func cliSessions(s *state, args []string) error {
 		b, _, err := s.api("DELETE", "/api/admin/sessions/"+url.PathEscape(id), nil)
 		if err != nil {
 			if statusOf(err) == 404 {
-				return fmt.Errorf("セッション %s は見つかりません。\n  次: hubctl sessions で一覧を確認してください", id)
+				return fmt.Errorf("セッション %s は見つかりません。\n  次: shubctl sessions で一覧を確認してください", id)
 			}
 			return err
 		}
@@ -1029,7 +1029,7 @@ func cliSessions(s *state, args []string) error {
 		return nil
 	}
 	if len(args) > 0 {
-		return errors.New("使い方: hubctl sessions [--json]  /  hubctl sessions rm <セッションID>")
+		return errors.New("使い方: shubctl sessions [--json]  /  shubctl sessions rm <セッションID>")
 	}
 	b, _, err := s.api("GET", "/api/admin/sessions", nil)
 	if err != nil {
@@ -1069,7 +1069,7 @@ func cliSessions(s *state, args []string) error {
 	}
 	fmt.Printf("有効なセッション — %d 件\n", len(out.Items))
 	printTable([]string{"ID", "主体", "ラベル", "クライアント", "作成", "期限"}, rows)
-	fmt.Println("\n  失効: hubctl sessions rm <ID>")
+	fmt.Println("\n  失効: shubctl sessions rm <ID>")
 	return nil
 }
 
@@ -1109,11 +1109,11 @@ func cliOAuth(s *state, args []string) error {
 		}
 		fmt.Printf("OAuth 許可要求 — %d 件\n", len(out.Items))
 		printTable([]string{"ID", "クライアント名", "クライアントID", "転送先", "期限"}, rows)
-		fmt.Println("\n  許可: hubctl oauth approve <ID>    拒否: hubctl oauth deny <ID>")
+		fmt.Println("\n  許可: shubctl oauth approve <ID>    拒否: shubctl oauth deny <ID>")
 		return nil
 	case "approve", "allow", "deny", "reject":
 		if len(args) < 2 {
-			return errors.New("使い方: hubctl oauth approve|deny <要求ID> [--json]")
+			return errors.New("使い方: shubctl oauth approve|deny <要求ID> [--json]")
 		}
 		decision := "allow"
 		if args[0] == "deny" || args[0] == "reject" {
@@ -1123,7 +1123,7 @@ func cliOAuth(s *state, args []string) error {
 		b, _, err := s.api("POST", "/api/admin/oauth/requests/"+url.PathEscape(id), map[string]string{"decision": decision})
 		if err != nil {
 			if statusOf(err) == 404 {
-				return fmt.Errorf("OAuth 要求 %s は見つかりません（期限切れか処理済み）。\n  次: hubctl oauth requests で一覧を確認してください", id)
+				return fmt.Errorf("OAuth 要求 %s は見つかりません（期限切れか処理済み）。\n  次: shubctl oauth requests で一覧を確認してください", id)
 			}
 			return err
 		}
@@ -1165,7 +1165,7 @@ func cliOAuth(s *state, args []string) error {
 			rows[i] = []string{it.ID, orDash(it.Name), orDash(strings.Join(it.RedirectURIs, ", ")), orDash(it.PrincipalID), fmtTime(it.CreatedAt)}
 		}
 		printTable([]string{"ID", "名前", "転送先", "主体ID", "作成"}, rows)
-		fmt.Println("\n  削除: hubctl oauth clients rm <ID>")
+		fmt.Println("\n  削除: shubctl oauth clients rm <ID>")
 		return nil
 	case "client":
 		if len(args) >= 3 && (args[1] == "rm" || args[1] == "delete") {
@@ -1173,7 +1173,7 @@ func cliOAuth(s *state, args []string) error {
 			b, _, err := s.api("DELETE", "/api/admin/oauth/clients/"+url.PathEscape(id), nil)
 			if err != nil {
 				if statusOf(err) == 404 {
-					return fmt.Errorf("OAuth クライアント %s は見つかりません。\n  次: hubctl oauth clients で一覧を確認してください", id)
+					return fmt.Errorf("OAuth クライアント %s は見つかりません。\n  次: shubctl oauth clients で一覧を確認してください", id)
 				}
 				return err
 			}
@@ -1186,9 +1186,9 @@ func cliOAuth(s *state, args []string) error {
 			fmt.Printf("OAuth クライアントを削除しました: %s\n", id)
 			return nil
 		}
-		return errors.New("使い方: hubctl oauth clients rm <ID>")
+		return errors.New("使い方: shubctl oauth clients rm <ID>")
 	}
-	return errors.New("使い方: hubctl oauth [requests | approve <ID> | deny <ID> | clients | clients rm <ID>] [--json]")
+	return errors.New("使い方: shubctl oauth [requests | approve <ID> | deny <ID> | clients | clients rm <ID>] [--json]")
 }
 
 // ---- サービス再起動 (service restart) ----
@@ -1200,31 +1200,31 @@ var serviceWhich = exec.LookPath
 
 func cliService(args []string) error {
 	if len(args) != 1 || (args[0] != "restart" && args[0] != "status") {
-		return errors.New("使い方: hubctl service <restart|status>\n  restart: mcphub サービスを再起動（Linux サーバー上で sudo で実行）")
+		return errors.New("使い方: shubctl service <restart|status>\n  restart: smcphub サービスを再起動（Linux サーバー上で sudo で実行）")
 	}
 	if serviceGOOS() != "linux" {
-		return errors.New("service は Linux の Hub サーバー上で実行するコマンドです。\n  Windows では管理者 PowerShell で Restart-Service mcphub を使ってください")
+		return errors.New("service は Linux の Hub サーバー上で実行するコマンドです。\n  Windows では管理者 PowerShell で Restart-Service smcphub を使ってください")
 	}
 	if _, err := serviceWhich("systemctl"); err != nil {
-		return errors.New("systemctl が見つかりません。\n  次: sudo systemctl restart mcphub を直接実行してください")
+		return errors.New("systemctl が見つかりません。\n  次: sudo systemctl restart smcphub を直接実行してください")
 	}
 	if args[0] == "status" {
-		if serviceRun("systemctl", "is-active", "--quiet", "mcphub") != nil {
-			return errors.New("mcphub サービスは active ではありません。\n  次: journalctl -u mcphub -n 50 --no-pager で原因を確認してください")
+		if serviceRun("systemctl", "is-active", "--quiet", "smcphub") != nil {
+			return errors.New("smcphub サービスは active ではありません。\n  次: journalctl -u smcphub -n 50 --no-pager で原因を確認してください")
 		}
-		fmt.Println("mcphub サービスは active です。")
+		fmt.Println("smcphub サービスは active です。")
 		return nil
 	}
 	if !serviceIsRoot() {
-		return errors.New("権限が足りません。次: sudo hubctl service restart  (または sudo systemctl restart mcphub)")
+		return errors.New("権限が足りません。次: sudo shubctl service restart  (または sudo systemctl restart smcphub)")
 	}
-	if err := serviceRun("systemctl", "restart", "mcphub"); err != nil {
-		return fmt.Errorf("mcphub の再起動に失敗しました: %v\n  次: journalctl -u mcphub -n 50 --no-pager で原因を確認してください", err)
+	if err := serviceRun("systemctl", "restart", "smcphub"); err != nil {
+		return fmt.Errorf("smcphub の再起動に失敗しました: %v\n  次: journalctl -u smcphub -n 50 --no-pager で原因を確認してください", err)
 	}
 	time.Sleep(500 * time.Millisecond)
-	if serviceRun("systemctl", "is-active", "--quiet", "mcphub") != nil {
-		return errors.New("再起動は実行しましたが mcphub が active になっていません。\n  次: journalctl -u mcphub -n 50 --no-pager でログを確認してください")
+	if serviceRun("systemctl", "is-active", "--quiet", "smcphub") != nil {
+		return errors.New("再起動は実行しましたが smcphub が active になっていません。\n  次: journalctl -u smcphub -n 50 --no-pager でログを確認してください")
 	}
-	fmt.Println("mcphub サービスを再起動しました (active)。")
+	fmt.Println("smcphub サービスを再起動しました (active)。")
 	return nil
 }

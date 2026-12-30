@@ -420,7 +420,7 @@ func TestStatusAndPairTexts(t *testing.T) {
 	if hub != "Hub の URL:  https://hub.example.com" || pc != "PC の名前:   VR-PC" || ver != "バージョン:  "+agentVersion {
 		t.Errorf("statusInfoLines = %q / %q / %q", hub, pc, ver)
 	}
-	if agentVersion != "0.3.0-Suzume.3" {
-		t.Errorf("agentVersion = %q, want 0.3.0-Suzume.3", agentVersion)
+	if agentVersion != "0.3.0-Suzume.4" {
+		t.Errorf("agentVersion = %q, want 0.3.0-Suzume.4", agentVersion)
 	}
 }

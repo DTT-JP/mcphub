@@ -3,7 +3,6 @@ package hub
 
 import (
 	"database/sql"
-	"encoding/json"
 	"net/http"
 	"slices"
 	"strings"
@@ -46,11 +45,7 @@ func (h *Hub) briefing(_ *http.Request, s *session) (int, any, *apiError) {
 		var devOS, devDisplay, capsJSON string
 		_ = h.db.QueryRow(`SELECT coalesce(os,''),coalesce(display,''),coalesce(capabilities,'[]') FROM principals WHERE id=?`, d.ID).
 			Scan(&devOS, &devDisplay, &capsJSON)
-		devCaps := []string{}
-		_ = json.Unmarshal([]byte(capsJSON), &devCaps)
-		if devCaps == nil {
-			devCaps = []string{}
-		}
+		devOS, devCaps, devDisplay := h.snpDeviceProfile(d.ID, devOS, devDisplay, capsJSON)
 		devices = append(devices, map[string]any{
 			"id":           d.ID,
 			"name":         d.Name,

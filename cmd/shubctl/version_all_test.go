@@ -3,7 +3,7 @@ package main
 import "testing"
 
 func TestVersionAllHelpers(t *testing.T) {
-	if !hubctlSemverLess("0.2.0", "0.2.1") || hubctlSemverLess("v0.2.1", "0.2.1") || hubctlSemverLess("0.10.0", "0.2.1") {
+	if !shubctlSemverLess("0.2.0", "0.2.1") || shubctlSemverLess("v0.2.1", "0.2.1") || shubctlSemverLess("0.10.0", "0.2.1") {
 		t.Fatal("semver compare")
 	}
 	meta := &HubMeta{MinAgentVersion: "0.2.1"}

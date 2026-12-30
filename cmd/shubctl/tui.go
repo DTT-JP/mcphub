@@ -632,7 +632,7 @@ func (m *tuiModel) runConfirm(c *confirmState) tea.Cmd {
 		case "client.delete":
 			err = st.revokeClient(c.id)
 			if statusOf(err) == 409 {
-				err = errors.New("最後の1台のクライアントは削除できません（サーバー上で `mcphub recover` を使ってください）")
+				err = errors.New("最後の1台のクライアントは削除できません（サーバー上で `smcphub recover` を使ってください）")
 			}
 		case "approval.allow":
 			err = st.decideApproval(c.id, "allow")
@@ -962,7 +962,7 @@ func (m *tuiModel) keyDevices(k string) (tea.Model, tea.Cmd) {
 		}
 		m.confirm = &confirmState{
 			title:   "PC を無効にする",
-			message: principalLabel(p) + " を無効にしますか？\n一時停止です。あとで e（または hubctl device enable）で戻せます。",
+			message: principalLabel(p) + " を無効にしますか？\n一時停止です。あとで e（または shubctl device enable）で戻せます。",
 			action:  "device.disable", id: p.ID, name: p.Name, done: p.Name + " を無効にしました",
 		}
 	case "x", "delete":
@@ -1013,7 +1013,7 @@ func (m *tuiModel) keyAI(k string) (tea.Model, tea.Cmd) {
 		}
 		m.confirm = &confirmState{
 			title:   "AI を無効にする",
-			message: principalLabel(p) + " を無効にしますか？\n一時停止です。あとで e（または hubctl ai enable）で戻せます。",
+			message: principalLabel(p) + " を無効にしますか？\n一時停止です。あとで e（または shubctl ai enable）で戻せます。",
 			action:  "ai.disable", id: p.ID, name: p.Name, done: p.Name + " を無効にしました",
 		}
 	case "x", "delete":
@@ -1234,7 +1234,7 @@ func (m *tuiModel) clientName() string {
 }
 
 func (m *tuiModel) headerLine(w int) string {
-	ver := "hubctl v" + Version
+	ver := "shubctl v" + Version
 	if m.meta != nil && m.meta.Version != "" {
 		ver = "Hub v" + strings.TrimPrefix(m.meta.Version, "v") + " / " + ver
 	}
@@ -1450,7 +1450,7 @@ func (m *tuiModel) statusLines(w, avail int) []string {
 	lines := []string{
 		styleTitle.Render(" sMCPHub の状態"),
 		"",
-		fmt.Sprintf("  クライアント (hubctl端末) : %d 台", len(m.clients)),
+		fmt.Sprintf("  クライアント (shubctl端末) : %d 台", len(m.clients)),
 		fmt.Sprintf("  Windows PC (device)      : %d 台  (有効 %d / 無効 %d)", len(devs), devOn, len(devs)-devOn),
 		fmt.Sprintf("  AI                       : %d 件  (有効 %d / 無効 %d)", len(ais), aiOn, len(ais)-aiOn),
 		fmt.Sprintf("  承認待ち                 : %d 件", len(m.approvals)),
@@ -1557,7 +1557,7 @@ func (m *tuiModel) clientsLines(w, avail int) []string {
 	for i, c := range m.clients {
 		rows[i] = []string{c.ID, c.Name, fmtTime(c.CreatedAt)}
 	}
-	return renderList(w, fmt.Sprintf("クライアント (hubctl端末) — %d 台", len(m.clients)), []string{"ID", "名前", "登録"}, rows, m.cursor[scrSettings], avail,
+	return renderList(w, fmt.Sprintf("クライアント (shubctl端末) — %d 台", len(m.clients)), []string{"ID", "名前", "登録"}, rows, m.cursor[scrSettings], avail,
 		"クライアントは登録されていません。")
 }
 
@@ -1674,7 +1674,7 @@ func (m *tuiModel) viewHelp(w, h int) string {
 		end = len(lines)
 	}
 	var b strings.Builder
-	b.WriteString(styleTitle.Render(" ヘルプ — hubctl v" + Version))
+	b.WriteString(styleTitle.Render(" ヘルプ — shubctl v" + Version))
 	b.WriteString("\n\n")
 	for _, l := range lines[scroll:end] {
 		b.WriteString(l)

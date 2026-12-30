@@ -31,32 +31,32 @@ func joinOr(parts []string) string {
 
 // ---- 概要 ----
 
-// printVersionLine は「Hub vX / hubctl vY」を先頭に出す (#32)。Hub の版が取れないときは hubctl 版だけ。
+// printVersionLine は「Hub vX / shubctl vY」を先頭に出す (#32)。Hub の版が取れないときは shubctl 版だけ。
 func printVersionLine(meta *HubMeta) {
 	if meta != nil && meta.Version != "" {
-		line := "Hub v" + strings.TrimPrefix(meta.Version, "v") + " / hubctl v" + Version
-		if meta.MinHubctlVersion != "" && hubctlSemverLess(Version, meta.MinHubctlVersion) {
+		line := "Hub v" + strings.TrimPrefix(meta.Version, "v") + " / shubctl v" + Version
+		if meta.MinHubctlVersion != "" && shubctlSemverLess(Version, meta.MinHubctlVersion) {
 			line += "  ⚠ 互換下限 v" + strings.TrimPrefix(meta.MinHubctlVersion, "v") + " より古い"
 		}
 		fmt.Println(line)
 		return
 	}
-	fmt.Println("hubctl v" + Version)
+	fmt.Println("shubctl v" + Version)
 }
 
-// cliVersionAll は Hub / hubctl / 各 Agent の版を1画面で比べる (#32)。
+// cliVersionAll は Hub / shubctl / 各 Agent の版を1画面で比べる (#32)。
 func cliVersionAll(s *state) error {
 	meta, err := s.getMeta()
 	if err != nil {
-		fmt.Printf("hubctl v%s\n", Version)
+		fmt.Printf("shubctl v%s\n", Version)
 		fmt.Printf("Hub の版を取得できません: %v\n", err)
 		return nil
 	}
 	printVersionLine(meta)
-	fmt.Printf("互換下限: hubctl v%s / WebUI v%s / Agent v%s\n",
+	fmt.Printf("互換下限: shubctl v%s / WebUI v%s / Agent v%s\n",
 		orDash(strings.TrimPrefix(meta.MinHubctlVersion, "v")), orDash(strings.TrimPrefix(meta.MinWebUIVersion, "v")), orDash(strings.TrimPrefix(meta.MinAgentVersion, "v")))
-	if meta.MinHubctlVersion != "" && hubctlSemverLess(Version, meta.MinHubctlVersion) {
-		fmt.Printf("  ⚠ hubctl が互換下限より古いです (最小 v%s)\n", strings.TrimPrefix(meta.MinHubctlVersion, "v"))
+	if meta.MinHubctlVersion != "" && shubctlSemverLess(Version, meta.MinHubctlVersion) {
+		fmt.Printf("  ⚠ shubctl が互換下限より古いです (最小 v%s)\n", strings.TrimPrefix(meta.MinHubctlVersion, "v"))
 	}
 	all, err := s.listPrincipals()
 	if err != nil {
@@ -70,7 +70,7 @@ func cliVersionAll(s *state) error {
 			continue
 		}
 		line := fmt.Sprintf("  ・%s  Agent %s", principalLabel(d), agentVersionLabel(d, meta))
-		if meta.MinAgentVersion != "" && hubctlSemverLess(d.AgentVersion, meta.MinAgentVersion) {
+		if meta.MinAgentVersion != "" && shubctlSemverLess(d.AgentVersion, meta.MinAgentVersion) {
 			line += "  ⚠ 互換下限 v" + strings.TrimPrefix(meta.MinAgentVersion, "v") + " より古い"
 		}
 		fmt.Println(line)
@@ -111,7 +111,7 @@ func cliStatus(s *state) error {
 		}
 	}
 	fmt.Printf("sMCPHub の状態 — %s\n\n", s.URL)
-	fmt.Printf("  クライアント (hubctl端末) : %d 台\n", len(clients))
+	fmt.Printf("  クライアント (shubctl端末) : %d 台\n", len(clients))
 	for _, c := range clients {
 		fmt.Printf("    ・%s (%s)  登録 %s\n", c.Name, c.ID, fmtTime(c.CreatedAt))
 	}
@@ -136,7 +136,7 @@ func cliStatus(s *state) error {
 		fmt.Printf("    ・[%s] %s — %s（%s）\n", a.ID, actorLabel(principals, a.RequesterID), joinOr(a.Permissions), orDash(a.Summary))
 	}
 	if len(approvals) > 0 {
-		fmt.Println("\n  承認待ちを裁く: hubctl approvals / hubctl allow <ID> / hubctl deny <ID>")
+		fmt.Println("\n  承認待ちを裁く: shubctl approvals / shubctl allow <ID> / shubctl deny <ID>")
 	}
 	return nil
 }
@@ -151,7 +151,7 @@ func cliDevices(s *state) error {
 	devs := filterKind(all, "device")
 	if len(devs) == 0 {
 		fmt.Println("Windows PC はまだ登録されていません。")
-		fmt.Println("  SNP の承認待ち: hubctl snp pending → hubctl snp approve <pairing_id> <確認コード>")
+		fmt.Println("  SNP の承認待ち: shubctl snp pending → shubctl snp approve <pairing_id> <確認コード>")
 		return nil
 	}
 	rows := make([][]string, len(devs))
@@ -160,9 +160,9 @@ func cliDevices(s *state) error {
 	}
 	fmt.Printf("Windows PC (device) — %d 台\n", len(devs))
 	printTable([]string{"ID", "名前", "状態"}, rows)
-	fmt.Println("\n  無効にする: hubctl device disable <ID|名前>")
-	fmt.Println("  有効に戻す: hubctl device enable <ID|名前>")
-	fmt.Println("  完全に抹消: hubctl device rm <ID|名前>  (トークン・権限・登録情報も削除)")
+	fmt.Println("\n  無効にする: shubctl device disable <ID|名前>")
+	fmt.Println("  有効に戻す: shubctl device enable <ID|名前>")
+	fmt.Println("  完全に抹消: shubctl device rm <ID|名前>  (トークン・権限・登録情報も削除)")
 	return nil
 }
 
@@ -173,7 +173,7 @@ func cliDevice(s *state, args []string) error {
 	if args[0] == "caps" {
 		return cliDeviceCaps(s, args[1:])
 	}
-	usage := fmt.Errorf("使い方: hubctl device <disable|enable|rm|caps> <ID|名前>")
+	usage := fmt.Errorf("使い方: shubctl device <disable|enable|rm|caps> <ID|名前>")
 	if len(args) < 2 {
 		return usage
 	}
@@ -197,7 +197,7 @@ func cliDevice(s *state, args []string) error {
 		if err := s.setDisabled(p.ID, true); err != nil {
 			return err
 		}
-		fmt.Printf("無効にしました: %s\n  一時停止です。戻すときは `hubctl device enable %s`\n", principalLabel(p), p.Name)
+		fmt.Printf("無効にしました: %s\n  一時停止です。戻すときは `shubctl device enable %s`\n", principalLabel(p), p.Name)
 	case "enable":
 		if err := s.setDisabled(p.ID, false); err != nil {
 			return err
@@ -212,12 +212,12 @@ func cliDevice(s *state, args []string) error {
 	return nil
 }
 
-// ---- クライアント (hubctl端末) ----
+// ---- クライアント (shubctl端末) ----
 
 func cliClients(s *state, args ...string) error {
 	wantJSON, rest := extractJSONFlag(args)
 	if len(rest) > 0 {
-		return fmt.Errorf("使い方: hubctl clients [--json]\n  削除: hubctl client rm <ID|名前>")
+		return fmt.Errorf("使い方: shubctl clients [--json]\n  削除: shubctl client rm <ID|名前>")
 	}
 	if wantJSON {
 		b, _, err := s.api("GET", "/api/admin/clients", nil)
@@ -238,9 +238,9 @@ func cliClients(s *state, args ...string) error {
 	for i, c := range items {
 		rows[i] = []string{c.ID, c.Name, fmtTime(c.CreatedAt)}
 	}
-	fmt.Printf("登録済みのクライアント (hubctl端末) — %d 台\n", len(items))
+	fmt.Printf("登録済みのクライアント (shubctl端末) — %d 台\n", len(items))
 	printTable([]string{"ID", "名前", "登録"}, rows)
-	fmt.Println("\n  削除: hubctl client rm <ID|名前>  (最後の1台は削除できません)")
+	fmt.Println("\n  削除: shubctl client rm <ID|名前>  (最後の1台は削除できません)")
 	return nil
 }
 
@@ -251,10 +251,10 @@ func cliClient(s *state, args []string) error {
 	switch args[0] {
 	case "rm", "delete", "del":
 	default:
-		return fmt.Errorf("使い方: hubctl client rm <ID|名前>")
+		return fmt.Errorf("使い方: shubctl client rm <ID|名前>")
 	}
 	if len(args) < 2 {
-		return fmt.Errorf("使い方: hubctl client rm <ID|名前>")
+		return fmt.Errorf("使い方: shubctl client rm <ID|名前>")
 	}
 	items, err := s.listClients()
 	if err != nil {
@@ -266,7 +266,7 @@ func cliClient(s *state, args []string) error {
 	}
 	if err := s.revokeClient(c.ID); err != nil {
 		if statusOf(err) == 409 {
-			return fmt.Errorf("最後の1台のクライアントは削除できません（全部なくす場合はサーバー上で `mcphub recover` を実行してください）")
+			return fmt.Errorf("最後の1台のクライアントは削除できません（全部なくす場合はサーバー上で `smcphub recover` を実行してください）")
 		}
 		return err
 	}
@@ -284,7 +284,7 @@ func cliAI(s *state, args []string) error {
 	switch sub {
 	case "add":
 		if len(args) < 2 {
-			return fmt.Errorf("使い方: hubctl ai add <名前>")
+			return fmt.Errorf("使い方: shubctl ai add <名前>")
 		}
 		name := strings.Join(args[1:], " ")
 		p, err := s.addPrincipal(name, "ai")
@@ -294,11 +294,11 @@ func cliAI(s *state, args []string) error {
 			}
 			return err
 		}
-		fmt.Printf("AI を追加しました: %s\n  トークン発行: hubctl ai token %s\n  権限付与: hubctl grant %s pc-view\n", principalLabel(p), p.Name, p.Name)
+		fmt.Printf("AI を追加しました: %s\n  トークン発行: shubctl ai token %s\n  権限付与: shubctl grant %s pc-view\n", principalLabel(p), p.Name, p.Name)
 		return nil
 	case "token":
 		if len(args) < 2 {
-			return fmt.Errorf("使い方: hubctl ai token <ID|名前> [ラベル]")
+			return fmt.Errorf("使い方: shubctl ai token <ID|名前> [ラベル]")
 		}
 		all, err := s.listPrincipals()
 		if err != nil {
@@ -328,7 +328,7 @@ func cliAI(s *state, args []string) error {
 		return nil
 	case "disable", "enable", "rm", "delete", "del", "remove":
 		if len(args) < 2 {
-			return fmt.Errorf("使い方: hubctl ai %s <ID|名前>", sub)
+			return fmt.Errorf("使い方: shubctl ai %s <ID|名前>", sub)
 		}
 		all, err := s.listPrincipals()
 		if err != nil {
@@ -343,7 +343,7 @@ func cliAI(s *state, args []string) error {
 			if err := s.setDisabled(p.ID, true); err != nil {
 				return err
 			}
-			fmt.Printf("無効にしました: %s\n  戻すときは `hubctl ai enable %s`\n", principalLabel(p), p.Name)
+			fmt.Printf("無効にしました: %s\n  戻すときは `shubctl ai enable %s`\n", principalLabel(p), p.Name)
 		case "enable":
 			if err := s.setDisabled(p.ID, false); err != nil {
 				return err
@@ -357,7 +357,7 @@ func cliAI(s *state, args []string) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("使い方:\n  hubctl ai\n  hubctl ai add <名前>\n  hubctl ai token <ID|名前> [ラベル]\n  hubctl ai disable|enable <ID|名前>\n  hubctl ai rm <ID|名前>")
+	return fmt.Errorf("使い方:\n  shubctl ai\n  shubctl ai add <名前>\n  shubctl ai token <ID|名前> [ラベル]\n  shubctl ai disable|enable <ID|名前>\n  shubctl ai rm <ID|名前>")
 }
 
 func cliAIList(s *state) error {
@@ -367,7 +367,7 @@ func cliAIList(s *state) error {
 	}
 	ais := filterKind(all, "ai")
 	if len(ais) == 0 {
-		fmt.Println("AI はまだ登録されていません。追加: hubctl ai add <名前>")
+		fmt.Println("AI はまだ登録されていません。追加: shubctl ai add <名前>")
 		return nil
 	}
 	rows := make([][]string, len(ais))
@@ -376,8 +376,8 @@ func cliAIList(s *state) error {
 	}
 	fmt.Printf("AI — %d 件\n", len(ais))
 	printTable([]string{"ID", "名前", "状態"}, rows)
-	fmt.Println("\n  追加: hubctl ai add <名前>   トークン発行: hubctl ai token <ID|名前> [ラベル]")
-	fmt.Println("  無効化: hubctl ai disable <ID|名前>   抹消: hubctl ai rm <ID|名前>")
+	fmt.Println("\n  追加: shubctl ai add <名前>   トークン発行: shubctl ai token <ID|名前> [ラベル]")
+	fmt.Println("  無効化: shubctl ai disable <ID|名前>   抹消: shubctl ai rm <ID|名前>")
 	return nil
 }
 
@@ -411,7 +411,7 @@ func defaultPermNote(kind string) string {
 
 func cliGrants(s *state, args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("使い方: hubctl grants <ID|名前>")
+		return fmt.Errorf("使い方: shubctl grants <ID|名前>")
 	}
 	all, err := s.listPrincipals()
 	if err != nil {
@@ -433,7 +433,7 @@ func cliGrants(s *state, args []string) error {
 		fmt.Printf("  ETag (版): %s\n", etag)
 	}
 	printGrantTable(grants)
-	fmt.Printf("\n  変更: hubctl grant %s <プリセットまたは権限,...> [--replace]\n", p.Name)
+	fmt.Printf("\n  変更: shubctl grant %s <プリセットまたは権限,...> [--replace]\n", p.Name)
 	fmt.Printf("  プリセット: %s\n", presetNames())
 	return nil
 }
@@ -449,7 +449,7 @@ func cliGrant(s *state, args []string) error {
 		pos = append(pos, a)
 	}
 	if len(pos) != 2 {
-		return fmt.Errorf("使い方: hubctl grant <ID|名前> <プリセット|権限,...> [--replace]\n  プリセット: %s", presetNames())
+		return fmt.Errorf("使い方: shubctl grant <ID|名前> <プリセット|権限,...> [--replace]\n  プリセット: %s", presetNames())
 	}
 	perms, isPreset, err := grantSpec(pos[1])
 	if err != nil {
@@ -521,7 +521,7 @@ func cliApprovals(s *state) error {
 	}
 	fmt.Printf("承認待ち — %d 件\n", len(items))
 	printTable([]string{"ID", "依頼元", "権限", "内容", "期限"}, rows)
-	fmt.Println("\n  許可: hubctl allow <ID>   拒否: hubctl deny <ID>")
+	fmt.Println("\n  許可: shubctl allow <ID>   拒否: shubctl deny <ID>")
 	return nil
 }
 
@@ -531,7 +531,7 @@ func cliDecide(s *state, args []string, decision string) error {
 		verb = "拒否"
 	}
 	if len(args) != 1 {
-		return fmt.Errorf("使い方: hubctl %s <承認ID>", decision)
+		return fmt.Errorf("使い方: shubctl %s <承認ID>", decision)
 	}
 	items, err := s.listApprovals()
 	if err != nil {
@@ -567,7 +567,7 @@ func cliAudit(s *state, args []string) error {
 	if len(args) > 0 {
 		n, err := strconv.Atoi(args[0])
 		if err != nil || n <= 0 {
-			return fmt.Errorf("件数は正の整数で指定してください: hubctl audit [件数]")
+			return fmt.Errorf("件数は正の整数で指定してください: shubctl audit [件数]")
 		}
 		limit = n
 	}
@@ -621,13 +621,13 @@ func cliStops(s *state) error {
 	}
 	fmt.Printf("緊急停止 — %d 件\n", len(items))
 	printTable([]string{"ID", "対象", "値", "理由"}, rows)
-	fmt.Println("\n  解除: hubctl resume <停止ID>   追加: hubctl stop <all|ID|名前|権限名> [理由]")
+	fmt.Println("\n  解除: shubctl resume <停止ID>   追加: shubctl stop <all|ID|名前|権限名> [理由]")
 	return nil
 }
 
 func cliStop(s *state, args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("使い方: hubctl stop <all|ID|名前|権限名> [理由]")
+		return fmt.Errorf("使い方: shubctl stop <all|ID|名前|権限名> [理由]")
 	}
 	target := args[0]
 	reason := strings.Join(args[1:], " ")
@@ -661,13 +661,13 @@ func cliStop(s *state, args []string) error {
 	if st.Target != "" {
 		label += ": " + st.Target
 	}
-	fmt.Printf("緊急停止を追加しました: %s (ID %s)\n  解除: hubctl resume %s\n", label, st.ID, st.ID)
+	fmt.Printf("緊急停止を追加しました: %s (ID %s)\n  解除: shubctl resume %s\n", label, st.ID, st.ID)
 	return nil
 }
 
 func cliResume(s *state, args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("使い方: hubctl resume <停止ID>")
+		return fmt.Errorf("使い方: shubctl resume <停止ID>")
 	}
 	items, err := s.listStops()
 	if err != nil {
@@ -688,7 +688,7 @@ func cliResume(s *state, args []string) error {
 
 func cliApprove(s *state, args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("使い方: hubctl approve <コード>")
+		return fmt.Errorf("使い方: shubctl approve <コード>")
 	}
 	normalized, ok := hub.NormalizePairingCode(args[0])
 	if !ok {

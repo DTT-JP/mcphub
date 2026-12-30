@@ -236,9 +236,21 @@ func (h *Hub) run(r *http.Request, s *session, device, kind, summary string, arg
 		select {
 		case <-changed:
 		case <-timer.C:
-			return 202, map[string]any{"job_id": id, "state": st}, nil
+			out := map[string]any{"job_id": id, "state": st}
+			if st == "queued" {
+				if hint := h.snpQueuedHint(device, id); hint != "" {
+					out["hint"] = hint
+				}
+			}
+			return 202, out, nil
 		case <-r.Context().Done():
-			return 202, map[string]any{"job_id": id, "state": st}, nil
+			out := map[string]any{"job_id": id, "state": st}
+			if st == "queued" {
+				if hint := h.snpQueuedHint(device, id); hint != "" {
+					out["hint"] = hint
+				}
+			}
+			return 202, out, nil
 		}
 	}
 }
@@ -702,7 +714,7 @@ func (h *Hub) getJob(r *http.Request, s *session) (int, any, *apiError) {
 	}
 	h.sweepJobs()
 	id := r.PathValue("id")
-	_, state, e := h.ownJob(id, s)
+	device, state, e := h.ownJob(id, s)
 	if e != nil {
 		return 0, nil, e
 	}
@@ -728,6 +740,11 @@ func (h *Hub) getJob(r *http.Request, s *session) (int, any, *apiError) {
 		output = append(output, map[string]any{"seq": seq, "stream": stream, "data": data}) // base64になる
 	}
 	out := map[string]any{"job_id": id, "state": state, "truncated": truncated, "output": output, "next_after": from}
+	if state == "queued" {
+		if hint := h.snpQueuedHint(device, id); hint != "" {
+			out["hint"] = hint
+		}
+	}
 	if exit.Valid {
 		out["exit_code"] = exit.Int64
 	}

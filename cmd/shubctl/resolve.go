@@ -81,9 +81,9 @@ func resolveKind(items []Principal, query string, kind string) (Principal, error
 		}
 		switch kind {
 		case "device":
-			return Principal{}, fmt.Errorf("%v\nPC の一覧は `hubctl devices` で確認できます", err)
+			return Principal{}, fmt.Errorf("%v\nPC の一覧は `shubctl devices` で確認できます", err)
 		case "ai":
-			return Principal{}, fmt.Errorf("%v\nAI の一覧は `hubctl ai` で確認できます", err)
+			return Principal{}, fmt.Errorf("%v\nAI の一覧は `shubctl ai` で確認できます", err)
 		}
 		return Principal{}, err
 	}
@@ -105,7 +105,7 @@ func resolveClient(items []ClientInfo, query string) (ClientInfo, error) {
 	}
 	i, err := matchNamed(query, ns)
 	if err != nil {
-		return ClientInfo{}, fmt.Errorf("%v\nクライアントの一覧は `hubctl clients` で確認できます", err)
+		return ClientInfo{}, fmt.Errorf("%v\nクライアントの一覧は `shubctl clients` で確認できます", err)
 	}
 	return items[i], nil
 }
@@ -131,7 +131,7 @@ func resolveApproval(items []Approval, query string) (Approval, error) {
 	case 1:
 		return hits[0], nil
 	case 0:
-		return Approval{}, fmt.Errorf("承認待ち「%s」が見つかりません（`hubctl approvals` で一覧を確認してください）", q)
+		return Approval{}, fmt.Errorf("承認待ち「%s」が見つかりません（`shubctl approvals` で一覧を確認してください）", q)
 	default:
 		return Approval{}, fmt.Errorf("「%s」に一致する承認待ちが複数あります。ID を長く指定してください", q)
 	}
@@ -158,7 +158,7 @@ func resolveStop(items []Stop, query string) (Stop, error) {
 	case 1:
 		return hits[0], nil
 	case 0:
-		return Stop{}, fmt.Errorf("緊急停止「%s」が見つかりません（`hubctl stops` で一覧を確認してください）", q)
+		return Stop{}, fmt.Errorf("緊急停止「%s」が見つかりません（`shubctl stops` で一覧を確認してください）", q)
 	default:
 		return Stop{}, fmt.Errorf("「%s」に一致する緊急停止が複数あります。ID を長く指定してください", q)
 	}

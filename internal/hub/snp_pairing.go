@@ -751,7 +751,7 @@ func (h *Hub) adminSNPManifestOp(r *http.Request, s *session) (int, any, *apiErr
 	if e := decode(r, &in); e != nil {
 		return 0, nil, e
 	}
-	if in.Status != "approved" && in.Status != "rejected" && in.Status != "pending" {
+	if in.Status != "approved" && in.Status != "rejected" && in.Status != "denied" && in.Status != "pending" {
 		return 0, nil, errBad
 	}
 	res, err := h.db.Exec(`UPDATE snp_manifest_ops SET status=? WHERE node_id=? AND name=?`, in.Status, id, op)
@@ -761,6 +761,7 @@ func (h *Hub) adminSNPManifestOp(r *http.Request, s *session) (int, any, *apiErr
 	if n, _ := res.RowsAffected(); n != 1 {
 		return 0, nil, errNotFound
 	}
+	h.snpSyncDeviceProfile(id)
 	h.audit(s.ID, "snp.manifest.operation", id+"/"+op, true, in.Status)
 	return 204, nil, nil
 }
