@@ -339,9 +339,7 @@ wait_enter() {  # wait_enter "表示文"
 # ---------- 検証 ----------
 valid_public_url() {
   local u="$1"
-  [[ "$u" == *'"'* || "$u" == *''* || "$u" == *$'
-'* || "$u" == *$'
-'* ]] && return 1
+  [[ "$u" == *'"'* || "$u" == *$'\\'* || "$u" == *$'\r'* || "$u" == *$'\n'* ]] && return 1
   [[ "$u" =~ ^https://[^[:space:]]+$ ]] && return 0
   [[ "$u" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]] && return 0
   return 1
@@ -1037,17 +1035,58 @@ config_data_dir() {
 }
 
 # 更新で入れ替えるファイルの種類 (バックアップ先のファイル名 = この名前)
-UPDATE_BACKUP_KEYS=(smcphub shubctl smcphub.db smcphub.db-wal smcphub.db-shm hub.toml env)
+# mcphub.db* は v0.3.0-Suzume.1 までの旧 DB 名。.2 への更新で smcphub.db へ移す前にここで退避し、
+# 起動に失敗したときは旧名のまま戻せるようにする (サービス停止中にだけ見る)。
+UPDATE_BACKUP_KEYS=(smcphub shubctl smcphub.db smcphub.db-wal smcphub.db-shm mcphub.db mcphub.db-wal mcphub.db-shm hub.toml env)
 
 # バックアップ名 (キー) から実際のパスを返す。$1=キー $2=data_dir
 update_target_path() {
   case "$1" in
     smcphub|shubctl)                         printf '%s/%s' "$BIN_DIR" "$1" ;;
-    smcphub.db|smcphub.db-wal|smcphub.db-shm) printf '%s/%s' "$2" "$1" ;;
+    smcphub.db|smcphub.db-wal|smcphub.db-shm|mcphub.db|mcphub.db-wal|mcphub.db-shm) printf '%s/%s' "$2" "$1" ;;
     hub.toml)                              printf '%s' "$CONF_FILE" ;;
     env)                                   printf '%s' "$ENV_FILE" ;;
     *) return 1 ;;
   esac
+}
+
+# v0.3.0-Suzume.1 は DB を data_dir/mcphub.db に作っていた (.2 から smcphub.db)。
+# 更新でサービスを止めている間に限り、旧名があって新名が無いときだけ smcphub.db へ移す。
+# 権限は 600・所有者はサービスユーザーに揃える (同じフォルダの中なので mv で中身はそのまま)。
+# 見るのは $1 (data_dir) の中だけ。移したときは info を出して 0、不要なときも 0、失敗は 1。
+migrate_legacy_db_name() {
+  local data_dir="$1" old new ext src dst moved=0
+  old="$data_dir/mcphub.db"
+  new="$data_dir/smcphub.db"
+  if [[ ! -f "$old" ]]; then
+    return 0
+  fi
+  if [[ -e "$new" ]]; then
+    warn "旧 DB ($old) と新しい DB ($new) の両方があるため、旧 DB は移しません (使うのは smcphub.db)。"
+    return 0
+  fi
+  for ext in "" "-wal" "-shm"; do
+    src="$old$ext"
+    dst="$new$ext"
+    [[ -f "$src" ]] || continue
+    if [[ -e "$dst" ]]; then
+      err "移行先にファイルが既にあります: $dst"
+      return 1
+    fi
+    if ! mv -f "$src" "$dst"; then
+      err "旧 DB を移せませんでした: $src -> $dst"
+      return 1
+    fi
+    chmod 600 "$dst" 2>/dev/null || true
+    if [[ -n "${SERVICE_USER:-}" ]]; then
+      chown "$SERVICE_USER:$SERVICE_USER" "$dst" 2>/dev/null || true
+    fi
+    moved=1
+  done
+  if [[ "$moved" -eq 1 ]]; then
+    info "旧 DB 名 (mcphub.db) を smcphub.db へ自動移行しました"
+  fi
+  return 0
 }
 
 # 更新前の状態 (バイナリ・DB (-wal/-shm 含む)・設定・env) を $1 に退避する。$2=data_dir。
@@ -1215,6 +1254,17 @@ do_update() {
   fi
   backup_dir="$LAST_BACKUP_DIR"
   ok "今のバイナリ・DB・設定をバックアップしました: $backup_dir"
+
+  # ---- 旧 DB 名 (v0.3.0-Suzume.1 の mcphub.db) を smcphub.db へ移す ----
+  # サービス停止中・新バイナリを起動する前に、data_dir の中だけを見て移す。
+  if ! migrate_legacy_db_name "$data_dir"; then
+    err "旧 DB 名 (mcphub.db) から smcphub.db への移行に失敗しました。"
+    stop_service || true
+    if restore_update_state "$backup_dir" "$data_dir" && start_service; then
+      die "更新を中止し、元の DB とサービスに戻しました。バックアップ: $backup_dir"
+    fi
+    die "移行に失敗し、元に戻せませんでした。バックアップ: $backup_dir"
+  fi
 
   # ---- バイナリを入れ替える ----
   local replace_ok=1 name

@@ -16,7 +16,7 @@ import (
 
 // pairUsageText は mcphub pair の使い方。
 func pairUsageText() string {
-	return "使い方: mcphub [-config hub.toml] pair <8文字のコード>\n  例: mcphub -config /etc/mcphub/hub.toml pair ABCD-2345"
+	return "使い方: smcphub [-config hub.toml] pair <8文字のコード>\n  例: smcphub -config /etc/smcphub/hub.toml pair ABCD-2345"
 }
 
 // readPairCodeArg は引数からコードを取り出す。引数省略時は TTY のときだけ対話入力する。
@@ -76,7 +76,7 @@ func runPair(cfgPath string, args []string, in io.Reader, stdinTTY bool, out io.
 	if err := dropPrivilegesToDataDirOwner(c.DataDir); err != nil {
 		return fmt.Errorf("data_dir の所有者に権限を降格できませんでした: %w", err)
 	}
-	h, err := hub.Open(filepath.Join(c.DataDir, "mcphub.db"))
+	h, err := hub.Open(filepath.Join(c.DataDir, "smcphub.db"))
 	if err != nil {
 		return errors.New(formatDBOpenError(cfgPath, c.DataDir, err))
 	}

@@ -263,6 +263,23 @@ func TestCallFullRetries429WithFreshChallenge(t *testing.T) {
 	}
 }
 
+// ---- 設定ファイルの場所 (旧 hubctl と共存する) ----
+
+// shubctl の client.json は <UserConfigDir>/smcphub/client.json。
+// 旧 hubctl の mcphub/client.json を読むと、古い Hub (v0.2.2) の URL がそのまま使われてしまう。
+func TestClientConfigPathIsSmcpHub(t *testing.T) {
+	p := file()
+	if filepath.Base(p) != "client.json" {
+		t.Fatalf("file() = %q, want .../client.json", p)
+	}
+	if got := filepath.Base(filepath.Dir(p)); got != "smcphub" {
+		t.Fatalf("file() のディレクトリ = %q, want smcphub (旧 hubctl の mcphub と共有しない): %q", got, p)
+	}
+	if !strings.HasSuffix(filepath.ToSlash(p), "/smcphub/client.json") {
+		t.Fatalf("file() = %q, want .../smcphub/client.json", p)
+	}
+}
+
 // ---- URL の末尾スラッシュ ----
 
 // 古い client.json に残っていた末尾 / 付きの URL でも //api/... にならないこと。

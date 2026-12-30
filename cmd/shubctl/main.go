@@ -66,6 +66,16 @@ type state struct {
 	pinFunc func() (string, error) // nil なら端末から PIN を読む
 }
 
+// firstEnv は env の中から最初の空でない値を返す (SMCPHUB_* を先に見て、旧 MCPHUB_* にも対応)。
+func firstEnv(names ...string) string {
+	for _, n := range names {
+		if v := strings.TrimSpace(os.Getenv(n)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func must[T any](v T, err error) T {
 	if err != nil {
 		log.Fatal(err)
@@ -73,8 +83,11 @@ func must[T any](v T, err error) T {
 	return v
 }
 
+// file は shubctl の設定 (client.json) を置く場所。
+// 旧 hubctl (Suzume 前) の <UserConfigDir>/mcphub/client.json とは別にしてある
+// (同じファイルを読むと、古い Hub の URL で古いサーバーに繋がってしまう)。
 func file() string {
-	return filepath.Join(must(os.UserConfigDir()), "mcphub", "client.json")
+	return filepath.Join(must(os.UserConfigDir()), "smcphub", "client.json")
 }
 
 func (s *state) save() {
@@ -496,7 +509,7 @@ func runPair(rawURL, name string, deprecated bool) error {
 	fmt.Printf("        %s\n", code)
 	fmt.Println()
 	fmt.Println("  承認するには:")
-	fmt.Printf("    1台目 (Owner 不在):  サーバーで  sudo -u mcphub mcphub -config /etc/mcphub/hub.toml pair %s\n", code)
+	fmt.Printf("    1台目 (Owner 不在):  サーバーで  sudo -u smcphub smcphub -config /etc/smcphub/hub.toml pair %s\n", code)
 	fmt.Printf("    2台目以降:           既存の端末で  hubctl approve %s\n", code)
 	fmt.Println("                         (既存の WebUI の「8文字コードで承認」でも可)")
 	fmt.Println("==================================================")

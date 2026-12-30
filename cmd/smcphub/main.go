@@ -48,11 +48,23 @@ func usageText() string {
   help       このヘルプを表示`
 }
 
+// firstEnv は env の中から最初の空でない値を返す (SMCPHUB_* を先に見て、旧 MCPHUB_* にも対応)。
+func firstEnv(names ...string) string {
+	for _, n := range names {
+		if v := strings.TrimSpace(os.Getenv(n)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func resolveConfigPath(flagVal string, explicitlySet bool) string {
 	if explicitlySet {
 		return flagVal
 	}
-	if env := strings.TrimSpace(os.Getenv("MCPHUB_CONFIG")); env != "" {
+	// Suzume 版は SMCPHUB_CONFIG だけを見る (旧 mcphub の MCPHUB_CONFIG を拾って
+	// 古いサーバーの設定を読まないようにする)。
+	if env := strings.TrimSpace(os.Getenv("SMCPHUB_CONFIG")); env != "" {
 		return env
 	}
 	if _, err := os.Stat(flagVal); err == nil {
@@ -87,7 +99,7 @@ func runStatus(cfgPath string) error {
 	fmt.Printf("待受: %s\n", c.Listen)
 	fmt.Printf("public_url: %s\n", c.PublicURL)
 	fmt.Printf("data_dir: %s\n", c.DataDir)
-	dbPath := filepath.Join(c.DataDir, "mcphub.db")
+	dbPath := filepath.Join(c.DataDir, "smcphub.db")
 	if fi, err := os.Stat(dbPath); err == nil {
 		fmt.Printf("DB: %s (%d bytes)\n", dbPath, fi.Size())
 	} else {
@@ -192,7 +204,7 @@ func main() {
 		}
 	}
 
-	path := flag.String("config", "/etc/mcphub/hub.toml", "hub.toml のパス")
+	path := flag.String("config", "/etc/smcphub/hub.toml", "hub.toml のパス")
 	flag.Parse()
 	explicitCfg := false
 	flag.Visit(func(f *flag.Flag) {
@@ -250,7 +262,7 @@ func main() {
 	if err := os.MkdirAll(c.DataDir, 0o700); err != nil {
 		log.Fatal(formatDBOpenError(cfgPath, c.DataDir, err))
 	}
-	h, err := hub.Open(filepath.Join(c.DataDir, "mcphub.db"))
+	h, err := hub.Open(filepath.Join(c.DataDir, "smcphub.db"))
 	if err != nil {
 		log.Fatal(formatDBOpenError(cfgPath, c.DataDir, err))
 	}
@@ -303,8 +315,8 @@ func isTTY(f *os.File) bool {
 }
 
 func updateVersionMarker(version string) {
-	const versionFile = "/etc/mcphub/VERSION"
-	if _, err := os.Stat("/etc/mcphub"); err != nil {
+	const versionFile = "/etc/smcphub/VERSION"
+	if _, err := os.Stat("/etc/smcphub"); err != nil {
 		return
 	}
 	v := strings.TrimSpace(version)
@@ -343,10 +355,10 @@ func restartMcphubIfActive() {
 
 func runSelfUpdate(args []string) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
-	manifestURL := fs.String("manifest", os.Getenv("MCPHUB_UPDATE_MANIFEST"), "更新マニフェストの HTTPS URL (省略時は DTT-JP/mcphub Releases)")
+	manifestURL := fs.String("manifest", firstEnv("SMCPHUB_UPDATE_MANIFEST", "MCPHUB_UPDATE_MANIFEST"), "更新マニフェストの HTTPS URL (省略時は DTT-JP/mcphub Releases)")
 	checkOnly := fs.Bool("check", false, "確認のみ（更新は適用しない）")
 	yes := fs.Bool("yes", false, "確認を省略して適用")
-	pubKey := fs.String("pubkey", os.Getenv("MCPHUB_UPDATE_PUBKEY"), "Ed25519 公開鍵 (hex、任意)")
+	pubKey := fs.String("pubkey", firstEnv("SMCPHUB_UPDATE_PUBKEY", "MCPHUB_UPDATE_PUBKEY"), "Ed25519 公開鍵 (hex、任意)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -395,7 +407,7 @@ func runSelfUpdate(args []string) error {
 		}
 	}
 	if effectivePub == "" {
-		fmt.Fprintln(os.Stderr, "警告: Ed25519 公開鍵 (--pubkey / MCPHUB_UPDATE_PUBKEY) が未指定のため、HTTPS と SHA-256 のみで検証します。")
+		fmt.Fprintln(os.Stderr, "警告: Ed25519 公開鍵 (--pubkey / SMCPHUB_UPDATE_PUBKEY) が未指定のため、HTTPS と SHA-256 のみで検証します。")
 	}
 	if err := selfupdate.ApplyManifest(m, hubVersion, effectivePub, opts); err != nil {
 		return err

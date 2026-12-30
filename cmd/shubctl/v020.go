@@ -1057,10 +1057,10 @@ func intField(m map[string]any, k string) int {
 
 func cliUpdate(args []string) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
-	manifestURL := fs.String("manifest", os.Getenv("MCPHUB_UPDATE_MANIFEST"), "更新マニフェストの HTTPS URL (省略時は DTT-JP/mcphub Releases)")
+	manifestURL := fs.String("manifest", firstEnv("SMCPHUB_UPDATE_MANIFEST", "MCPHUB_UPDATE_MANIFEST"), "更新マニフェストの HTTPS URL (省略時は DTT-JP/mcphub Releases)")
 	checkOnly := fs.Bool("check", false, "確認のみ（更新は適用しない）")
 	yes := fs.Bool("yes", false, "確認プロンプトを省略して適用")
-	pubKey := fs.String("pubkey", os.Getenv("MCPHUB_UPDATE_PUBKEY"), "Ed25519 公開鍵 (hex、任意)")
+	pubKey := fs.String("pubkey", firstEnv("SMCPHUB_UPDATE_PUBKEY", "MCPHUB_UPDATE_PUBKEY"), "Ed25519 公開鍵 (hex、任意)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1103,7 +1103,7 @@ func cliUpdate(args []string) error {
 		}
 	}
 	if effectivePub == "" {
-		fmt.Fprintln(os.Stderr, "警告: Ed25519 公開鍵 (--pubkey / MCPHUB_UPDATE_PUBKEY) が未指定のため、HTTPS と SHA-256 のみで検証します。")
+		fmt.Fprintln(os.Stderr, "警告: Ed25519 公開鍵 (--pubkey / SMCPHUB_UPDATE_PUBKEY) が未指定のため、HTTPS と SHA-256 のみで検証します。")
 	}
 	if err := selfupdate.ApplyManifest(m, Version, effectivePub, opts); err != nil {
 		return err
@@ -1126,8 +1126,8 @@ func cliUpdate(args []string) error {
 				v = "v" + v
 			}
 			if v != "" {
-				if _, etcErr := os.Stat("/etc/mcphub"); etcErr == nil {
-					_ = os.WriteFile("/etc/mcphub/VERSION", []byte(v+"\n"), 0o644)
+				if _, etcErr := os.Stat("/etc/smcphub"); etcErr == nil {
+					_ = os.WriteFile("/etc/smcphub/VERSION", []byte(v+"\n"), 0o644)
 				}
 			}
 			if os.Geteuid() == 0 {

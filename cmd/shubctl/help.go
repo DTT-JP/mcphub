@@ -198,7 +198,7 @@ func helpText() string {
 		"    全クライアントを失効させ、この端末の client.json を削除してから",
 		"    `hubctl pair <URL> <名前>` で新しい英数字 8 文字コード (XXXX-XXXX) を表示し、",
 		"    サーバーで `mcphub pair XXXX-XXXX` を実行して登録し直します（既存クライアントは失効します）。",
-		"    client.json の場所: Windows は %AppData%\\mcphub\\client.json、Linux は ~/.config/mcphub/client.json",
+		"    client.json の場所: Windows は %AppData%\\smcphub\\client.json、Linux は ~/.config/smcphub/client.json",
 		"  ・「本人確認が必要です (reauth_required)」: hubctl が自動で PIN を聞き直します。",
 		"  ・401 になる: トークン期限切れ・失効。自動でログインし直します（PIN を1回）。",
 		"  ・「最後の1台です」: 唯一のクライアントは削除できません。サーバー側の `mcphub recover` を使います。",

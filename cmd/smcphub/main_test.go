@@ -18,6 +18,22 @@ import (
 	"mcphub/internal/hub"
 )
 
+// SMCPHUB_* を先に見て、空のときだけ旧 MCPHUB_* に落ちる (v0.3.0-Suzume.2)。
+func TestFirstEnvPrefersSmcpHub(t *testing.T) {
+	t.Setenv("SMCPHUB_UPDATE_MANIFEST", "https://smcp.dttjp.com/update.json")
+	t.Setenv("MCPHUB_UPDATE_MANIFEST", "https://old.example/update.json")
+	if got := firstEnv("SMCPHUB_UPDATE_MANIFEST", "MCPHUB_UPDATE_MANIFEST"); got != "https://smcp.dttjp.com/update.json" {
+		t.Errorf("firstEnv = %q, want SMCPHUB_UPDATE_MANIFEST", got)
+	}
+	t.Setenv("SMCPHUB_UPDATE_MANIFEST", "")
+	if got := firstEnv("SMCPHUB_UPDATE_MANIFEST", "MCPHUB_UPDATE_MANIFEST"); got != "https://old.example/update.json" {
+		t.Errorf("firstEnv (fallback) = %q, want MCPHUB_UPDATE_MANIFEST", got)
+	}
+	if got := firstEnv("SMCPHUB_UPDATE_PUBKEY", "MCPHUB_UPDATE_PUBKEY"); got != "" {
+		t.Errorf("firstEnv (none) = %q, want empty", got)
+	}
+}
+
 func TestCheckDataDirWritableExistingDir(t *testing.T) {
 	dir := t.TempDir()
 	if err := checkDataDirWritable(dir); err != nil {
@@ -54,7 +70,7 @@ func TestCheckDataDirWritableAncestorIsFile(t *testing.T) {
 // Owner 権限の強制付与 → ポーリングで端末トークン取得、までを一通り確認する。
 func TestMcphubPairRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "mcphub.db")
+	dbPath := filepath.Join(dir, "smcphub.db")
 	h, err := hub.Open(dbPath)
 	if err != nil {
 		t.Fatalf("hub.Open: %v", err)

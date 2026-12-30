@@ -288,6 +288,46 @@ out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
 check "release_base は VERSION=latest のままなら失敗する (rc=$rc)" \
   "$([[ $rc -ne 0 ]] && contains "$out" 'latest' && echo 0 || echo 1)"
 
+
+# ---- valid_public_url: https とループバック http だけを通し、改行・CR・バックスラッシュ・引用符・空白を弾く ----
+for url_case in 'https://smcp.dttjp.com' 'https://mcp.example.com:8443/sub' 'http://127.0.0.1:8797' 'http://localhost:8797'; do
+  if valid_public_url "$url_case"; then rc=0; else rc=1; fi
+  check "valid_public_url は '$url_case' を許可 (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
+done
+for url_case in 'http://smcp.dttjp.com' 'https://smcp.dttjp.com"bad' 'https://smcp.dttjp.com\bad' \
+                'https://smcp.dttjp.com bad' '' \
+                $'https://smcp.dttjp.com\n' $'https://smcp.dttjp.com\r' $'https://smcp.dttjp.com\r\nbad'; do
+  if valid_public_url "$url_case"; then rc=0; else rc=1; fi
+  check "valid_public_url は ${url_case@Q} を拒否 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+done
+
+# shub.sh 側の valid_public_url も同じ判定 (改行/CR/バックスラッシュ/引用符/空白を弾く)
+out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
+  bad=0
+  for url_case in 'https://smcp.dttjp.com' 'https://mcp.example.com:8443/sub' 'http://127.0.0.1:8797' 'http://localhost:8797'; do
+    valid_public_url "$url_case" || bad=1
+  done
+  for url_case in 'http://smcp.dttjp.com' 'https://smcp.dttjp.com"bad' 'https://smcp.dttjp.com\bad' \
+                  'https://smcp.dttjp.com bad' '' \
+                  $'https://smcp.dttjp.com\n' $'https://smcp.dttjp.com\r' $'https://smcp.dttjp.com\r\nbad'; do
+    if valid_public_url "$url_case"; then bad=1; fi
+  done
+  echo "$bad"
+) 2>&1 )
+check "shub.sh の valid_public_url も同じ許可/拒否 (bad=$out)" "$([[ "$out" == '0' ]] && echo 0 || echo 1)"
+
+# 修正後の条件が 1 行で書かれている (壊れた *''* や $'...' の中の生改行が無い)
+expected_url_line=$(cat <<'EOF'
+  [[ "$u" == *'"'* || "$u" == *$'\\'* || "$u" == *$'\r'* || "$u" == *$'\n'* ]] && return 1
+EOF
+)
+for s in hub.sh shub.sh; do
+  check "$s の valid_public_url は引用符・バックスラッシュ・CR・LF を 1 行の条件で弾く" \
+    "$(grep -qxF -- "$expected_url_line" "$HERE/$s" && echo 0 || echo 1)"
+  check "$s に壊れた *''* が残っていない" \
+    "$(grep -qF -- "*''*" "$HERE/$s" && echo 1 || echo 0)"
+done
+
 # ---- 非 root でも hub.sh status が動く ----
 out=$(bash "$HERE/hub.sh" status 2>&1)
 rc=$?
@@ -676,6 +716,111 @@ check "update.sh は開始の案内文を出す" \
   "$(contains "$(bash "$HERE/update.sh" --help 2>&1)" 'MCP Hub 更新スクリプト' && echo 0 || echo 1)"
 check "remove.sh は開始の案内文を出す" \
   "$(contains "$(bash "$HERE/remove.sh" --help 2>&1)" 'MCP Hub 削除スクリプト' && echo 0 || echo 1)"
+
+
+# ---- Suzume: v0.3.0-Suzume.1 の旧 DB 名 (mcphub.db) を v0.3.0-Suzume.2 で smcphub.db へ移す ----
+# 1) 直接: mcphub.db (+ -wal / -shm) が smcphub.db へ移り、中身と権限 600 が保たれる。data_dir の外は触らない
+mig1=$(mktemp -d)
+printf 'legacy-db\n' > "$mig1/mcphub.db"; chmod 600 "$mig1/mcphub.db"
+printf 'legacy-wal\n' > "$mig1/mcphub.db-wal"; chmod 600 "$mig1/mcphub.db-wal"
+printf 'legacy-shm\n' > "$mig1/mcphub.db-shm"; chmod 600 "$mig1/mcphub.db-shm"
+mkdir -p "$mig1/other"
+printf 'leave-me\n' > "$mig1/other/mcphub.db"
+out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
+  SERVICE_USER=""
+  migrate_legacy_db_name "$mig1"
+) 2>&1 ); rc=$?
+check "migrate_legacy_db_name は旧 DB 名を移して rc=0 (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
+check "mcphub.db は smcphub.db へ移っている" \
+  "$([[ ! -e "$mig1/mcphub.db" && "$(file_text "$mig1/smcphub.db")" == 'legacy-db' ]] && echo 0 || echo 1)"
+check "mcphub.db-wal は smcphub.db-wal へ移っている" \
+  "$([[ ! -e "$mig1/mcphub.db-wal" && "$(file_text "$mig1/smcphub.db-wal")" == 'legacy-wal' ]] && echo 0 || echo 1)"
+check "mcphub.db-shm は smcphub.db-shm へ移っている" \
+  "$([[ ! -e "$mig1/mcphub.db-shm" && "$(file_text "$mig1/smcphub.db-shm")" == 'legacy-shm' ]] && echo 0 || echo 1)"
+check "移した DB の権限は 600 (実際: $(file_mode "$mig1/smcphub.db") / $(file_mode "$mig1/smcphub.db-wal"))" \
+  "$([[ "$(file_mode "$mig1/smcphub.db")" == '600' && "$(file_mode "$mig1/smcphub.db-wal")" == '600' ]] && echo 0 || echo 1)"
+check "移行したことを info で伝える" "$(contains "$out" '旧 DB 名 (mcphub.db) を smcphub.db へ自動移行しました' && echo 0 || echo 1)"
+check "data_dir の外 (other/mcphub.db) には触れない" \
+  "$([[ "$(file_text "$mig1/other/mcphub.db")" == 'leave-me' ]] && echo 0 || echo 1)"
+rm -rf "$mig1"
+
+# 2) smcphub.db が既にあるときは移さない (上書きしない)
+mig2=$(mktemp -d)
+printf 'old\n' > "$mig2/mcphub.db"; chmod 600 "$mig2/mcphub.db"
+printf 'current\n' > "$mig2/smcphub.db"; chmod 600 "$mig2/smcphub.db"
+out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
+  SERVICE_USER=""
+  migrate_legacy_db_name "$mig2"
+) 2>&1 ); rc=$?
+check "smcphub.db があるときは移さない (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
+check "smcphub.db の中身はそのまま" "$([[ "$(file_text "$mig2/smcphub.db")" == 'current' ]] && echo 0 || echo 1)"
+check "mcphub.db もそのまま残る" "$([[ "$(file_text "$mig2/mcphub.db")" == 'old' ]] && echo 0 || echo 1)"
+rm -rf "$mig2"
+
+# 3) do_update (v0.3.0-Suzume.1 -> v0.3.0-Suzume.2): サービス停止中に移行し、バックアップにも旧 DB が残る
+udm=$(mktemp -d)
+mkdir -p "$udm/bin" "$udm/etc" "$udm/data" "$udm/backups"
+printf 'old-smcphub\n' > "$udm/bin/smcphub"; chmod 755 "$udm/bin/smcphub"
+printf 'old-shubctl\n' > "$udm/bin/shubctl"; chmod 750 "$udm/bin/shubctl"
+printf 'v0.3.0-Suzume.1\n' > "$udm/etc/VERSION"
+printf 'listen = "127.0.0.1:8797"\ndata_dir = "%s"\n' "$udm/data" > "$udm/etc/hub.toml"; chmod 644 "$udm/etc/hub.toml"
+printf 'LEGACY_DB\n' > "$udm/data/mcphub.db"; chmod 600 "$udm/data/mcphub.db"
+printf 'LEGACY_WAL\n' > "$udm/data/mcphub.db-wal"; chmod 600 "$udm/data/mcphub.db-wal"
+out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
+  BIN_DIR="$udm/bin"; ETC_DIR="$udm/etc"; CONF_FILE="$udm/etc/hub.toml"; ENV_FILE="$udm/etc/env"
+  VERSION_FILE="$udm/etc/VERSION"; BACKUP_ROOT="$udm/backups"; UNIT_FILE="$udm/smcphub.service"; SERVICE_USER=""
+  VERSION="v0.3.0-Suzume.2"; NON_INTERACTIVE=1; ASSUME_YES=1
+  fetch_release_binaries() { mkdir -p "$1"; printf 'new-smcphub\n' > "$1/smcphub"; chmod 755 "$1/smcphub"; printf 'new-shubctl\n' > "$1/shubctl"; chmod 755 "$1/shubctl"; }
+  systemd_available() { return 1; }
+  stop_service() { echo stop >> "$udm/calls"; return 0; }
+  start_service() { echo start >> "$udm/calls"; return 0; }
+  do_update
+) 2>&1 ); rc=$?
+check "do_update (.1 -> .2) は rc=0 (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
+check "do_update が旧 DB を smcphub.db へ移している" \
+  "$([[ ! -e "$udm/data/mcphub.db" && "$(file_text "$udm/data/smcphub.db")" == 'LEGACY_DB' ]] && echo 0 || echo 1)"
+check "do_update が -wal も smcphub.db-wal へ移している" \
+  "$([[ ! -e "$udm/data/mcphub.db-wal" && "$(file_text "$udm/data/smcphub.db-wal")" == 'LEGACY_WAL' ]] && echo 0 || echo 1)"
+check "移行後の smcphub.db は権限 600 (実際: $(file_mode "$udm/data/smcphub.db"))" \
+  "$([[ "$(file_mode "$udm/data/smcphub.db")" == '600' ]] && echo 0 || echo 1)"
+check "do_update は移行を info で伝える" \
+  "$(contains "$out" '旧 DB 名 (mcphub.db) を smcphub.db へ自動移行しました' && echo 0 || echo 1)"
+bdir=$(find "$udm/backups" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+check "バックアップに移行前の mcphub.db が残る" \
+  "$([[ -n "$bdir" && "$(file_text "$bdir/mcphub.db")" == 'LEGACY_DB' ]] && echo 0 || echo 1)"
+check "サービスは停止 → 再開の順 (calls: $(tr '\n' ' ' < "$udm/calls" 2>/dev/null))" \
+  "$([[ "$(head -n 1 "$udm/calls" 2>/dev/null)" == 'stop' && "$(tail -n 1 "$udm/calls" 2>/dev/null)" == 'start' ]] && echo 0 || echo 1)"
+rm -rf "$udm"
+
+# 4) 起動に失敗したら、移した DB を旧名 (mcphub.db) に戻し、smcphub.db を消す
+udr=$(mktemp -d)
+mkdir -p "$udr/bin" "$udr/etc" "$udr/data" "$udr/backups"
+printf 'old-smcphub\n' > "$udr/bin/smcphub"; chmod 755 "$udr/bin/smcphub"
+printf 'old-shubctl\n' > "$udr/bin/shubctl"; chmod 750 "$udr/bin/shubctl"
+printf 'v0.3.0-Suzume.1\n' > "$udr/etc/VERSION"
+printf 'listen = "127.0.0.1:8797"\ndata_dir = "%s"\n' "$udr/data" > "$udr/etc/hub.toml"; chmod 644 "$udr/etc/hub.toml"
+printf 'LEGACY_DB\n' > "$udr/data/mcphub.db"; chmod 600 "$udr/data/mcphub.db"
+out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
+  BIN_DIR="$udr/bin"; ETC_DIR="$udr/etc"; CONF_FILE="$udr/etc/hub.toml"; ENV_FILE="$udr/etc/env"
+  VERSION_FILE="$udr/etc/VERSION"; BACKUP_ROOT="$udr/backups"; UNIT_FILE="$udr/smcphub.service"; SERVICE_USER=""
+  VERSION="v0.3.0-Suzume.2"; NON_INTERACTIVE=1; ASSUME_YES=1
+  fetch_release_binaries() { mkdir -p "$1"; printf 'new-smcphub\n' > "$1/smcphub"; chmod 755 "$1/smcphub"; printf 'new-shubctl\n' > "$1/shubctl"; chmod 755 "$1/shubctl"; }
+  systemd_available() { return 1; }
+  stop_service() { return 0; }
+  start_n=0
+  start_service() {
+    start_n=$((start_n + 1))
+    if [[ "$start_n" -eq 1 ]]; then return 1; fi
+    return 0
+  }
+  do_update
+) 2>&1 ); rc=$?
+check "起動失敗時 (旧 DB 移行後) は rc=1 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+check "起動失敗時は mcphub.db に戻り smcphub.db は消える" \
+  "$([[ "$(file_text "$udr/data/mcphub.db")" == 'LEGACY_DB' && ! -e "$udr/data/smcphub.db" ]] && echo 0 || echo 1)"
+check "起動失敗時は旧バイナリに戻る" \
+  "$([[ "$(file_text "$udr/bin/smcphub")" == 'old-smcphub' ]] && echo 0 || echo 1)"
+rm -rf "$udr"
 
 if [[ "$FAILS" -ne 0 ]]; then
   echo "FAILED: $FAILS 件" >&2
