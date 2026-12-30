@@ -150,8 +150,21 @@ func snpLegacyToSNP(kind string, args map[string]any) (string, map[string]any, b
 			out["max_width"] = int(mw)
 		}
 		if live, _ := args["live"].(bool); live {
+			// 連続ライブ: 1 ジョブで fps 枚/秒を連続配信する (旧実装は 1 ジョブ 1 枚で
+			// フル往復のオーバーヘッドに頭打ちされ 2 fps しか出なかった)。
+			// ジョブの寿命は liveJobStreamSec 秒ぶんのフレーム数で区切り、視聴が
+			// 続く限り Hub が次の連続ジョブへ透明に張り直す。
 			out["live"] = true
-			out["live_options"] = map[string]any{"fps": 5, "max_frames": 1}
+			fps := liveDefaultFPS
+			if v, ok := num("fps"); ok && v > 0 {
+				fps = int(v)
+			}
+			fps = clampLiveFPS(fps)
+			maxFrames := fps * liveJobStreamSec
+			if v, ok := num("max_frames"); ok && v >= 1 {
+				maxFrames = int(v)
+			}
+			out["live_options"] = map[string]any{"fps": fps, "max_frames": maxFrames}
 		}
 		return "std.desktop.screenshot", out, true
 	case "window_elements":

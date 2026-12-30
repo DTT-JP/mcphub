@@ -34,6 +34,24 @@ func TestFirstEnvPrefersSmcpHub(t *testing.T) {
 	}
 }
 
+// v0.3.0-Suzume.6: `smcphub --version` は「smcphub v<版>」と自己名称を出す。
+// 旧表記の「mcphub v...」は shubctl 等と揃っていなかった。
+func TestVersionLineUsesSmcphubName(t *testing.T) {
+	if got, want := versionLine(), "smcphub v"+hub.Version; got != want {
+		t.Fatalf("versionLine() = %q, want %q", got, want)
+	}
+	if strings.HasPrefix(versionLine(), "mcphub") {
+		t.Fatalf("versionLine() must not call itself mcphub: %q", versionLine())
+	}
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(src), `"mcphub v"`) || strings.Contains(string(src), `"mcphub v%s`) {
+		t.Fatalf("main.go still prints the old mcphub v self name")
+	}
+}
+
 func TestCheckDataDirWritableExistingDir(t *testing.T) {
 	dir := t.TempDir()
 	if err := checkDataDirWritable(dir); err != nil {

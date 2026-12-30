@@ -56,14 +56,58 @@ func writeVersionFile(dir, ver string) {
 	_ = os.WriteFile(filepath.Join(dir, "version.txt"), []byte(v+"\n"), 0o644)
 }
 
+// psSingleQuote escapes a literal for a PowerShell single-quoted string.
+func psSingleQuote(s string) string {
+	return strings.ReplaceAll(s, "'", "''")
+}
+
+// restartScriptBody builds the PowerShell script that waits for this process
+// (the given PID) to exit and then restarts the agent.
+//
+// 旧 .cmd は tasklist の一覧を find に通して終了を待っていたが、
+// 出力の部分一致・パイプ・コマンドの有無で誤判定やハングが起き、旧 PID (4104) が
+// もう存在しないのに find が待ち続ける実機バグになった。また timeout コマンドは
+// GUI アプリ (windowsgui) からの cmd ではコンソール入力が無いため即失敗する。
+// ここでは PowerShell の Get-Process -Id <pid> (完全一致・パイプなし) を短い間隔で
+// 上限 60 秒まで見張り、必ず抜けてから schtasks /Run を試し、駄目なら exe を起動する。
+// スクリプト自身は finally で確実に削除する。
+func restartScriptBody(pid int, taskName, exe, dir string) string {
+	args := psSingleQuote(`-dir "` + dir + `" -elevated-launch`)
+	return fmt.Sprintf(`$ErrorActionPreference = 'SilentlyContinue'
+`+
+		`try {
+`+
+		`  $deadline = (Get-Date).AddSeconds(60)
+`+
+		`  while ((Get-Date) -lt $deadline) {
+`+
+		`    if (-not (Get-Process -Id %d -ErrorAction SilentlyContinue)) { break }
+`+
+		`    Start-Sleep -Milliseconds 250
+`+
+		`  }
+`+
+		`  $null = & schtasks.exe /Run /TN '%s' 2>&1
+`+
+		`  if ($LASTEXITCODE -ne 0) {
+`+
+		`    Start-Process -FilePath '%s' -ArgumentList '%s'
+`+
+		`  }
+`+
+		`} finally {
+`+
+		`  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+`+
+		`}
+`, pid, psSingleQuote(taskName), psSingleQuote(exe), args)
+}
+
 // restartAgentViaTask schedules a delayed restart so this process can exit first.
 //
-// 旧実装の `timeout /T 2 /NOBREAK` は、GUI アプリ (windowsgui) から起動した cmd には
-// コンソール入力が無いため「Input redirection is not supported」で即座に失敗し、
-// 待たずに schtasks /Run を呼んでしまっていた。タスクは複数起動を禁止 (IgnoreNew)
-// しているので、旧プロセスがまだ動いている間の /Run は無視され、終了後は
-// エージェントが上がらないままになる。ここでは一時的な .cmd で、この PID が
+// 一時的な sagent-restart-<pid>.ps1 を powershell.exe で起動し、この PID が
 // 消えるまで確実に待ってから、タスクがあり 1 ならタスクを、無ければ exe を起動し直す。
+// (cmd も timeout も tasklist と find のパイプも使わない)
 // updateDir returns the configured state directory (the -dir flag), falling
 // back to the executable's folder when the updater is used standalone.
 func updateDir() string {
@@ -82,23 +126,18 @@ func restartAgentViaTask() error {
 	if err != nil {
 		return err
 	}
-	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("sagent-restart-%d.cmd", os.Getpid()))
-	pid := os.Getpid()
-	script := fmt.Sprintf("@echo off\r\n"+
-		"for /L %%%%i in (1,1,120) do (\r\n"+
-		"  tasklist /FI \"PID eq %d\" /NH 2>NUL | find \"%d\" >NUL\r\n"+
-		"  if errorlevel 1 goto run\r\n"+
-		"  ping -n 2 127.0.0.1 >NUL\r\n"+
-		")\r\n"+
-		":run\r\n"+
-		"schtasks /Run /TN %s >NUL 2>&1\r\n"+
-		"if errorlevel 1 start \"\" \"%s\" -dir \"%s\" -elevated-launch\r\n"+
-		"del \"%%%%~f0\" >NUL 2>&1\r\n",
-		pid, pid, autostartTaskName, exe, dir)
+	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("sagent-restart-%d.ps1", os.Getpid()))
+	script := "\ufeff" + restartScriptBody(os.Getpid(), autostartTaskName, exe, dir)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
 		return err
 	}
-	cmd := exec.Command("cmd.exe", "/C", scriptPath)
+	ps := "powershell.exe"
+	if root := strings.TrimSpace(os.Getenv("SystemRoot")); root != "" {
+		if p := filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"); func() bool { _, e := os.Stat(p); return e == nil }() {
+			ps = p
+		}
+	}
+	cmd := exec.Command(ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000008 /*CREATE_NO_WINDOW|DETACHED_PROCESS*/}
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(scriptPath)

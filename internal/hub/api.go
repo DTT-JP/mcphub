@@ -524,6 +524,7 @@ func screenshotBodyLive(r *http.Request) bool {
 		Format   string `json:"format"`
 		Quality  int    `json:"quality"`
 		MaxWidth int    `json:"max_width"`
+		FPS      int    `json:"fps"`
 	}
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.DisallowUnknownFields()

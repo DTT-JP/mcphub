@@ -334,7 +334,11 @@ func (h *Hub) snpFinishLegacyAfter(j *snpJob, kind string, res *snp.JobResult) {
 	if live {
 		switch res.State {
 		case "succeeded":
-			// live frames were already delivered via /live
+			// live frames were already delivered via /live.
+			// 連続ライブでは max_frames / ジョブ期限で正常終了するので、
+			// セッションに「このジョブは終わった」と伝える (視聴中のリクエストが
+			// 次の連続ジョブを自動で張り直す)。
+			h.liveJobDone(j.ID)
 		case "failed", "cancelled", "unknown":
 			h.deliverLiveError(j.ID, agentError(snpLegacyJobStderr(res.Error), res.State))
 		}

@@ -124,12 +124,29 @@ func TestSelfUpdateRestartDoesNotUseTimeoutCommand(t *testing.T) {
 	mustNotContain(t, "updater_windows.go", upd,
 		"\"/C\", \"timeout",
 	)
-	mustContain(t, "updater_windows.go", upd,
+	// 旧 .cmd の tasklist パイプ＋find 部分一致 (旧 PID 4104 が消えているのに
+	// find が待ち続けてハング) と ping 待ちを二度と使わない。
+	mustNotContain(t, "updater_windows.go", upd,
 		"tasklist /FI",
-		"ping -n 2 127.0.0.1 >NUL",
-		"schtasks /Run /TN",
-		"-elevated-launch",
+		"| find",
+		"find \\\"",
+		"ping -n",
+		"cmd.exe",
+		"sagent-restart-%d.cmd",
+	)
+	// 新方式: PowerShell の Get-Process -Id <pid> 完全一致ループ (上限 60 秒) →
+	// schtasks /Run → 失敗時は exe を -elevated-launch で起動 → スクリプトを自己削除。
+	mustContain(t, "updater_windows.go", upd,
 		"sagent-restart-",
+		"powershell.exe",
+		"Get-Process -Id",
+		"AddSeconds(60)",
+		"Start-Sleep -Milliseconds 250",
+		"schtasks.exe /Run /TN",
+		"-elevated-launch",
+		"Remove-Item -LiteralPath $PSCommandPath",
+		"-NoProfile",
+		"-ExecutionPolicy",
 	)
 }
 
@@ -139,7 +156,7 @@ func TestSelfUpdateRestartDoesNotUseTimeoutCommand(t *testing.T) {
 func TestSuzumeInstallerProtectsSNPState(t *testing.T) {
 	iss := readRepoFile(t, "deploy/windows/sagent.iss")
 	mustContain(t, "sagent.iss", iss,
-		"0.3.0-Suzume.5",
+		"0.3.0-Suzume.6",
 		"snp_state.json",
 		"token.dat",
 		"[::1]",

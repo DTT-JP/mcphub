@@ -3,20 +3,28 @@
 // Windows Graphics Capture (WGC) によるウィンドウ / モニタ撮影の本実装。
 //
 // CGO を使わず、combase.dll (WinRT) と d3d11.dll (Direct3D 11) を syscall で直接呼ぶ。
-// 1 回の撮影は次の順で行い、途中のどこで失敗しても理由付きの wgcAttemptError を返して
-// runCapture (capture_mode.go) 側で従来の PrintWindow / BitBlt (GDI) にフォールバックさせる。
+//
+// v0.3.0-Suzume.6: 1 フレームごとに作り直していた WGC の
+// デバイス・フレームプール・キャプチャセッションを、ターゲット (HWND / HMONITOR)
+// 単位で保持して使い回す。1 セッションにつき runtime.LockOSThread した 1 本の OS スレッド
+// (ワーカー goroutine) が付き、そのスレッド上で
 //
 //	GraphicsCaptureItem (CreateForWindow / CreateForMonitor)
 //	  → D3D11 デバイス (BGRA 対応) → WinRT IDirect3DDevice
 //	  → Direct3D11CaptureFramePool (Create: 同じスレッドで TryGetNextFrame できる)
 //	  → GraphicsCaptureSession.StartCapture
-//	  → Direct3D11CaptureFramePool.TryGetNextFrame で最初のフレームを待つ
+//	  → Direct3D11CaptureFramePool.TryGetNextFrame で次のフレームを待つ
 //	  → フレームの IDirect3D11CaptureFrame → IDirect3DSurface → ID3D11Texture2D
 //	  → ステージングテクスチャに CopyResource → Map で BGRA 画素を読む
 //
-// COM / WinRT オブジェクトはすべて取得の逆順で Close / Release する (defer)。
-// WinRT はスレッドごとに apartment が必要なため、撮影中は runtime.LockOSThread で
-// 1 本の OS スレッドに固定し、RoInitialize(MTA) と RoUninitialize を対応させる。
+// を作っておき、フレーム要求のたびに TryGetNextFrame で最新フレームだけを読む。
+// ウィンドウ閉鎖・リサイズ・ターゲット切替・エラーでは取得の逆順 (session → pool →
+// device → item) に IClosable::Close → Release で閉じてから作り直すか、
+// 理由付き wgcAttemptError を返して runCapture (capture_mode.go) 側で
+// 従来の PrintWindow / BitBlt (GDI) にフォールバックさせる。使われないセッションは
+// wgcSessionIdleTimeout (10 秒) で自動的に閉じる (黄色いキャプチャ枠を残さない)。
+// 状態遷移 (再利用・ターゲット切替・アイドル解放・クローズ順) はプラットフォーム非依存の
+// wgc_session.go にあり、Linux のテストでも検証される。
 package main
 
 import (
@@ -24,6 +32,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -463,18 +472,21 @@ func wgcReadTexture(dev *wgcDevice, tex uintptr, desc wgcTexture2DDesc, w, h int
 	return out, nil
 }
 
-// ---- 撮影本体 ----
+// ---- 撮影本体 (セッションを使い回す WGC ワーカー) ----
 
-type wgcTargetKind int
-
-const (
-	wgcTargetWindow wgcTargetKind = iota
-	wgcTargetMonitor
-)
-
-// wgcFirstFrameTimeout は StartCapture 後に最初のフレームを待つ上限。
+// wgcFirstFrameTimeout は (再) 開したセッションで最初のフレームを待つ上限。
 // 超えたら wgc_timeout として GDI 経路へフォールバックする。
 var wgcFirstFrameTimeout = 1500 * time.Millisecond
+
+// wgcNextFrameGrace は 2 枚目以降のフレームを待つ猶予。WGC は通常連続で
+// フレームを出すが、静止した画面では次のフレームが来ないことがある。この
+// 間に新しいフレームが無ければ最後に読めた画素をそのまま返す (静止画面で
+// タイムアウト → GDI フォールバックを繰り返さない)。
+var wgcNextFrameGrace = 150 * time.Millisecond
+
+// wgcSessionReplyTimeout はワーカーが 1 枚返すのを待つ上限。COM 呼び出しが
+// 固まった場合でも呼び出し元 (撮影ジョブ) を永遠に待たせない。
+var wgcSessionReplyTimeout = 5 * time.Second
 
 // wgcCaptureFailed は HRESULT からフォールバック理由を分類する。
 func wgcCaptureFailed(hr uintptr, what string) error {
@@ -484,91 +496,116 @@ func wgcCaptureFailed(hr uintptr, what string) error {
 	return wgcFail(wgcReasonCaptureFailed, fmt.Errorf("%s: %s", what, hrHex(hr)))
 }
 
-// wgcCaptureWindow はウィンドウ (HWND) を WGC で撮り、RGBA 画素と実寸法を返す。
-func wgcCaptureWindow(hwnd uintptr) ([]byte, int, int, error) {
-	return wgcCapture(wgcTargetWindow, hwnd)
+// wgcCloseClosable closes one WinRT object: IClosable::Close (when supported)
+// followed by Release.
+func wgcCloseClosable(p uintptr) {
+	if p == 0 {
+		return
+	}
+	if closer, ok := comQI(p, &iidIClosable); ok {
+		comCall(closer, wgcSlotIClosableClose)
+		comRelease(closer)
+	}
+	comRelease(p)
 }
 
-// wgcCaptureMonitor はモニタ (HMONITOR) を WGC で撮り、RGBA 画素と実寸法を返す。
-func wgcCaptureMonitor(hmon uintptr) ([]byte, int, int, error) {
-	return wgcCapture(wgcTargetMonitor, hmon)
+// wgcWinState owns the WinRT/D3D11 objects of one cached WGC session
+// (item → device → pool → session, closed in the reverse order). All methods
+// run on the session's worker thread (one locked OS thread), the same thread
+// that created the objects: a non-free-threaded frame pool only yields frames
+// through TryGetNextFrame from its creating thread.
+type wgcWinState struct {
+	api     *wgcProcs
+	target  wgcTargetKind
+	handle  uintptr
+	stack   wgcResourceStack
+	item    uintptr
+	dev     *wgcDevice
+	pool    uintptr
+	session uintptr
+	size    wgcSizeInt32
+	// Last successfully read frame, used when no new frame arrives within
+	// wgcNextFrameGrace (static surface).
+	lastPixels   []byte
+	lastW, lastH int
 }
 
-func wgcCapture(target wgcTargetKind, handle uintptr) (rgba []byte, width, height int, err error) {
-	api, perr := loadWGCProcs()
-	if perr != nil {
-		return nil, 0, 0, wgcFail(wgcReasonUnsupported, perr)
-	}
+// close releases every object in reverse creation order (session → pool →
+// device → item), each with IClosable::Close then Release.
+func (st *wgcWinState) close() {
+	st.stack.Close()
+	st.item, st.pool, st.session = 0, 0, 0
+	st.dev = nil
+	st.size = wgcSizeInt32{}
+	st.lastPixels = nil
+	st.lastW, st.lastH = 0, 0
+}
 
-	// WinRT はスレッドごとに初期化が要るので、撮影中は 1 本の OS スレッドに固定する。
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
-	uninit, ierr := wgcInitThread(api)
-	if ierr != nil {
-		return nil, 0, 0, wgcFail(wgcReasonInitFailed, ierr)
-	}
-	if uninit {
-		defer wgcSyscall(api.roUninitialize)
-	}
-
-	// 1. キャプチャ対象の GraphicsCaptureItem を作る (ウィンドウ or モニタ)。
+// open creates a fresh GraphicsCaptureItem, D3D11 device, frame pool and
+// capture session for st.target/st.handle. On failure everything created so
+// far is closed in reverse order before returning the error.
+func (st *wgcWinState) open() error {
+	api := st.api
+	// 1. キャプチャ対象の GraphicsCaptureItem (ウィンドウ or モニタ)。
 	interop, aerr := wgcActivationFactory(api, "Windows.Graphics.Capture.GraphicsCaptureItem", iidGraphicsCaptureItemInterop)
 	if aerr != nil {
-		return nil, 0, 0, wgcFail(wgcReasonInitFailed, aerr)
+		return wgcFail(wgcReasonInitFailed, aerr)
 	}
-	defer comRelease(interop)
-
 	var item uintptr
 	var hr uintptr
-	switch target {
+	switch st.target {
 	case wgcTargetWindow:
-		hr = comCall(interop, wgcSlotCreateForWindow, handle,
+		hr = comCall(interop, wgcSlotCreateForWindow, st.handle,
 			uintptr(unsafe.Pointer(&iidGraphicsCaptureItem)), uintptr(unsafe.Pointer(&item)))
 	case wgcTargetMonitor:
-		hr = comCall(interop, wgcSlotCreateForMonitor, handle,
+		hr = comCall(interop, wgcSlotCreateForMonitor, st.handle,
 			uintptr(unsafe.Pointer(&iidGraphicsCaptureItem)), uintptr(unsafe.Pointer(&item)))
 	default:
-		return nil, 0, 0, wgcFail(wgcReasonCaptureFailed, errors.New("知らない撮影対象です"))
+		comRelease(interop)
+		return wgcFail(wgcReasonCaptureFailed, errors.New("知らない撮影対象です"))
 	}
+	comRelease(interop)
 	if hrFailed(hr) || item == 0 {
-		return nil, 0, 0, wgcCaptureFailed(hr, "GraphicsCaptureItem を作成できません")
+		return wgcCaptureFailed(hr, "GraphicsCaptureItem を作成できません")
 	}
-	defer comRelease(item)
+	st.item = item
+	st.stack.Push("item", func(p uintptr) func() { return func() { wgcCloseClosable(p) } }(item))
 
 	var size wgcSizeInt32
 	hr = comCall(item, wgcSlotItemSize, uintptr(unsafe.Pointer(&size)))
 	if hrFailed(hr) || size.Width <= 0 || size.Height <= 0 {
-		return nil, 0, 0, wgcCaptureFailed(hr, fmt.Sprintf("キャプチャ対象のサイズを取得できません (%dx%d)", size.Width, size.Height))
+		st.close()
+		return wgcCaptureFailed(hr, fmt.Sprintf("キャプチャ対象のサイズを取得できません (%dx%d)", size.Width, size.Height))
 	}
+	st.size = size
 
 	// 2. フレーム受け取り用の D3D11 デバイス。
 	dev, derr := wgcCreateDevice(api)
 	if derr != nil {
-		return nil, 0, 0, wgcFail(wgcReasonInitFailed, derr)
+		st.close()
+		return wgcFail(wgcReasonInitFailed, derr)
 	}
-	defer dev.release()
+	st.dev = dev
+	st.stack.Push("device", func(d *wgcDevice) func() { return func() { d.release() } }(dev))
 
 	// 3. フレームプール。
-	pool, perr2 := wgcCreateFramePool(api, dev.rtDevice, size.Width, size.Height)
-	if perr2 != nil {
-		return nil, 0, 0, wgcFail(wgcReasonInitFailed, perr2)
+	pool, perr := wgcCreateFramePool(api, dev.rtDevice, size.Width, size.Height)
+	if perr != nil {
+		st.close()
+		return wgcFail(wgcReasonInitFailed, perr)
 	}
-	defer comRelease(pool)
-	if closer, ok := comQI(pool, &iidIClosable); ok {
-		defer func() { comCall(closer, wgcSlotIClosableClose); comRelease(closer) }()
-	}
+	st.pool = pool
+	st.stack.Push("pool", func(p uintptr) func() { return func() { wgcCloseClosable(p) } }(pool))
 
 	// 4. キャプチャセッションを作って開始する。
 	var session uintptr
 	hr = comCall(pool, wgcSlotFramePoolCreateCaptureSession, item, uintptr(unsafe.Pointer(&session)))
 	if hrFailed(hr) || session == 0 {
-		return nil, 0, 0, wgcCaptureFailed(hr, "キャプチャセッションを作成できません")
+		st.close()
+		return wgcCaptureFailed(hr, "キャプチャセッションを作成できません")
 	}
-	defer comRelease(session)
-	if closer, ok := comQI(session, &iidIClosable); ok {
-		defer func() { comCall(closer, wgcSlotIClosableClose); comRelease(closer) }()
-	}
+	st.session = session
+	st.stack.Push("session", func(p uintptr) func() { return func() { wgcCloseClosable(p) } }(session))
 	if s2, ok := comQI(session, &iidGraphicsCaptureSession2); ok {
 		// カーソルを画像に含める (既定も true だが、対応 OS では明示する)。失敗しても続行。
 		comCall(s2, wgcSlotSession2SetCursor, 1)
@@ -582,18 +619,53 @@ func wgcCapture(target wgcTargetKind, handle uintptr) (rgba []byte, width, heigh
 	}
 	hr = comCall(session, wgcSlotSessionStart)
 	if hrFailed(hr) {
-		return nil, 0, 0, wgcCaptureFailed(hr, "キャプチャを開始できません (StartCapture)")
+		st.close()
+		return wgcCaptureFailed(hr, "キャプチャを開始できません (StartCapture)")
+	}
+	return nil
+}
+
+// rebuild closes the current objects (reverse order) and opens them again at
+// the target's current size.
+func (st *wgcWinState) rebuild() error {
+	st.close()
+	return st.open()
+}
+
+// capture reads one frame from the running session, waiting up to
+// wgcFirstFrameTimeout for the first frame and wgcNextFrameGrace afterwards.
+func (st *wgcWinState) capture() ([]byte, int, int, error) {
+	// 1. ウィンドウが閉じられていたら、このセッションは捨てて GDI へ落とす。
+	if st.target == wgcTargetWindow {
+		if alive, _, _ := pIsWindow.Call(st.handle); alive == 0 {
+			return nil, 0, 0, wgcFail(wgcReasonCaptureFailed, errors.New("ウィンドウが閉じられました"))
+		}
+	}
+	// 2. リサイズ検出: item のサイズがプール作成時のサイズと違えば、
+	//    逆順で閉じて新しいサイズで作り直す。
+	var size wgcSizeInt32
+	hr := comCall(st.item, wgcSlotItemSize, uintptr(unsafe.Pointer(&size)))
+	if hrFailed(hr) || size.Width <= 0 || size.Height <= 0 {
+		return nil, 0, 0, wgcCaptureFailed(hr, fmt.Sprintf("キャプチャ対象のサイズを取得できません (%dx%d)", size.Width, size.Height))
+	}
+	if size.Width != st.size.Width || size.Height != st.size.Height {
+		if rerr := st.rebuild(); rerr != nil {
+			return nil, 0, 0, rerr
+		}
 	}
 
-	// 5. 最初のフレームが届くまで TryGetNextFrame で待つ (イベントハンドラは使わない)。
-	timeout := wgcFirstFrameTimeout
-	if timeout <= 0 {
-		timeout = 1500 * time.Millisecond
+	// 3. 次のフレームを待つ (TryGetNextFrame を短い間隔で回す)。
+	grace := wgcNextFrameGrace
+	if st.lastPixels == nil {
+		grace = wgcFirstFrameTimeout
+	}
+	if grace <= 0 {
+		grace = 150 * time.Millisecond
 	}
 	var frame uintptr
-	deadline := time.Now().Add(timeout)
+	deadline := time.Now().Add(grace)
 	for {
-		hr = comCall(pool, wgcSlotFramePoolTryGetNextFrame, uintptr(unsafe.Pointer(&frame)))
+		hr = comCall(st.pool, wgcSlotFramePoolTryGetNextFrame, uintptr(unsafe.Pointer(&frame)))
 		if hrFailed(hr) {
 			return nil, 0, 0, wgcCaptureFailed(hr, "フレームを取得できません (TryGetNextFrame)")
 		}
@@ -601,15 +673,30 @@ func wgcCapture(target wgcTargetKind, handle uintptr) (rgba []byte, width, heigh
 			break
 		}
 		if time.Now().After(deadline) {
-			return nil, 0, 0, wgcFail(wgcReasonTimeout, fmt.Errorf("%s 以内に最初のフレームが届きませんでした", timeout))
+			if st.lastPixels != nil {
+				out := make([]byte, len(st.lastPixels))
+				copy(out, st.lastPixels)
+				return out, st.lastW, st.lastH, nil
+			}
+			return nil, 0, 0, wgcFail(wgcReasonTimeout, fmt.Errorf("%s 以内に最初のフレームが届きませんでした", grace))
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
-	defer comRelease(frame)
+	pixels, w, h, rerr := st.readFrame(frame)
+	comRelease(frame)
+	if rerr != nil {
+		return nil, 0, 0, rerr
+	}
+	st.lastPixels = pixels
+	st.lastW, st.lastH = w, h
+	return pixels, w, h, nil
+}
 
-	// 6. フレームのサーフェスから ID3D11Texture2D を取り出して画素を読む。
+// readFrame extracts the RGBA pixels from one captured frame.
+func (st *wgcWinState) readFrame(frame uintptr) ([]byte, int, int, error) {
+	// フレームのサーフェスから ID3D11Texture2D を取り出して画素を読む。
 	var surface uintptr
-	hr = comCall(frame, wgcSlotCaptureFrameSurface, uintptr(unsafe.Pointer(&surface)))
+	hr := comCall(frame, wgcSlotCaptureFrameSurface, uintptr(unsafe.Pointer(&surface)))
 	if hrFailed(hr) || surface == 0 {
 		return nil, 0, 0, wgcFail(wgcReasonFrameInvalid, fmt.Errorf("フレームのサーフェスを取得できません: %s", hrHex(hr)))
 	}
@@ -638,11 +725,194 @@ func wgcCapture(target wgcTargetKind, handle uintptr) (rgba []byte, width, heigh
 	if w <= 0 || h <= 0 || w > 16384 || h > 16384 || int64(w)*int64(h) > 64*1024*1024 {
 		return nil, 0, 0, wgcFail(wgcReasonFrameInvalid, fmt.Errorf("フレームの寸法が範囲外です: %dx%d", w, h))
 	}
-
-	pixels, rerr := wgcReadTexture(dev, tex, desc, w, h)
+	pixels, rerr := wgcReadTexture(st.dev, tex, desc, w, h)
 	if rerr != nil {
 		return nil, 0, 0, rerr
 	}
+	return pixels, w, h, nil
+}
+
+// wgcCapReply is what the worker returns for one capture request.
+type wgcCapReply struct {
+	pixels []byte
+	w, h   int
+	err    error
+}
+
+// wgcWinSession is the cached session resource: a worker goroutine pinned to
+// one OS thread that owns the WinRT objects and answers capture requests.
+type wgcWinSession struct {
+	key      string
+	gen      atomic.Uint64
+	api      *wgcProcs
+	target   wgcTargetKind
+	handle   uintptr
+	reqCh    chan chan wgcCapReply
+	stopCh   chan struct{}
+	done     chan struct{}
+	stopOnce sync.Once
+	onExit   func()
+}
+
+// Close asks the worker to stop and waits (bounded) until it has closed its
+// COM objects in reverse order and exited.
+func (s *wgcWinSession) Close() {
+	s.stopOnce.Do(func() { close(s.stopCh) })
+	select {
+	case <-s.done:
+	case <-time.After(3 * time.Second):
+		// ワーカーが COM 呼び出しで固まっていても呼び出し元は待たせない。
+	}
+}
+
+// capture sends one capture request to the worker and waits for the reply.
+func (s *wgcWinSession) capture() ([]byte, int, int, error) {
+	reply := make(chan wgcCapReply, 1)
+	timer := time.NewTimer(wgcSessionReplyTimeout)
+	defer timer.Stop()
+	select {
+	case s.reqCh <- reply:
+	case <-s.done:
+		return nil, 0, 0, wgcFail(wgcReasonCaptureFailed, errors.New("WGC セッションは終了しました"))
+	case <-timer.C:
+		return nil, 0, 0, wgcFail(wgcReasonTimeout, errors.New("WGC の撮影要求が受け付けられませんでした"))
+	}
+	select {
+	case r := <-reply:
+		return r.pixels, r.w, r.h, r.err
+	case <-s.done:
+		return nil, 0, 0, wgcFail(wgcReasonCaptureFailed, errors.New("WGC セッションは終了しました"))
+	case <-timer.C:
+		return nil, 0, 0, wgcFail(wgcReasonTimeout, errors.New("WGC の応答待ちがタイムアウトしました"))
+	}
+}
+
+// run is the worker's main loop. Cleanup order: resources (IClosable::Close →
+// Release, reverse creation order) → RoUninitialize → cache forget → done
+// (wakes Close) → UnlockOSThread.
+func (s *wgcWinSession) run(ready chan error) {
+	runtime.LockOSThread()
+	uninit, ierr := wgcInitThread(s.api)
+	if ierr != nil {
+		ready <- wgcFail(wgcReasonInitFailed, ierr)
+		if s.onExit != nil {
+			s.onExit()
+		}
+		close(s.done)
+		runtime.UnlockOSThread()
+		return
+	}
+	st := &wgcWinState{api: s.api, target: s.target, handle: s.handle}
+	if oerr := st.open(); oerr != nil {
+		if uninit {
+			wgcSyscall(s.api.roUninitialize)
+		}
+		ready <- oerr
+		if s.onExit != nil {
+			s.onExit()
+		}
+		close(s.done)
+		runtime.UnlockOSThread()
+		return
+	}
+	ready <- nil
+	idle := time.NewTimer(wgcSessionIdleTimeout)
+	defer func() {
+		idle.Stop()
+		st.close()
+		if uninit {
+			wgcSyscall(s.api.roUninitialize)
+		}
+		if s.onExit != nil {
+			s.onExit()
+		}
+		close(s.done)
+		runtime.UnlockOSThread()
+	}()
+	for {
+		select {
+		case reply := <-s.reqCh:
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
+			pixels, w, h, cerr := st.capture()
+			reply <- wgcCapReply{pixels: pixels, w: w, h: h, err: cerr}
+			idle.Reset(wgcSessionIdleTimeout)
+		case <-idle.C:
+			return
+		case <-s.stopCh:
+			return
+		}
+	}
+}
+
+// wgcOpenSession is the cache's open callback: it starts one worker for the
+// target encoded in key and waits until its COM objects are ready.
+func wgcOpenSession(key string) (wgcSessionResource, error) {
+	api, perr := loadWGCProcs()
+	if perr != nil {
+		return nil, wgcFail(wgcReasonUnsupported, perr)
+	}
+	target, handle, ok := wgcParseSessionKey(key)
+	if !ok {
+		return nil, wgcFail(wgcReasonCaptureFailed, errors.New("不正な撮影対象キー: "+key))
+	}
+	sess := &wgcWinSession{key: key, api: api, target: target, handle: handle,
+		reqCh: make(chan chan wgcCapReply), stopCh: make(chan struct{}), done: make(chan struct{})}
+	sess.onExit = func() { wgcSessions.Forget(sess.gen.Load()) }
+	ready := make(chan error, 1)
+	go sess.run(ready)
+	if oerr := <-ready; oerr != nil {
+		return nil, oerr
+	}
+	return sess, nil
+}
+
+// wgcSessions is the process-wide WGC session cache (one active target).
+// Set in init so wgcOpenSession's onExit closure can refer back to it.
+var wgcSessions *wgcSessionCache
+
+func init() {
+	wgcSessions = newWGCSessionCache(nil, wgcSessionIdleTimeout, wgcOpenSession)
+}
+
+// wgcCaptureWindow はウィンドウ (HWND) を WGC で撮り、RGBA 画素と実寸法を返す。
+func wgcCaptureWindow(hwnd uintptr) ([]byte, int, int, error) {
+	return wgcCapture(wgcTargetWindow, hwnd)
+}
+
+// wgcCaptureMonitor はモニタ (HMONITOR) を WGC で撮り、RGBA 画素と実寸法を返す。
+func wgcCaptureMonitor(hmon uintptr) ([]byte, int, int, error) {
+	return wgcCapture(wgcTargetMonitor, hmon)
+}
+
+// wgcCapture returns one frame from the cached session for the target,
+// opening/reusing it as needed. Errors invalidate the cached session so the
+// next capture recreates it (and runCapture falls back to GDI meanwhile).
+func wgcCapture(target wgcTargetKind, handle uintptr) (rgba []byte, width, height int, err error) {
+	if _, perr := loadWGCProcs(); perr != nil {
+		return nil, 0, 0, wgcFail(wgcReasonUnsupported, perr)
+	}
+	key := wgcSessionKey(target, handle)
+	gen, res, aerr := wgcSessions.Acquire(key)
+	if aerr != nil {
+		return nil, 0, 0, aerr
+	}
+	sess, ok := res.(*wgcWinSession)
+	if !ok {
+		wgcSessions.Invalidate(gen)
+		return nil, 0, 0, wgcFail(wgcReasonCaptureFailed, errors.New("WGC セッションの型が不正です"))
+	}
+	sess.gen.Store(gen)
+	pixels, w, h, cerr := sess.capture()
+	if cerr != nil {
+		wgcSessions.Invalidate(gen)
+		return nil, 0, 0, cerr
+	}
+	wgcSessions.Touch(gen)
 	return pixels, w, h, nil
 }
 

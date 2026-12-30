@@ -53,6 +53,7 @@ func (h *Hub) agent(device string) (online, stopped bool) {
 // sweepJobs は届かなかった仕事と、結果が分からなくなった仕事を閉じる。unknownは再実行しない。
 func (h *Hub) sweepJobs() {
 	h.sweepApprovals()
+	h.liveSweepIdle()
 	now := h.now().Unix()
 	type pair struct{ id, requester string }
 	collect := func(q string, args ...any) []pair {
@@ -109,8 +110,10 @@ func (h *Hub) evaluateQuiet(p Principal, list ...Access) (ok bool, needApproval 
 
 // submitOpts は quiet=true のとき、権限判定・停止・オンライン確認は同じまま、
 // 監査ログ・アクティビティ記録を省き、承認待ちは作らず承認必須エラーにする (ライブ画面監視用)。
-// liveCh は quiet (ライブ撮影) のとき、ディスパッチ前に登録した待機チャネルの受け取り先。
-func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args map[string]any, timeout int64, quiet bool, liveCh *<-chan liveResult, access ...Access) (id, state, approval string, e *apiError) {
+// liveSess は quiet (ライブ撮影) のとき、ディスパッチ前にセッション登録する
+// 対象 (nil なら通常ジョブ)。登録を済ませてから signal するので、最初の
+// フレームが届く前に待機者が消えていることはない。
+func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args map[string]any, timeout int64, quiet bool, liveSess *liveSession, access ...Access) (id, state, approval string, e *apiError) {
 	h.sweepJobs()
 	var ok bool
 	var need []string
@@ -190,10 +193,9 @@ func (h *Hub) submitOpts(s *session, device, kind, summary, reason string, args 
 	}
 	if quiet {
 		// quiet はライブ画面用。エージェントがディスパッチ後にフレームを push できるよう、
-		// signal の前に待機チャネルを用意し、その実体を呼び出し元へ渡す (取り違え防止)。
-		ch := h.registerLiveWaiter(id)
-		if liveCh != nil {
-			*liveCh = ch
+		// signal の前にジョブ ID とセッションを紐付けておく。
+		if liveSess != nil {
+			h.registerLiveSession(id, liveSess)
 		}
 		h.signal()
 		return id, state, approval, nil
@@ -988,6 +990,9 @@ func (h *Hub) jobEvent(r *http.Request, s *session) (int, any, *apiError) {
 				if f, ok := liveFrameFromJSON(in.Data); ok {
 					h.deliverLiveFrame(id, f)
 				}
+				h.liveJobDone(id)
+			case in.State == "succeeded":
+				h.liveJobDone(id)
 			case in.State == "failed" || in.State == "cancelled" || in.State == "unknown":
 				h.deliverLiveError(id, agentError(in.Data, in.State))
 			}

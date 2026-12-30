@@ -33,6 +33,12 @@ type config struct {
 
 const hubVersion = hub.Version
 
+// versionLine is what `smcphub --version` / `smcphub version` prints. The binary
+// names itself smcphub (not mcphub) to match shubctl and the rest of SuzumeMCP.
+func versionLine() string {
+	return "smcphub v" + hubVersion
+}
+
 func usageText() string {
 	return `使い方: mcphub [-config hub.toml] [サブコマンド]
 
@@ -89,7 +95,7 @@ data_dir: %s
 }
 
 func runStatus(cfgPath string) error {
-	fmt.Printf("mcphub v%s\n", hubVersion)
+	fmt.Println(versionLine())
 	fmt.Printf("設定ファイル: %s\n", cfgPath)
 	var c config
 	if _, err := toml.DecodeFile(cfgPath, &c); err != nil {
@@ -150,7 +156,7 @@ func checkDataDirWritable(dataDir string) error {
 }
 
 func runDoctor(cfgPath string) error {
-	fmt.Printf("mcphub doctor (v%s)\n", hubVersion)
+	fmt.Printf("smcphub doctor (v%s)\n", hubVersion)
 	ok := true
 	var c config
 	if _, err := toml.DecodeFile(cfgPath, &c); err != nil {
@@ -191,7 +197,7 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "version", "-version", "--version":
-			fmt.Println("mcphub v" + hubVersion)
+			fmt.Println(versionLine())
 			return
 		case "help", "-h", "--help":
 			fmt.Println(usageText())
@@ -220,7 +226,7 @@ func main() {
 		fmt.Println(usageText())
 		return
 	case "version":
-		fmt.Println("mcphub v" + hubVersion)
+		fmt.Println(versionLine())
 		return
 	case "update":
 		if err := runSelfUpdate(flag.Args()[1:]); err != nil {

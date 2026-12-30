@@ -242,6 +242,12 @@ var settingsMeta = map[string]settingMeta{
 		Unit:        "ピクセル",
 		Category:    "screen",
 	},
+	"live_screenshot_fps": {
+		Title:       "ライブ画面監視の配信フレームレート",
+		Description: "連続ライブ配信で PC が 1 秒あたりに撮って送るフレーム数（1〜10）。要求側が fps を指定した場合はそちらを 1〜10 に丸めて使う。",
+		Unit:        "fps",
+		Category:    "screen",
+	},
 	"screenshot_jpeg_quality": {
 		Title:       "スクリーンショット JPEG 品質",
 		Description: "通常のスクリーンショットを JPEG で撮るときの既定品質（1〜100、大きいほど高画質）。",

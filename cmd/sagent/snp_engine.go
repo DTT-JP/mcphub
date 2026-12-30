@@ -921,22 +921,7 @@ func (a *Agent) snpScreenshot(ctx context.Context, s *snpSession, job snp.Job, e
 		req.MaxBytes = int64(v)
 	}
 	if live {
-		fps := 5
-		maxFrames := 0
-		if lo, ok := args["live_options"].(map[string]any); ok {
-			if v, ok := sNum(lo, "fps"); ok {
-				if v < 1 || v > 10 {
-					return nil, snp.NewError("TRN101", "live_options.fps must be 1..10")
-				}
-				fps = int(v)
-			}
-			if v, ok := sNum(lo, "max_frames"); ok {
-				if v < 1 {
-					return nil, snp.NewError("TRN101", "live_options.max_frames must be >= 1")
-				}
-				maxFrames = int(v)
-			}
-		}
+		fps, maxFrames := parseLiveOptions(args)
 		return a.snpLiveStream(ctx, s, job, req, fps, maxFrames, em)
 	}
 	shot, serr := s.desktop.Screenshot(ctx, req)
@@ -964,9 +949,49 @@ func (a *Agent) snpScreenshot(ctx context.Context, s *snpSession, job snp.Job, e
 	return out, nil
 }
 
+// liveMinFPS / liveMaxFPS bound the requested live frame rate. SNP 0.2 accepts
+// 1..10 fps; out-of-range requests are clamped instead of failing the job.
+const (
+	liveMinFPS     = 1
+	liveMaxFPS     = 10
+	liveDefaultFPS = 5
+)
+
+// parseLiveOptions reads live_options.fps / live_options.max_frames and clamps
+// them into the supported range. max_frames 0 means unlimited (the Hub always
+// sends a positive cap so a dead viewer cannot leave a job streaming forever).
+func parseLiveOptions(args map[string]any) (fps, maxFrames int) {
+	fps = liveDefaultFPS
+	if lo, ok := args["live_options"].(map[string]any); ok {
+		if v, ok := sNum(lo, "fps"); ok {
+			fps = min(max(int(v), liveMinFPS), liveMaxFPS)
+		}
+		if v, ok := sNum(lo, "max_frames"); ok {
+			maxFrames = int(v)
+			if maxFrames < 1 {
+				maxFrames = 1
+			}
+		}
+	}
+	return fps, maxFrames
+}
+
+// snpLiveStream streams frames of one capture request in a single job until
+// maxFrames (0 = unlimited), cancellation, or a hub error.
+//
+// 途切れにくさの要点:
+//   - 1 フレームの撮影・送信が間隔より長引いたら、遅れた分を取り戻そうと
+//     まとめて連射せず、その回を飛ばして次の時刻から再開する (遅延を溜めない)。
+//   - Hub が 429 (レート制限) を返したら Retry-After 待ち、410 (ジョブ終了) なら
+//     即座に止まる。
+//   - ctx 終了 (Hub からのキャンセル / タイムアウト) は撮影中でも次の機会に
+//     拾って cancelled で抜ける。
 func (a *Agent) snpLiveStream(ctx context.Context, s *snpSession, job snp.Job, req shotReq, fps, maxFrames int, em *snpEmitter) (map[string]any, *snp.EngineError) {
-	if fps < 1 {
-		fps = 1
+	if fps < liveMinFPS {
+		fps = liveMinFPS
+	}
+	if fps > liveMaxFPS {
+		fps = liveMaxFPS
 	}
 	interval := time.Second / time.Duration(fps)
 	seq := 0
@@ -1000,17 +1025,28 @@ func (a *Agent) snpLiveStream(ctx context.Context, s *snpSession, job snp.Job, r
 		}
 		return nil, meta
 	}
+	nextAt := time.Now()
 loop:
 	for {
 		if maxFrames > 0 && framesSent >= maxFrames {
 			stopped = "max_frames"
 			break
 		}
-		select {
-		case <-ctx.Done():
+		// 次のフレーム時刻まで待つ。撮影・送信が間隔より長引いた回は
+		// 遅れを取り戻そうと連射せず、最後のフレームから interval 後に再開する。
+		if wait := time.Until(nextAt); wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				stopped = "cancelled"
+				break loop
+			case <-t.C:
+			}
+		}
+		if ctx.Err() != nil {
 			stopped = "cancelled"
-			break loop
-		case <-time.After(interval):
+			break
 		}
 		if em.cancelRequested() {
 			stopped = "cancelled"
@@ -1018,6 +1054,10 @@ loop:
 		}
 		shot, serr := s.desktop.Screenshot(ctx, req)
 		if serr != nil {
+			if ctx.Err() != nil {
+				stopped = "cancelled"
+				break
+			}
 			return map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": seq, "stopped_reason": "error"}, serr
 		}
 		nextSeq := seq + 1
@@ -1086,6 +1126,11 @@ loop:
 		if em.cancelRequested() {
 			stopped = "cancelled"
 			break
+		}
+		// 次フレームは「この回の開始時刻 + interval」。既に過ぎていたら今すぐ次を撮る。
+		nextAt = nextAt.Add(interval)
+		if now := time.Now(); nextAt.Before(now) {
+			nextAt = now
 		}
 	}
 	out := map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": seq, "stopped_reason": stopped}
