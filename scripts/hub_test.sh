@@ -589,6 +589,28 @@ check "update.sh は開始の案内文を出す" \
 check "remove.sh は開始の案内文を出す" \
   "$(contains "$(bash "$HERE/remove.sh" --help 2>&1)" 'MCP Hub 削除スクリプト' && echo 0 || echo 1)"
 
+# ---- valid_public_url: https とループバック http だけを通し、改行・CR・バックスラッシュ・引用符・空白を弾く ----
+for url_case in 'https://mcp.dttjp.com' 'https://mcp.example.com:8443/sub' 'http://127.0.0.1:8797' 'http://localhost:8797'; do
+  if valid_public_url "$url_case"; then rc=0; else rc=1; fi
+  check "valid_public_url は '$url_case' を許可 (rc=$rc)" "$([[ $rc -eq 0 ]] && echo 0 || echo 1)"
+done
+for url_case in 'http://mcp.dttjp.com' 'https://mcp.dttjp.com"bad' 'https://mcp.dttjp.com\bad' \
+                'https://mcp.dttjp.com bad' '' \
+                $'https://mcp.dttjp.com\n' $'https://mcp.dttjp.com\r' $'https://mcp.dttjp.com\r\nbad'; do
+  if valid_public_url "$url_case"; then rc=0; else rc=1; fi
+  check "valid_public_url は ${url_case@Q} を拒否 (rc=$rc)" "$([[ $rc -eq 1 ]] && echo 0 || echo 1)"
+done
+
+# 修正後の条件が 1 行で書かれている (壊れた *''* や $'...' の中の生改行が無い)
+expected_url_line=$(cat <<'EOF'
+  [[ "$u" == *'"'* || "$u" == *$'\\'* || "$u" == *$'\r'* || "$u" == *$'\n'* ]] && return 1
+EOF
+)
+check "hub.sh の valid_public_url は引用符・バックスラッシュ・CR・LF を 1 行の条件で弾く" \
+  "$(grep -qxF -- "$expected_url_line" "$HERE/hub.sh" && echo 0 || echo 1)"
+check "hub.sh に壊れた *''* が残っていない" \
+  "$(grep -qF -- "*''*" "$HERE/hub.sh" && echo 1 || echo 0)"
+
 if [[ "$FAILS" -ne 0 ]]; then
   echo "FAILED: $FAILS 件" >&2
   exit 1
