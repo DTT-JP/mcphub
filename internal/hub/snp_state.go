@@ -225,13 +225,28 @@ func (h *Hub) snpLoadNode(id string) (*snpNode, error) {
 	return &n, nil
 }
 
-// snpLoadNodeByKeyID looks up a node by its signing key thumbprint.
+// snpLoadNodeByKeyID looks up a node by its signing key thumbprint in one
+// query (the Node request path resolves the signer on every request, so live
+// streaming at 60 fps would otherwise pay two SELECTs per frame).
 func (h *Hub) snpLoadNodeByKeyID(keyid string) (*snpNode, error) {
-	var id string
-	if err := h.db.QueryRow(`SELECT node_id FROM snp_nodes WHERE keyid=?`, keyid).Scan(&id); err != nil {
+	row := h.db.QueryRow(`SELECT node_id,name,platform,software,node_key,keyid,status,created_at,revoked_at,last_seen_at,
+		stopped,elevated,features,limits,targets,manifest FROM snp_nodes WHERE keyid=?`, keyid)
+	var n snpNode
+	var features, limits, targets string
+	if err := row.Scan(&n.ID, &n.Name, &n.Platform, &n.Software, &n.KeyJSON, &n.KeyID, &n.Status, &n.CreatedAt,
+		&n.RevokedAt, &n.LastSeenAt, &n.Stopped, &n.Elevated, &features, &limits, &targets, &n.Manifest); err != nil {
 		return nil, err
 	}
-	return h.snpLoadNode(id)
+	n.Features = map[string]bool{}
+	_ = json.Unmarshal([]byte(features), &n.Features)
+	if limits != "" && limits != "{}" {
+		var l snp.NodeLimits
+		if json.Unmarshal([]byte(limits), &l) == nil {
+			n.Limits = &l
+		}
+	}
+	_ = json.Unmarshal([]byte(targets), &n.Targets)
+	return &n, nil
 }
 
 // snpBaseURL builds the advertised base_url (…/node/v0) for discovery.
@@ -262,6 +277,22 @@ func stripPort(authority string) string {
 	return authority
 }
 
+// snpLiveRateLimitPerSec is the live frame rate advertised to Nodes
+// (discovery limits.live_rate_limit_per_sec / heartbeat settings) and
+// enforced on POST /node/v0/jobs/{id}/live. It follows the
+// live_screenshot_rate_per_sec setting (default 70, max 120) so the 60 fps
+// ceiling is always covered with headroom by default.
+func (h *Hub) snpLiveRateLimitPerSec() int64 {
+	v := h.setting("live_screenshot_rate_per_sec")
+	if v < liveMinFPS {
+		v = liveMinFPS
+	}
+	if v > 120 {
+		v = 120
+	}
+	return v
+}
+
 // snpLimits are the limits advertised by this Hub.
 func (h *Hub) snpLimits() snp.Limits {
 	return snp.Limits{
@@ -274,7 +305,7 @@ func (h *Hub) snpLimits() snp.Limits {
 		HeartbeatSec:             15,
 		PollWaitSec:              30,
 		OfflineStopSec:           h.setting("agent_offline_stop_sec"),
-		LiveRateLimitPerSec:      10,
+		LiveRateLimitPerSec:      h.snpLiveRateLimitPerSec(),
 	}
 }
 

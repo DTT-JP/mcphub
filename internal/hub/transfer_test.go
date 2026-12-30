@@ -197,6 +197,7 @@ func TestTransferSizeLimitAndCancel(t *testing.T) {
 		{"permission":"file.read","effect":"allow"}]`)
 	// 上限を最小の1MiBにする
 	e.h.db.Exec(`INSERT OR REPLACE INTO settings(key,value,updated_by,updated_at) VALUES('transfer_max_bytes',1048576,'t',0)`)
+	e.h.invalidateSettings()
 	d.beat()
 	out := e.want(202, "POST", "/api/v1/devices/"+d.id+"/file-push", tok, `{"path":"C:/work/big.bin"}`)
 	job := out["job_id"].(string)

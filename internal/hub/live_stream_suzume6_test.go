@@ -454,8 +454,8 @@ func TestContinuousLiveWindowSwitchCancelsOldJob(t *testing.T) {
 	}
 }
 
-// fps は要求値が live_options に載り、上限 10 にクランプされる。
-// 未指定は設定の既定 (5)、不正値は 400。body の fps も受け付ける。
+// fps は要求値が live_options に載る (1..60、v0.3.0-Suzume.7 で上限 60)。
+// 未指定は設定の既定 (5)、範囲外・不正値は 400。body の fps も受け付ける。
 func TestContinuousLiveFPSOptionsAndValidation(t *testing.T) {
 	e := newEnv(t)
 	d := e.newPC()
@@ -472,7 +472,8 @@ func TestContinuousLiveFPSOptionsAndValidation(t *testing.T) {
 	}{
 		{"default fps follows setting", "?live=1", "", float64(liveDefaultFPS), float64(liveDefaultFPS * liveJobStreamSec)},
 		{"query fps requested", "?live=1&fps=7", "", 7, float64(7 * liveJobStreamSec)},
-		{"query fps clamps to 10", "?live=1&fps=25", "", 10, float64(10 * liveJobStreamSec)},
+		{"query fps 25", "?live=1&fps=25", "", 25, float64(25 * liveJobStreamSec)},
+		{"query fps 60 (ceiling)", "?live=1&fps=60", "", 60, float64(60 * liveJobStreamSec)},
 		{"body fps requested", "", `{"live":true,"binary":true,"fps":8}`, 8, float64(8 * liveJobStreamSec)},
 	} {
 		before := len(n.jobs)
@@ -495,7 +496,7 @@ func TestContinuousLiveFPSOptionsAndValidation(t *testing.T) {
 		e.h.liveSweepIdle()
 	}
 
-	for _, q := range []string{"?live=1&fps=abc", "?live=1&fps=-1", "?live=1&fps=500"} {
+	for _, q := range []string{"?live=1&fps=abc", "?live=1&fps=-1", "?live=1&fps=61", "?live=1&fps=500"} {
 		if w := e.raw("POST", url+q, e.admin, nil); w.Code != 400 {
 			t.Errorf("POST %s = %d, want 400 (%s)", q, w.Code, w.Body.String())
 		}

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"mcphub/internal/selfupdate"
 )
 
@@ -1055,6 +1057,132 @@ func intField(m map[string]any, k string) int {
 
 // ---- self-update ----
 
+// Indirections so tests can exercise cliUpdate against an httptest release
+// server and a temporary sibling smcphub.
+var (
+	updateCheck         = selfupdate.CheckAuto
+	updateApply         = selfupdate.ApplyManifest
+	updateApplyToPath   = selfupdate.ApplyToPath
+	executablePath      = os.Executable
+	stdinIsTTY          = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
+	updateAPIBase       = ""
+	updateAllowLoopback = false
+	// smcphubVersionFile is where the installed smcphub version is recorded
+	// when `smcphub --version` cannot be read.
+	smcphubVersionFile = "/etc/smcphub/VERSION"
+	// service probes (tests replace them).
+	smcphubActive     = func() bool { return systemctlQuiet("is-active", "smcphub") }
+	smcphubLegacyUnit = func() bool { return legacyUnitPresent("mcphub") }
+	serviceRestartCmd = func() error { return exec.Command("systemctl", "restart", "smcphub").Run() }
+)
+
+func systemctlQuiet(args ...string) bool {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return false
+	}
+	return exec.Command("systemctl", args...).Run() == nil
+}
+
+// legacyUnitPresent reports whether the legacy mcphub.service unit file exists.
+// It is never started/stopped/restarted by Suzume tools (warning only).
+func legacyUnitPresent(name string) bool {
+	for _, d := range []string{"/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"} {
+		if _, err := os.Stat(filepath.Join(d, name+".service")); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// parseVersionLine extracts a version like 0.3.0-Suzume.7 from command output
+// such as "smcphub v0.3.0-Suzume.7" or a VERSION file line "v0.3.0-Suzume.7".
+func parseVersionLine(s string) string {
+	for _, f := range strings.Fields(s) {
+		f = strings.TrimPrefix(strings.TrimSpace(f), "v")
+		if f == "" || !strings.Contains(f, ".") {
+			continue
+		}
+		ok := true
+		for _, r := range f {
+			if (r < '0' || r > '9') && r != '.' && r != '-' && r != '+' && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return f
+		}
+	}
+	return ""
+}
+
+// smcphubInstalledVersion reads the actual version of the sibling smcphub
+// binary: `smcphub --version` first, then /etc/smcphub/VERSION. Returns ""
+// when neither can be read.
+func smcphubInstalledVersion(path string) string {
+	if path != "" {
+		if out, err := exec.Command(path, "--version").Output(); err == nil {
+			if v := parseVersionLine(string(out)); v != "" {
+				return v
+			}
+		}
+	}
+	if b, err := os.ReadFile(smcphubVersionFile); err == nil {
+		if v := parseVersionLine(string(b)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// writeSmcphubVersionFile records the installed smcphub version next to its
+// config (/etc/smcphub/VERSION) when that directory exists.
+func writeSmcphubVersionFile(ver string) {
+	v := strings.TrimSpace(ver)
+	if v == "" {
+		return
+	}
+	if !strings.HasPrefix(v, "v") {
+		v = "v" + v
+	}
+	if _, err := os.Stat(filepath.Dir(smcphubVersionFile)); err != nil {
+		return
+	}
+	_ = os.WriteFile(smcphubVersionFile, []byte(v+"\n"), 0o644)
+}
+
+// restartSmcphubIfActive restarts smcphub.service when it is active. 旧
+// mcphub.service には触らない (存在すれば警告のみ)。
+func restartSmcphubIfActive() {
+	if os.Geteuid() != 0 {
+		fmt.Println("smcphub サービスを再起動するには: sudo systemctl restart smcphub")
+		return
+	}
+	if _, lookErr := exec.LookPath("systemctl"); lookErr != nil {
+		return
+	}
+	if !smcphubActive() {
+		if smcphubLegacyUnit() {
+			fmt.Println("警告: 旧 mcphub.service は存在しますが、別サービスなので操作しません (停止・再起動しません)。")
+		}
+		return
+	}
+	if err := serviceRestartCmd(); err != nil {
+		fmt.Printf("警告: smcphub の再起動に失敗しました: %v\n", err)
+		return
+	}
+	time.Sleep(500 * time.Millisecond)
+	if smcphubActive() {
+		fmt.Println("smcphub サービスを再起動しました。")
+	} else {
+		fmt.Println("警告: 再起動後に smcphub が active になっていません。ログ: journalctl -u smcphub -n 50 --no-pager")
+	}
+}
+
+// cliUpdate updates shubctl and, independently of shubctl's own version, the
+// sibling smcphub binary on Linux when it is older than the latest Suzume
+// release. `shubctl update --check` reports both. Non-interactive runs must
+// pass --yes (same as `smcphub update`).
 func cliUpdate(args []string) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	manifestURL := fs.String("manifest", firstEnv("SMCPHUB_UPDATE_MANIFEST", "MCPHUB_UPDATE_MANIFEST"), "更新マニフェストの HTTPS URL (省略時は DTT-JP/mcphub Releases)")
@@ -1064,36 +1192,83 @@ func cliUpdate(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	selfPath, selfErr := os.Executable()
+	selfPath, selfErr := executablePath()
 	if !*checkOnly && selfErr == nil {
 		if err := selfupdate.CheckWritable(selfPath); err != nil {
-			return fmt.Errorf("書き込み権限がありません: %w\n`sudo shubctl update` で実行してください（または `sudo bash update.sh`）", err)
+			return fmt.Errorf("書き込み権限がありません: %w\n`sudo shubctl update` で実行してください（または `sudo bash shub.sh update`）", err)
 		}
 	}
 	effectivePub := strings.TrimSpace(*pubKey)
 	if effectivePub == "" {
 		effectivePub = selfupdate.DefaultPubKey
 	}
-	opts := selfupdate.Options{ExpectedPubKey: effectivePub}
-	res, m, err := selfupdate.CheckAuto(*manifestURL, "shubctl", Version, opts)
+	opts := selfupdate.Options{ExpectedPubKey: effectivePub, GitHubAPIBase: updateAPIBase, AllowLoopback: updateAllowLoopback}
+
+	// 1. shubctl 本体の確認。
+	selfRes, selfManifest, err := updateCheck(*manifestURL, "shubctl", Version, opts)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("現在: v%s / 最新: %s (%s)\n取得元: %s\n", res.CurrentVersion, res.LatestVersion, res.Platform, res.Source)
-	if !res.UpdateAvailable {
-		fmt.Println("すでに最新版です。")
+	fmt.Printf("shubctl 現在: v%s / 最新: %s (%s)\n取得元: %s\n", selfRes.CurrentVersion, selfRes.LatestVersion, selfRes.Platform, selfRes.Source)
+	if selfRes.UpdateAvailable && selfRes.AssetURL == "" {
+		return fmt.Errorf("この環境 (%s) 向けの shubctl リリースファイルが見つかりません", selfRes.Platform)
+	}
+
+	// 2. 隣の smcphub を独立に確認する (shubctl が最新でも smcphub が古ければ更新する)。
+	type sibling struct {
+		path     string
+		cur      string
+		res      *selfupdate.CheckResult
+		manifest *selfupdate.Manifest
+	}
+	var sib *sibling
+	if runtime.GOOS == "linux" && selfErr == nil {
+		p := filepath.Join(filepath.Dir(selfPath), "smcphub")
+		if _, statErr := os.Stat(p); statErr == nil {
+			cur := smcphubInstalledVersion(p)
+			if cur == "" {
+				// 版が読めない古い smcphub は shubctl と同じ版とみなす (従来動作)。
+				cur = Version
+			}
+			sib = &sibling{path: p, cur: cur}
+			if r, m, merr := updateCheck(*manifestURL, "smcphub", cur, opts); merr == nil {
+				sib.res, sib.manifest = r, m
+				fmt.Printf("smcphub 現在: v%s / 最新: %s\n", r.CurrentVersion, r.LatestVersion)
+			} else {
+				fmt.Fprintf(os.Stderr, "警告: smcphub の更新確認に失敗しました: %v\n", merr)
+			}
+		}
+	}
+
+	selfNeeds := selfRes.UpdateAvailable
+	sibNeeds := sib != nil && sib.res != nil && sib.res.UpdateAvailable && sib.res.AssetURL != ""
+	sibMissingAsset := sib != nil && sib.res != nil && sib.res.UpdateAvailable && sib.res.AssetURL == ""
+
+	if !selfNeeds {
+		fmt.Println("shubctl はすでに最新版です。")
+	}
+	if sib != nil && sib.res != nil && !sibNeeds {
+		fmt.Println("smcphub はすでに最新版です。")
+	}
+	if sibMissingAsset {
+		fmt.Fprintf(os.Stderr, "警告: この環境 (%s) 向けの smcphub リリースファイルが見つかりません\n", sib.res.Platform)
+	}
+	if !selfNeeds && !sibNeeds {
 		return nil
 	}
-	if res.Notes != "" {
-		fmt.Printf("リリースノート: %s\n", res.Notes)
-	}
-	if res.AssetURL == "" {
-		return fmt.Errorf("この環境 (%s) 向けのリリースファイルが見つかりません", res.Platform)
-	}
 	if *checkOnly {
+		if selfNeeds {
+			fmt.Printf("更新があります: shubctl %s\n", selfRes.LatestVersion)
+		}
+		if sibNeeds {
+			fmt.Printf("更新があります: smcphub %s\n", sib.res.LatestVersion)
+		}
 		return nil
 	}
 	if !*yes {
+		if !stdinIsTTY() {
+			return fmt.Errorf("非対話モードで適用するには --yes を付けて再実行してください (例: sudo shubctl update --yes)")
+		}
 		fmt.Print("更新を適用しますか？ [y/N]: ")
 		ans, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 		ans = strings.ToLower(strings.TrimSpace(ans))
@@ -1105,50 +1280,31 @@ func cliUpdate(args []string) error {
 	if effectivePub == "" {
 		fmt.Fprintln(os.Stderr, "警告: Ed25519 公開鍵 (--pubkey / SMCPHUB_UPDATE_PUBKEY) が未指定のため、HTTPS と SHA-256 のみで検証します。")
 	}
-	if err := selfupdate.ApplyManifest(m, Version, effectivePub, opts); err != nil {
-		return err
-	}
-	fmt.Printf("shubctl を %s に更新しました。\n", res.LatestVersion)
-
-	// Linux で同じディレクトリに smcphub があれば一緒に更新し、VERSION 更新とサービス再起動を行う (#13)
-	if runtime.GOOS == "linux" && selfErr == nil {
-		smcphubPath := filepath.Join(filepath.Dir(selfPath), "smcphub")
-		if _, statErr := os.Stat(smcphubPath); statErr == nil {
-			if mRes, mMan, mErr := selfupdate.CheckAuto(*manifestURL, "smcphub", Version, opts); mErr == nil && mRes.UpdateAvailable && mRes.AssetURL != "" {
-				if err := selfupdate.ApplyToPath(mMan, smcphubPath, opts); err != nil {
-					fmt.Fprintf(os.Stderr, "警告: smcphub の更新に失敗しました: %v\n", err)
-				} else {
-					fmt.Printf("smcphub を %s に更新しました。\n", mRes.LatestVersion)
-				}
-			}
-			v := strings.TrimSpace(res.LatestVersion)
-			if v != "" && !strings.HasPrefix(v, "v") {
-				v = "v" + v
-			}
-			if v != "" {
-				if _, etcErr := os.Stat("/etc/smcphub"); etcErr == nil {
-					_ = os.WriteFile("/etc/smcphub/VERSION", []byte(v+"\n"), 0o644)
-				}
-			}
-			if os.Geteuid() == 0 {
-				if _, lookErr := exec.LookPath("systemctl"); lookErr == nil {
-					if exec.Command("systemctl", "is-active", "--quiet", "smcphub").Run() == nil {
-						if err := exec.Command("systemctl", "restart", "smcphub").Run(); err == nil {
-							time.Sleep(500 * time.Millisecond)
-							if exec.Command("systemctl", "is-active", "--quiet", "smcphub").Run() == nil {
-								fmt.Println("smcphub サービスを再起動しました。")
-							} else {
-								fmt.Println("警告: 再起動後に smcphub が active になっていません。ログ: journalctl -u smcphub -n 50 --no-pager")
-							}
-						} else {
-							fmt.Printf("警告: smcphub の再起動に失敗しました: %v\n", err)
-						}
-					}
-				}
-			} else {
-				fmt.Println("smcphub サービスを再起動するには: sudo systemctl restart smcphub")
-			}
+	if selfNeeds {
+		if selfRes.Notes != "" {
+			fmt.Printf("リリースノート: %s\n", selfRes.Notes)
 		}
+		if err := updateApply(selfManifest, Version, effectivePub, opts); err != nil {
+			return err
+		}
+		fmt.Printf("shubctl を %s に更新しました。\n", selfRes.LatestVersion)
+	}
+	if sib == nil {
+		return nil
+	}
+	if sibNeeds {
+		if err := updateApplyToPath(sib.manifest, sib.path, opts); err != nil {
+			fmt.Fprintf(os.Stderr, "警告: smcphub の更新に失敗しました: %v\n", err)
+			return nil
+		}
+		fmt.Printf("smcphub を %s に更新しました。\n", sib.res.LatestVersion)
+		writeSmcphubVersionFile(sib.res.LatestVersion)
+		restartSmcphubIfActive()
+		return nil
+	}
+	// smcphub は最新だった: VERSION の版ずれだけ実バージョンに合わせておく。
+	if !sib.res.UpdateAvailable {
+		writeSmcphubVersionFile(sib.res.LatestVersion)
 	}
 	return nil
 }

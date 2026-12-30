@@ -52,10 +52,13 @@ type snpClient struct {
 func newSNPClient(base string, key *snp.Key) *snpClient {
 	return &snpClient{
 		baseURL: strings.TrimRight(base, "/"),
+		// ライブ配信の並行 in-flight 送信 (60 fps 目標) を HTTP/2 の多重化で捌く。
+		// ForceAttemptHTTP2 を明示して、カスタム Transport でも h2 を使えるようにする。
 		hc: &http.Client{Transport: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
-			MaxIdleConns:          16,
-			MaxIdleConnsPerHost:   16,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   32,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   15 * time.Second,
 			ResponseHeaderTimeout: 45 * time.Second,

@@ -266,6 +266,14 @@ out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
 check "resolve_latest_tag は 1 行の JSON でも draft を除いて選ぶ (got: $out)" \
   "$([[ "$out" == 'v0.3.0-Suzume.0' ]] && echo 0 || echo 1)"
 
+# API の並び順が古い→新しいでなくても、バージョンとして最大の v*-Suzume.* を選ぶ
+out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
+  curl() { printf '%s\n' '[{"tag_name":"v0.3.0-Suzume.9","draft":false},{"tag_name":"v0.3.0-Suzume.6","draft":false},{"tag_name":"v0.3.0-Suzume.10","draft":false}]'; }
+  resolve_latest_tag
+) 2>&1 )
+check "resolve_latest_tag は API 順でなくバージョン最大を選ぶ (got: $out)" \
+  "$([[ "$out" == 'v0.3.0-Suzume.10' ]] && echo 0 || echo 1)"
+
 out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
   curl() { printf '[]\n'; }
   resolve_latest_tag

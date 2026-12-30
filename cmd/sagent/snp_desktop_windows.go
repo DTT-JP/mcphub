@@ -32,7 +32,11 @@ func newSNPDesktop(a *Agent) snpDesktop {
 
 // screenshotWithMax mirrors Agent.screenshotWithOpts with an explicit maxBytes
 // budget (SNP std.desktop.screenshot max_bytes).
-func (a *Agent) screenshotWithMax(windowID string, opts CaptureOpts, max int64) (*Capture, error) {
+//
+// v0.3.0-Suzume.7: needBase64=false (SNP / live 経路) では ImageBase64 を作らない。
+// SNP は cap.Raw (生バイト) しか使わないので、毎フレーム 10〜100KB を base64
+// 化する無駄を省く。ウィンドウのメタ情報も短い TTL キャッシュから読む。
+func (a *Agent) screenshotWithMax(windowID string, opts CaptureOpts, max int64, needBase64 bool) (*Capture, error) {
 	if e := a.screenGate(); e != nil {
 		return nil, e
 	}
@@ -59,11 +63,16 @@ func (a *Agent) screenshotWithMax(windowID string, opts CaptureOpts, max int64) 
 	id := a.captures.add(windowID, rect)
 	var title, app string
 	if _, _, special, _ := parseScreenTarget(windowID); !special {
-		title, app = a.backend.WindowMeta(windowID)
+		title, app = a.windowMetaCached(windowID)
 	}
-	c := &Capture{CaptureID: id, Rect: rect, ImageBase64: b64(img), MimeType: mime, WindowTitle: title, App: app,
+	c := &Capture{CaptureID: id, Rect: rect, MimeType: mime, WindowTitle: title, App: app,
 		CaptureMode: frame.Mode, CaptureFallbackReason: frame.FallbackReason, Raw: img}
-	if fw, fh := imageDimensions(img); fw > 0 && fh > 0 {
+	if needBase64 {
+		c.ImageBase64 = b64(img)
+	}
+	if frame.Width > 0 && frame.Height > 0 {
+		c.Width, c.Height = frame.Width, frame.Height
+	} else if fw, fh := imageDimensions(img); fw > 0 && fh > 0 {
 		c.Width, c.Height = fw, fh
 	} else {
 		c.Width, c.Height = rect.Width, rect.Height
@@ -190,7 +199,7 @@ func (w *windowsDesktop) Screenshot(ctx context.Context, req shotReq) (*shotOut,
 		max = req.MaxBytes
 	}
 	opts := CaptureOpts{Format: format, Quality: req.Quality, MaxWidth: req.MaxWidth, Mode: mode}
-	cap, err := w.a.screenshotWithMax(windowID, opts, max)
+	cap, err := w.a.screenshotWithMax(windowID, opts, max, false)
 	if err != nil {
 		return nil, jobErrToSNP(err)
 	}
@@ -441,7 +450,7 @@ func (w *windowsDesktop) Window(args map[string]any) (map[string]any, *snp.Engin
 	if rect, ok := w.a.backend.WindowRect(windowID); ok {
 		out["rect"] = snp.Rect{X: rect.X, Y: rect.Y, Width: rect.Width, Height: rect.Height}
 	}
-	title, app := w.a.backend.WindowMeta(windowID)
+	title, app := w.a.windowMetaCached(windowID)
 	if title != "" {
 		out["window_title"] = title
 	}

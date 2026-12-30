@@ -320,14 +320,14 @@
     "max": 2000
   },
   "live_screenshot_rate_per_sec": {
-    "default": 10,
+    "default": 70,
     "min": 1,
-    "max": 100
+    "max": 120
   },
   "live_screenshot_burst": {
-    "default": 20,
+    "default": 120,
     "min": 1,
-    "max": 200
+    "max": 240
   },
   "live_screenshot_audit_sec": {
     "default": 30,
@@ -347,7 +347,7 @@
   "live_screenshot_fps": {
     "default": 5,
     "min": 1,
-    "max": 10
+    "max": 60
   },
   "screenshot_jpeg_quality": {
     "default": 80,

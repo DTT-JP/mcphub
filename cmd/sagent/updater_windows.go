@@ -8,12 +8,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"mcphub/internal/selfupdate"
+
+	"golang.org/x/sys/windows"
 )
 
 const updateCheckInterval = 6 * time.Hour
@@ -42,6 +45,44 @@ func cleanupOldBackups(dir string) {
 	}
 	for _, m := range matches {
 		_ = os.Remove(m)
+	}
+}
+
+// cleanupOldRestartScripts removes stale %TEMP%\sagent-restart-<pid>.ps1 / .cmd
+// files left behind by earlier versions (e.g. the old .cmd tasklist|find
+// waiters) or by a restart script that was killed before its finally block.
+// Scripts belonging to a process that is still alive (and our own PID) are kept.
+func cleanupOldRestartScripts() {
+	dir := os.TempDir()
+	pidAlive := func(pid int) bool {
+		if pid <= 0 || pid == os.Getpid() {
+			return true
+		}
+		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+		if err != nil {
+			return false
+		}
+		defer windows.CloseHandle(h)
+		var code uint32
+		if err := windows.GetExitCodeProcess(h, &code); err != nil {
+			return false
+		}
+		return code == 259 // STILL_ACTIVE
+	}
+	for _, pat := range []string{"sagent-restart-*.ps1", "sagent-restart-*.cmd"} {
+		matches, err := filepath.Glob(filepath.Join(dir, pat))
+		if err != nil {
+			continue
+		}
+		for _, m := range matches {
+			base := filepath.Base(m)
+			stem := strings.TrimSuffix(strings.TrimPrefix(base, "sagent-restart-"), filepath.Ext(base))
+			pid, perr := strconv.Atoi(stem)
+			if perr == nil && pidAlive(pid) {
+				continue
+			}
+			_ = os.Remove(m)
+		}
 	}
 }
 
@@ -87,6 +128,14 @@ func restartScriptBody(pid int, taskName, exe, dir string) string {
 `+
 		`  }
 `+
+		`  if (Get-Process -Id %d -ErrorAction SilentlyContinue) {
+`+
+		`    $null = & schtasks.exe /End /TN '%s' 2>&1
+`+
+		`    Start-Sleep -Seconds 3
+`+
+		`  }
+`+
 		`  $null = & schtasks.exe /Run /TN '%s' 2>&1
 `+
 		`  if ($LASTEXITCODE -ne 0) {
@@ -100,7 +149,7 @@ func restartScriptBody(pid int, taskName, exe, dir string) string {
 		`  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 `+
 		`}
-`, pid, psSingleQuote(taskName), psSingleQuote(exe), args)
+`, pid, pid, psSingleQuote(taskName), psSingleQuote(taskName), psSingleQuote(exe), args)
 }
 
 // restartAgentViaTask schedules a delayed restart so this process can exit first.
@@ -153,6 +202,8 @@ func startPeriodicUpdateCheck(ctx context.Context, dir string) {
 		updState.mu.Unlock()
 	}
 	cleanupOldBackups(updateDir())
+	// 旧版が残した %TEMP%\sagent-restart-*.cmd / .ps1 を起動時に片付ける。
+	cleanupOldRestartScripts()
 	go func() {
 		// Short initial delay so startup UI and pairing/heartbeat settle first.
 		select {
@@ -264,6 +315,7 @@ func applyUpdateAsync() {
 			return
 		}
 		writeVersionFile(updateDir(), targetVer)
+		cleanupOldRestartScripts()
 		if err := restartAgentViaTask(); err == nil {
 			showBalloon("sMCPHub Agent 更新完了", fmt.Sprintf("%s に更新しました。自動的に再起動します。", targetVer))
 			time.Sleep(500 * time.Millisecond)

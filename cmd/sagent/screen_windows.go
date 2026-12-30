@@ -257,10 +257,11 @@ func (winBackend) Capture(windowID string, maxBytes int64, opts CaptureOpts) (Ca
 	if !ok {
 		return CaptureFrame{}, jobErr("not_found", "ウィンドウがありません")
 	}
-	// 最小化中は復元してから撮る
+	// 最小化中のウィンドウは復元せずにエラーを返す (v0.3.0-Suzume.7)。
+	// 以前は ShowWindow(SW_RESTORE) で復元していたため、ライブ閲覧中に
+	// 裏のウィンドウが勝手に開いてしまった。
 	if isIconic(hwnd) {
-		pShowWindow.Call(hwnd, 9 /*SW_RESTORE*/)
-		time.Sleep(150 * time.Millisecond)
+		return CaptureFrame{}, jobErr("minimized", "ウィンドウは最小化されています")
 	}
 	rect, ok := windowRect(hwnd)
 	if !ok || rect.Width <= 0 || rect.Height <= 0 {
@@ -269,6 +270,7 @@ func (winBackend) Capture(windowID string, maxBytes int64, opts CaptureOpts) (Ca
 	if rect.Width > 16384 || rect.Height > 16384 || int64(rect.Width)*int64(rect.Height) > 64*1024*1024 {
 		return CaptureFrame{}, jobErr("too_large", "ウィンドウが大きすぎます")
 	}
+	key := fmt.Sprintf("w:%s|%s|%d|%d|%d|%s", windowID, opts.Format, opts.Quality, opts.MaxWidth, maxBytes, opts.Mode)
 	plan := newPlatformCapturePlan(opts.Mode, captureTargetWindow)
 	return runCapture(plan,
 		func() (CaptureFrame, error) {
@@ -277,7 +279,7 @@ func (winBackend) Capture(windowID string, maxBytes int64, opts CaptureOpts) (Ca
 			if err != nil {
 				return CaptureFrame{}, err
 			}
-			return encodeCaptureFrame(rgba, w, h, rect, maxBytes, opts)
+			return encodeCaptureFrameCached(key, rgba, w, h, rect, maxBytes, opts)
 		},
 		func() (CaptureFrame, error) {
 			// 従来の GDI 経路: PrintWindow → (失敗・真っ黒なら) BitBlt。
@@ -285,7 +287,7 @@ func (winBackend) Capture(windowID string, maxBytes int64, opts CaptureOpts) (Ca
 			if err != nil {
 				return CaptureFrame{}, err
 			}
-			return encodeCaptureFrame(rgba, rect.Width, rect.Height, rect, maxBytes, opts)
+			return encodeCaptureFrameCached(key, rgba, rect.Width, rect.Height, rect, maxBytes, opts)
 		})
 }
 
@@ -297,7 +299,39 @@ func encodeCaptureFrame(rgba []byte, w, h int, rect Rect, maxBytes int64, opts C
 	if err != nil {
 		return CaptureFrame{}, err
 	}
-	return CaptureFrame{Image: img, MimeType: mime, Rect: rect}, nil
+	ew, eh := w, h
+	if opts.MaxWidth > 0 && w > opts.MaxWidth {
+		ew = opts.MaxWidth
+		eh = h * ew / w
+		if eh < 1 {
+			eh = 1
+		}
+	}
+	return CaptureFrame{Image: img, MimeType: mime, Rect: rect, Width: ew, Height: eh}, nil
+}
+
+// captureEncodeCache は同一条件の前フレームと画素が同じならエンコード結果を再利用する
+// (静止画面での再縮小・再 JPEG エンコードを省く)。
+var captureEncodeCache staticEncodeCache
+
+func encodeCaptureFrameCached(key string, rgba []byte, w, h int, rect Rect, maxBytes int64, opts CaptureOpts) (CaptureFrame, error) {
+	if img, mime, ok := captureEncodeCache.get(key, rgba, w, h); ok {
+		ew, eh := w, h
+		if opts.MaxWidth > 0 && w > opts.MaxWidth {
+			ew = opts.MaxWidth
+			eh = h * ew / w
+			if eh < 1 {
+				eh = 1
+			}
+		}
+		return CaptureFrame{Image: img, MimeType: mime, Rect: rect, Width: ew, Height: eh}, nil
+	}
+	frame, err := encodeCaptureFrame(rgba, w, h, rect, maxBytes, opts)
+	if err != nil {
+		return CaptureFrame{}, err
+	}
+	captureEncodeCache.put(key, rgba, w, h, frame.Image, frame.MimeType)
+	return frame, nil
 }
 
 // captureScreen は画面全体を撮る。kind は "screen"(主モニタ) / "all"(全モニタ) / "monitor"(番号指定)。
@@ -317,6 +351,7 @@ func captureScreen(kind string, index int, maxBytes int64, opts CaptureOpts) (Ca
 	if kind == "all" {
 		targetKind = captureTargetAll
 	}
+	key := fmt.Sprintf("s:%s:%d|%s|%d|%d|%d|%s", kind, index, opts.Format, opts.Quality, opts.MaxWidth, maxBytes, opts.Mode)
 	plan := newPlatformCapturePlan(opts.Mode, targetKind)
 	return runCapture(plan,
 		func() (CaptureFrame, error) {
@@ -328,14 +363,14 @@ func captureScreen(kind string, index int, maxBytes int64, opts CaptureOpts) (Ca
 			if err != nil {
 				return CaptureFrame{}, err
 			}
-			return encodeCaptureFrame(rgba, w, h, rect, maxBytes, opts)
+			return encodeCaptureFrameCached(key, rgba, w, h, rect, maxBytes, opts)
 		},
 		func() (CaptureFrame, error) {
 			rgba, err := grabScreenBGRA(rect)
 			if err != nil {
 				return CaptureFrame{}, err
 			}
-			return encodeCaptureFrame(rgba, rect.Width, rect.Height, rect, maxBytes, opts)
+			return encodeCaptureFrameCached(key, rgba, rect.Width, rect.Height, rect, maxBytes, opts)
 		})
 }
 
@@ -382,19 +417,53 @@ func getSystemMetrics(index int) int {
 	return int(int32(r))
 }
 
+// encodeScratchPool reuses the encode buffer and the downscale destination for
+// capture encoding (v0.3.0-Suzume.7: no per-frame bytes.Buffer / NRGBA alloc).
+type encodeScratch struct {
+	buf bytes.Buffer
+	dst image.NRGBA
+}
+
+var encodeScratchPool = sync.Pool{New: func() any { return &encodeScratch{} }}
+
 // encodeCaptureRGBA は RGBA の画素を PNG または JPEG にする。
 // opts.Format=="jpeg" なら JPEG 優先、空なら PNG 優先 (上限を超えたら JPEG)。
 // opts.MaxWidth>0 で幅が超える場合は縦横比を保って縮小する (#26)。
 func encodeCaptureRGBA(rgba []byte, rect Rect, maxBytes int64, opts CaptureOpts) ([]byte, string, error) {
 	img := &image.NRGBA{Pix: rgba, Stride: rect.Width * 4, Rect: image.Rect(0, 0, rect.Width, rect.Height)}
+	sc := encodeScratchPool.Get().(*encodeScratch)
+	defer func() {
+		sc.buf.Reset()
+		encodeScratchPool.Put(sc)
+	}()
 	if opts.MaxWidth > 0 && rect.Width > opts.MaxWidth {
-		img = downscaleNRGBA(img, opts.MaxWidth)
+		dw := opts.MaxWidth
+		dh := rect.Height * dw / rect.Width
+		if dh < 1 {
+			dh = 1
+		}
+		n := dw * dh * 4
+		if cap(sc.dst.Pix) < n {
+			sc.dst.Pix = make([]byte, n)
+		}
+		sc.dst.Pix = sc.dst.Pix[:n]
+		sc.dst.Stride = dw * 4
+		sc.dst.Rect = image.Rect(0, 0, dw, dh)
+		downscaleNRGBAInto(img, &sc.dst)
+		img = &sc.dst
 	}
-	var buf bytes.Buffer
+	buf := &sc.buf
+	buf.Reset()
+	// buf はプールで使い回すので、戻す値は専用のスライスへコピーして返す。
+	copyOut := func() []byte {
+		out := make([]byte, buf.Len())
+		copy(out, buf.Bytes())
+		return out
+	}
 	if opts.Format != "jpeg" {
-		encErr := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, img)
+		encErr := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(buf, img)
 		if encErr == nil && int64(buf.Len()) <= maxBytes {
-			return buf.Bytes(), "image/png", nil
+			return copyOut(), "image/png", nil
 		}
 		if opts.Format == "png" { // 明示的な PNG 指定は JPEG に勝手に切り替えない
 			if encErr != nil {
@@ -409,10 +478,10 @@ func encodeCaptureRGBA(rgba []byte, rect Rect, maxBytes int64, opts CaptureOpts)
 		// Hub が設定 screenshot_jpeg_quality を引数で渡す。ここは引数なしの場合の予備
 		quality = 85
 	}
-	if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); encErr != nil {
+	if encErr := jpeg.Encode(buf, img, &jpeg.Options{Quality: quality}); encErr != nil {
 		return nil, "", jobErr("io_error", "画像を変換できません")
 	}
-	return buf.Bytes(), "image/jpeg", nil
+	return copyOut(), "image/jpeg", nil
 }
 
 // captureSurface は画面と互換のメモリ DC に、トップダウン 32bit の描画先を用意する。
@@ -560,38 +629,106 @@ func (s *captureSurface) pixels() (rgba []byte, allBlack bool, err error) {
 		src = out
 	}
 	allBlack = true
+	// BGRA (トップダウン 32bit) → RGBA。4 バイトを uint32 単位で変換する。
+	n &= ^3
 	for i := 0; i < n; i += 4 {
-		b, g, r := src[i], src[i+1], src[i+2]
-		if b != 0 || g != 0 || r != 0 {
+		v := *(*uint32)(unsafe.Pointer(&src[i]))
+		if v&0x00ffffff != 0 {
 			allBlack = false
 		}
-		out[i] = r // BGRA → RGBA
-		out[i+1] = g
-		out[i+2] = b
-		out[i+3] = 0xff
+		*(*uint32)(unsafe.Pointer(&out[i])) = ((v & 0x00ff0000) >> 16) | (v & 0x0000ff00) | ((v & 0x000000ff) << 16) | 0xff000000
 	}
 	return out, allBlack, nil
 }
 
-// grabWindowRGBA は PrintWindow でウィンドウ自身に描かせる。失敗したとき、または
+// printWindowTimeout は PrintWindow を待つ上限。対象アプリの UI スレッドが
+// 応答なしだと PrintWindow は永远に戻らないため、これを超えたら BitBlt に落ちる。
+const printWindowTimeout = 400 * time.Millisecond
+
+// printWindowCooldown はタイムアウトした HWND を PrintWindow せず BitBlt にする止める期間。
+const printWindowCooldown = 30 * time.Second
+
+var printWindowStuck struct {
+	mu    sync.Mutex
+	until map[uintptr]time.Time
+}
+
+func printWindowTimedOutRecently(hwnd uintptr) bool {
+	printWindowStuck.mu.Lock()
+	defer printWindowStuck.mu.Unlock()
+	until, ok := printWindowStuck.until[hwnd]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(printWindowStuck.until, hwnd)
+		return false
+	}
+	return true
+}
+
+func markPrintWindowStuck(hwnd uintptr) {
+	printWindowStuck.mu.Lock()
+	defer printWindowStuck.mu.Unlock()
+	if printWindowStuck.until == nil || len(printWindowStuck.until) > 256 {
+		printWindowStuck.until = map[uintptr]time.Time{}
+	}
+	printWindowStuck.until[hwnd] = time.Now().Add(printWindowCooldown)
+}
+
+// grabWindowBGRA は PrintWindow でウィンドウ自身に描かせる。失敗したとき、または
 // 結果が真っ黒 (Edge/Chrome/Electron などの GPU 描画でよくある) のときは、
 // デスクトップ DC の該当位置から BitBlt (SRCCOPY | CAPTUREBLT) で複写する。
+//
+// v0.3.0-Suzume.7: PrintWindow は別 goroutine で呼んで printWindowTimeout で打ち切る。
+// 対象アプリの UI スレッドが固まっていても撮影ゴルーチン (ライブ配信ジョブごと) が
+// 永远に止まらない。打ち切り時は同じ HWND を printWindowCooldown の間 BitBlt 専用に
+// して、固まった呼び出しを何度も積み重ねない。
 func grabWindowBGRA(hwnd uintptr, rect Rect) ([]byte, error) {
 	w, h := rect.Width, rect.Height
-	s, err := acquireCaptureSurface(rect, true)
+	if !printWindowTimedOutRecently(hwnd) {
+		s, err := acquireCaptureSurface(rect, true)
+		if err != nil {
+			return nil, err
+		}
+		done := make(chan uintptr, 1)
+		go func() {
+			r, _, _ := pPrintWindow.Call(hwnd, s.memDC, 2 /*PW_RENDERFULLCONTENT*/)
+			done <- r
+		}()
+		var pwOk uintptr
+		timer := time.NewTimer(printWindowTimeout)
+		select {
+		case pwOk = <-done:
+			timer.Stop()
+		case <-timer.C:
+			// PrintWindow がまだ対象の UI スレッドで待っている。この描画領域は
+			// 戻ったら goroutine が返す (プールには戻さない) ことにして、
+			// ここでは BitBlt 用に別の描画領域を取る。
+			markPrintWindowStuck(hwnd)
+			go func() {
+				<-done
+				releaseCaptureSurface(s)
+			}()
+			s = nil
+		}
+		if s != nil {
+			if pwOk != 0 {
+				rgba, allBlack, err := s.pixels()
+				if err == nil && !allBlack {
+					releaseCaptureSurface(s)
+					return rgba, nil
+				}
+			}
+			releaseCaptureSurface(s)
+		}
+	}
+	// デスクトップ DC から複写 (画面に見えている内容)
+	s, err := acquireCaptureSurface(rect, false)
 	if err != nil {
 		return nil, err
 	}
 	defer releaseCaptureSurface(s)
-
-	pwOk, _, _ := pPrintWindow.Call(hwnd, s.memDC, 2 /*PW_RENDERFULLCONTENT*/)
-	if pwOk != 0 {
-		rgba, allBlack, err := s.pixels()
-		if err == nil && !allBlack {
-			return rgba, nil
-		}
-	}
-	// デスクトップ DC から複写 (画面に見えている内容)
 	r, _, bltErr := pBitBlt.Call(s.memDC, 0, 0, uintptr(w), uintptr(h),
 		s.screenDC, uintptr(int32(rect.X)), uintptr(int32(rect.Y)), srcCopyCaptureBlt)
 	if r == 0 {

@@ -920,6 +920,7 @@ func (h *Hub) snpJobAck(c *snpCtx) {
 			obj = snp.ErrorObjectFromCode(in.Error.Code, in.Error.Detail)
 		}
 		_, _ = h.db.Exec(`UPDATE snp_jobs SET state='failed',result_state='failed',error_json=?,updated_at=? WHERE id=?`, mustJSON(obj), now, j.ID)
+		h.flushLiveProgress(j.ID)
 		h.snpFinishLegacyFailure(j, &obj)
 		c.empty(204)
 		return
@@ -1192,6 +1193,8 @@ func (h *Hub) snpJobResult(c *snpCtx) {
 		c.empty(204)
 		return
 	}
+	// ライブ配信の最新 seq/時刻を確実に書き戻す (毎フレーム書かない代わりに終了時に flush)。
+	h.flushLiveProgress(j.ID)
 	h.snpFinishLegacy(j, &res)
 	h.signal()
 	c.empty(204)
@@ -1493,6 +1496,87 @@ func (h *Hub) snpContentGet(c *snpCtx, j *snpJob) {
 
 // ---- POST /node/v0/jobs/{id}/live ----
 
+// liveJobProgress keeps the newest live frame seq/time of one streaming job in
+// memory. POST /jobs/{id}/live used to UPDATE snp_jobs on every accepted frame;
+// at 60 fps that is 60+ writes/s on the single SQLite connection. The newest
+// values live here, the row is written back at most once per second (and when
+// the job reaches a terminal state).
+type liveJobProgress struct {
+	seq, at       int64
+	flushedSeq    int64
+	flushedAt     int64
+	lastFlushTime time.Time
+}
+
+// liveProgressPeek returns the last accepted seq of jobID (from memory, seeded
+// from the DB row) without modifying anything.
+func (h *Hub) liveProgressPeek(jobID string, dbSeq, dbAt int64, now time.Time) int64 {
+	h.liveProgMu.Lock()
+	defer h.liveProgMu.Unlock()
+	if h.liveProg == nil {
+		h.liveProg = map[string]*liveJobProgress{}
+	}
+	p := h.liveProg[jobID]
+	if p == nil {
+		if len(h.liveProg) > 4096 { // 無限に増やさない
+			h.liveProg = map[string]*liveJobProgress{}
+		}
+		p = &liveJobProgress{seq: dbSeq, at: dbAt, flushedSeq: dbSeq, flushedAt: dbAt, lastFlushTime: now}
+		h.liveProg[jobID] = p
+	}
+	if dbSeq > p.seq { // DB の方が新しい (別経路で書かれた)
+		p.seq, p.at, p.flushedSeq, p.flushedAt = dbSeq, dbAt, dbSeq, dbAt
+	}
+	return p.seq
+}
+
+// liveProgressAdvance records an accepted frame seq/time in memory and reports
+// whether it is time to write the row back (at most once per second).
+func (h *Hub) liveProgressAdvance(jobID string, seq, at int64, now time.Time) (flushSeq, flushAt int64, flush bool) {
+	h.liveProgMu.Lock()
+	defer h.liveProgMu.Unlock()
+	p := h.liveProg[jobID]
+	if p == nil {
+		p = &liveJobProgress{lastFlushTime: now}
+		h.liveProg[jobID] = p
+	}
+	// 並行 in-flight 送信の到着順が入れ替わっても seq を戻さない。
+	if seq <= p.seq {
+		return 0, 0, false
+	}
+	p.seq, p.at = seq, at
+	if now.Sub(p.lastFlushTime) >= time.Second {
+		p.flushedSeq, p.flushedAt = seq, at
+		p.lastFlushTime = now
+		return seq, at, true
+	}
+	return 0, 0, false
+}
+
+// flushLiveProgress writes the newest in-memory live progress of jobID to
+// snp_jobs and forgets the entry (called when the job ends, and by the
+// throttled periodic flush).
+func (h *Hub) flushLiveProgress(jobID string) {
+	h.liveProgMu.Lock()
+	p := h.liveProg[jobID]
+	if p == nil {
+		h.liveProgMu.Unlock()
+		return
+	}
+	seq, at := p.seq, p.at
+	dirty := seq != p.flushedSeq || at != p.flushedAt
+	h.liveProgMu.Unlock()
+	if dirty {
+		_, _ = h.db.Exec(`UPDATE snp_jobs SET live_last_seq=?,live_last_at=?,lease_at=?,updated_at=? WHERE id=?`,
+			seq, at, at/1e9, at/1e9, jobID)
+	}
+	h.liveProgMu.Lock()
+	if cur := h.liveProg[jobID]; cur == p {
+		delete(h.liveProg, jobID)
+	}
+	h.liveProgMu.Unlock()
+}
+
 func (h *Hub) snpIsLiveOnly(j *snpJob) bool { return false }
 
 func (h *Hub) snpLivePush(c *snpCtx) {
@@ -1519,26 +1603,37 @@ func (h *Hub) snpLivePush(c *snpCtx) {
 		c.writeError(410, "DAT604", "live job cancelled")
 		return
 	}
-	now := c.now.UnixNano()
-	// Rate limit: live_rate_limit_per_sec (default 10/s).
-	limit := h.snpLimits().LiveRateLimitPerSec
-	if limit <= 0 {
-		limit = 10
-	}
-	if j.LiveLastAt != 0 && now-j.LiveLastAt < int64(time.Second)/limit {
-		c.respondWithRetry(429, "SYS801", "live frame rate exceeded", 1)
-		return
-	}
 	seq, err := strconv.ParseInt(strings.TrimSpace(c.header("Node-Frame-Seq")), 10, 64)
 	if err != nil || seq < 1 {
 		c.writeError(400, "TRN101", "Node-Frame-Seq must be an integer >= 1")
 		return
 	}
-	if seq <= j.LiveLastSeq {
+	nowT := c.now
+	now := nowT.UnixNano()
+	// 重複・順序逆転フレームはレート消費なしで静かに落とす。
+	if seq <= h.liveProgressPeek(j.ID, j.LiveLastSeq, j.LiveLastAt, nowT) {
 		c.empty(204) // duplicate or out of order: silently drop
 		return
 	}
-	frameMax := h.snpLimits().FrameMaxBytes
+	// Rate limit: トークンバケット (live_rate_limit_per_sec = 設定連動の上限、
+	// 既定 70/秒、burst = live_screenshot_burst 既定 120)。到着梺らぎ程度で
+	// 429 を返さないよう、旧ゼロジッター判定 (now-last < 1s/limit) は廃止した。
+	limits := h.snpLimits()
+	rate := limits.LiveRateLimitPerSec
+	if rate <= 0 {
+		rate = 60
+	}
+	burst := h.setting("live_screenshot_burst")
+	if burst < 1 {
+		burst = 1
+	}
+	if !h.allowRateWith("snplive:"+j.ID, rate, burst) {
+		// バースト枠も使い切ったときだけ 429。Retry-After 0 (待機秒は 0 以上 = 直後の
+		// 次フレームで再試行してよい) にし、1 秒の視聴停止を起こさない。
+		c.respondWithRetry(429, "SYS801", "live frame rate exceeded", 0)
+		return
+	}
+	frameMax := limits.FrameMaxBytes
 	if frameMax <= 0 {
 		frameMax = 8 << 20
 	}
@@ -1609,7 +1704,11 @@ func (h *Hub) snpLivePush(c *snpCtx) {
 		c.writeError(400, "TRN101", "empty live frame")
 		return
 	}
-	_, _ = h.db.Exec(`UPDATE snp_jobs SET live_last_seq=?,live_last_at=?,lease_at=?,updated_at=? WHERE id=?`, seq, now, now/1e9, now/1e9, j.ID)
+	// 最新 seq/時刻はまずメモリに記録し、snip_jobs への書戻しは 1 秒に 1 回だけ。
+	if fseq, fat, due := h.liveProgressAdvance(j.ID, seq, now, nowT); due {
+		_, _ = h.db.Exec(`UPDATE snp_jobs SET live_last_seq=?,live_last_at=?,lease_at=?,updated_at=? WHERE id=?`,
+			fseq, fat, fat/1e9, fat/1e9, j.ID)
+	}
 	// Deliver to a waiting legacy live-screenshot request (if any).
 	f := &liveFrame{
 		data: image, mimeType: normalizeImageMime(mime), captureID: meta.CaptureID,

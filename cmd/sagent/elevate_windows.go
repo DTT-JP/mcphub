@@ -229,35 +229,78 @@ func ensureAutostartTask(dir string) {
 	showInfoDialog("sMCPHub Agent", "自動起動タスク（sMCPHub-Agent）を登録しました。")
 }
 
-// acquireSingleInstance は多重起動を防ぎ、既に起動中なら状態ウィンドウを前面へ出す。
-func acquireSingleInstance() bool {
+// tryAcquireSingleInstance takes the single-instance mutex. already=true means
+// another instance currently holds it.
+func tryAcquireSingleInstance() (acquired bool, already bool) {
 	name, err := windows.UTF16PtrFromString(singleInstanceMutexName)
 	if err != nil {
-		return true
+		return true, false
 	}
 	h, err := windows.CreateMutex(nil, false, name)
 	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		if h != 0 {
 			_ = windows.CloseHandle(h)
 		}
-		// 状態ウィンドウはまだ開いていないことが多いので、トレイに
-		// 「状態を開く」メッセージを送る。トレイが居なければ状態ウィンドウを直接前面化。
-		if trayHwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr("SmcphubAgentTrayWnd"))), 0); trayHwnd != 0 {
-			pPostMessageW.Call(trayHwnd, wmTrayOpenStatus, 0, 0)
-			return false
-		}
-		if hwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr("SmcphubAgentStatusWnd"))), 0); hwnd != 0 {
-			pShowWindow.Call(hwnd, swShow)
-			pShowWindow.Call(hwnd, swRestore)
-			pSetForegroundWindow.Call(hwnd)
-		}
-		return false
+		return false, true
 	}
 	if err != nil {
-		return true
+		return true, false
 	}
 	singleInstanceMutex = h
-	return true
+	return true, false
+}
+
+// bringRunningInstanceToFront asks the already running instance to show its
+// status window (tray message, or the status window itself).
+func bringRunningInstanceToFront() {
+	// 状態ウィンドウはまだ開いていないことが多いので、トレイに
+	// 「状態を開く」メッセージを送る。トレイが居なければ状態ウィンドウを直接前面化。
+	if trayHwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr("SmcphubAgentTrayWnd"))), 0); trayHwnd != 0 {
+		pPostMessageW.Call(trayHwnd, wmTrayOpenStatus, 0, 0)
+		return
+	}
+	if hwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr("SmcphubAgentStatusWnd"))), 0); hwnd != 0 {
+		pShowWindow.Call(hwnd, swShow)
+		pShowWindow.Call(hwnd, swRestore)
+		pSetForegroundWindow.Call(hwnd)
+	}
+}
+
+// acquireSingleInstance は多重起動を防ぎ、既に起動中なら状態ウィンドウを前面へ出す。
+func acquireSingleInstance() bool { return acquireSingleInstanceWait(0) }
+
+// acquireSingleInstanceFor is the entry point used by main: a self-update
+// restart (-elevated-launch) may start while the previous process is still
+// shutting down, so it waits up to restartMutexWait for the mutex to be
+// released instead of exiting immediately and leaving no agent running.
+func acquireSingleInstanceFor(restart bool) bool {
+	if restart {
+		return acquireSingleInstanceWait(restartMutexWait)
+	}
+	return acquireSingleInstanceWait(0)
+}
+
+// restartMutexWait is how long a restart-launched instance waits for the old
+// process to release the single-instance mutex.
+const restartMutexWait = 30 * time.Second
+
+func acquireSingleInstanceWait(wait time.Duration) bool {
+	deadline := time.Now().Add(wait)
+	for {
+		acquired, already := tryAcquireSingleInstance()
+		if acquired {
+			return true
+		}
+		if !already {
+			return true
+		}
+		if wait > 0 && time.Now().Before(deadline) {
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+		bringRunningInstanceToFront()
+		return false
+	}
 }
 
 // closeRunningInstanceAndWait asks the running tray instance to exit (WM_CLOSE)

@@ -214,13 +214,13 @@ var settingsMeta = map[string]settingMeta{
 	},
 	"live_screenshot_rate_per_sec": {
 		Title:       "ライブ画面監視レート上限",
-		Description: "管理者セッションのライブ画面取得（live=1）の毎秒リクエスト上限。",
+		Description: "管理者セッションのライブ画面取得（live=1）の毎秒上限。Node へのフレーム配信上限（discovery の limits.live_rate_limit_per_sec）もこの値に従う（既定 70、1〜120）。",
 		Unit:        "回/秒",
 		Category:    "screen",
 	},
 	"live_screenshot_burst": {
 		Title:       "ライブ画面監視バースト上限",
-		Description: "管理者セッションのライブ画面取得で許容する瞬間バースト回数。",
+		Description: "ライブ画面取得のトークンバケットが許容する瞬間バースト回数（既定 120、1〜240）。",
 		Unit:        "回",
 		Category:    "screen",
 	},
@@ -244,7 +244,7 @@ var settingsMeta = map[string]settingMeta{
 	},
 	"live_screenshot_fps": {
 		Title:       "ライブ画面監視の配信フレームレート",
-		Description: "連続ライブ配信で PC が 1 秒あたりに撮って送るフレーム数（1〜10）。要求側が fps を指定した場合はそちらを 1〜10 に丸めて使う。",
+		Description: "連続ライブ配信で PC が 1 秒あたりに撮って送るフレーム数（1〜60、既定 5）。要求側が fps を指定した場合はそちらを使う（1〜60 の範囲外は 400）。30 fps 以上で品質未指定のときは既定 JPEG 品質を 55 に下げる。",
 		Unit:        "fps",
 		Category:    "screen",
 	},

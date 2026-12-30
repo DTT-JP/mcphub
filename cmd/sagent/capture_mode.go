@@ -46,9 +46,13 @@ const (
 // CaptureFrame は Backend.Capture の戻り値。画像・MIME・元のウィンドウ矩形に加えて、
 // 実際に使われた撮影方式 (Mode: "wgc" | "gdi") と、WGC から GDI に落ちた理由を返す。
 type CaptureFrame struct {
-	Image          []byte
-	MimeType       string
-	Rect           Rect
+	Image    []byte
+	MimeType string
+	Rect     Rect
+	// Width/Height はエンコード後の実画像寸法 (max_width で縮小した値)。
+	// 0 のときは未設定 (呼び出し側が DecodeConfig で補う)。
+	Width          int
+	Height         int
 	Mode           string
 	FallbackReason string
 }

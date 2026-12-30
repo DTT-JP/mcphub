@@ -350,6 +350,7 @@ func TestCIMDRealHTTPSAndRedirect(t *testing.T) {
 	redirectTo = ""
 	e.h.cimdCache = map[string]cimdEntry{}
 	e.h.db.Exec(`INSERT OR REPLACE INTO settings(key,value,updated_by,updated_at) VALUES('cimd_max_bytes',1024,'t',0)`)
+	e.h.invalidateSettings()
 	big := http.NewServeMux()
 	big.HandleFunc("/meta.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -84,6 +84,7 @@ func TestMailLimits(t *testing.T) {
 	// メールの上限
 	e.h.db.Exec(`INSERT OR REPLACE INTO settings(key,value,updated_by,updated_at) VALUES('mail_body_max_bytes',1024,'t',0),
 		('mail_recipients_max',1,'t',0),('mail_subject_max_chars',10,'t',0)`)
+	e.h.invalidateSettings()
 	e.want(413, "POST", "/api/v1/mail", aTok, `{"to":["`+b.ID+`"],"body":"`+strings.Repeat("x", 1025)+`"}`)
 	e.want(413, "POST", "/api/v1/mail", aTok, `{"to":["`+b.ID+`"],"subject":"12345678901"}`)
 	e.want(413, "POST", "/api/v1/mail", aTok, `{"to":["owner","`+b.ID+`"],"subject":"s"}`)
@@ -93,6 +94,7 @@ func TestMailLimits(t *testing.T) {
 func TestPairingPendingCap(t *testing.T) {
 	e := newEnv(t)
 	e.h.db.Exec(`INSERT OR REPLACE INTO settings(key,value,updated_by,updated_at) VALUES('pairing_pending_max',10,'t',0)`)
+	e.h.invalidateSettings()
 	for i := 0; i < 10; i++ {
 		e.want(201, "POST", "/api/v1/pairing", "", `{"name":"dev`+itoa(i)+`","kind":"device"}`)
 	}

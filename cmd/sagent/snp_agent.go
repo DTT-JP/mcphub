@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -90,6 +91,7 @@ type snpSession struct {
 	heartbeat  int64
 	pollWait   int64
 	offlineSec int64
+	liveRate   int // Hub が広告したライブ配信上限 (limits.live_rate_limit_per_sec, 0 = 不明)
 	lastHB     time.Time
 	mu         sync.Mutex
 	log        *log.Logger
@@ -129,6 +131,56 @@ func newSNPSession(a *Agent, st *snpState, lg *log.Logger, dir string) (*snpSess
 		heartbeat: 15, pollWait: 30, offlineSec: 45}
 	s.overlay = globalOverlay
 	return s, nil
+}
+
+// setLiveRateLimit stores the Hub-advertised live frame rate cap
+// (discovery limits.live_rate_limit_per_sec / heartbeat settings).
+func (s *snpSession) setLiveRateLimit(n int64) {
+	if n <= 0 || n > 1000 {
+		return
+	}
+	s.mu.Lock()
+	s.liveRate = int(n)
+	s.mu.Unlock()
+}
+
+// liveRateLimit returns the Hub-advertised live frame rate cap (0 = unknown).
+func (s *snpSession) liveRateLimit() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.liveRate
+}
+
+// snpDiscoveryLiveRate fetches the Hub's unsigned discovery document and
+// returns limits.live_rate_limit_per_sec (0 when unavailable). This is only a
+// pacing hint: the same value is also delivered in the signed heartbeat
+// settings. Failures are ignored (the Hub still rate-limits the hard way).
+func snpDiscoveryLiveRate(ctx context.Context, base string) int {
+	hc := snp.NewFetchClient(10 * time.Second)
+	req, err := newGetRequest(ctx, strings.TrimRight(base, "/")+"/.well-known/suzume-node")
+	if err != nil {
+		return 0
+	}
+	res, err := hc.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return 0
+	}
+	var d struct {
+		Limits struct {
+			LiveRateLimitPerSec int64 `json:"live_rate_limit_per_sec"`
+		} `json:"limits"`
+	}
+	if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&d) != nil {
+		return 0
+	}
+	if d.Limits.LiveRateLimitPerSec <= 0 || d.Limits.LiveRateLimitPerSec > 1000 {
+		return 0
+	}
+	return int(d.Limits.LiveRateLimitPerSec)
 }
 
 // ---- discovery & signed bundle verification (fail closed) ----
@@ -404,6 +456,11 @@ func (s *snpSession) manifestPut(ctx context.Context) error {
 // RunSNP is the sagent main loop over /node/v0.
 func (a *Agent) RunSNP(ctx context.Context, s *snpSession) error {
 	a.snp = s
+	// ライブ配信上限を discovery から拾っておく (pacing のヒント。取れなくても続行し、
+	// 心拍応答の settings.live_rate_limit_per_sec で追いつく)。
+	if n := snpDiscoveryLiveRate(ctx, s.state.BaseURL); n > 0 {
+		s.setLiveRateLimit(int64(n))
+	}
 	// Handshake: E2EE negotiation and manifest publication.
 	if err := s.e2eePut(ctx); err != nil {
 		s.log.Printf("e2ee: %v", err)
@@ -492,14 +549,15 @@ type snpHeartbeatResponse struct {
 	E2EERecheck      bool   `json:"e2ee_recheck"`
 	SecurityReload   bool   `json:"security_reload"`
 	Settings         struct {
-		HeartbeatSec       int64 `json:"heartbeat_sec"`
-		PollWaitSec        int64 `json:"poll_wait_sec"`
-		OfflineStop        int64 `json:"offline_stop_sec"`
-		AgentOfflineStop   int64 `json:"agent_offline_stop_sec"`
-		JobOutputMaxBytes  int64 `json:"job_output_max_bytes"`
-		ScreenshotMaxBytes int64 `json:"screenshot_max_bytes"`
-		DeviceFileMaxBytes int64 `json:"device_file_max_bytes"`
-		TransferMaxBytes   int64 `json:"transfer_max_bytes"`
+		HeartbeatSec        int64 `json:"heartbeat_sec"`
+		PollWaitSec         int64 `json:"poll_wait_sec"`
+		OfflineStop         int64 `json:"offline_stop_sec"`
+		AgentOfflineStop    int64 `json:"agent_offline_stop_sec"`
+		JobOutputMaxBytes   int64 `json:"job_output_max_bytes"`
+		ScreenshotMaxBytes  int64 `json:"screenshot_max_bytes"`
+		DeviceFileMaxBytes  int64 `json:"device_file_max_bytes"`
+		TransferMaxBytes    int64 `json:"transfer_max_bytes"`
+		LiveRateLimitPerSec int64 `json:"live_rate_limit_per_sec"`
 	} `json:"settings"`
 }
 
@@ -556,6 +614,9 @@ func (s *snpSession) heartbeatOnce(ctx context.Context, a *Agent) {
 	}
 	if out.Settings.OfflineStop > 0 {
 		s.offlineSec = out.Settings.OfflineStop
+	}
+	if out.Settings.LiveRateLimitPerSec > 0 {
+		s.liveRate = int(out.Settings.LiveRateLimitPerSec)
 	}
 	s.lastHB = time.Now()
 	s.mu.Unlock()

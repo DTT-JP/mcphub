@@ -177,6 +177,9 @@ func mapLegacyJobCode(c string) string {
 		return "OPS715"
 	case "not_found":
 		return "OPS716"
+	case "minimized":
+		// 最小化中のウィンドウは復元せずに撮影を断る (Suzume.7)。
+		return "OPS704"
 	case "command_failed", "io_error", "internal":
 		return "DAT606"
 	case "unsupported":

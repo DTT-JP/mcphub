@@ -199,6 +199,7 @@ func TestSubscriptionsLimitsAndShutdown(t *testing.T) {
 
 	// 同時接続の上限(1人あたり)
 	e.h.db.Exec(`INSERT OR REPLACE INTO settings(key,value,updated_by,updated_at) VALUES('mcp_listen_max_per_principal',1,'t',0)`)
+	e.h.invalidateSettings()
 	e.clock.add(time.Minute)
 	_, st := openListen(t, srv.URL, aTok, listenBody("1", map[string]any{"resourceSubscriptions": []string{"mcphub://mail"}}), modern...)
 	if st == nil {
@@ -214,6 +215,7 @@ func TestSubscriptionsLimitsAndShutdown(t *testing.T) {
 	st.res.Body.Close()
 	<-st.done
 	e.h.db.Exec(`DELETE FROM settings WHERE key='mcp_listen_max_per_principal'`)
+	e.h.invalidateSettings()
 
 	// Hubの停止で丁寧に閉じる
 	e.clock.add(time.Minute)
@@ -292,6 +294,7 @@ func TestListenKeepaliveAndErrors(t *testing.T) {
 
 	// keepalive(コメント行)
 	e.h.db.Exec(`INSERT OR REPLACE INTO settings(key,value,updated_by,updated_at) VALUES('mcp_listen_keepalive_sec',5,'t',0)`)
+	e.h.invalidateSettings()
 	e.clock.add(time.Minute)
 	_, st := openListen(t, srv.URL, aTok, listenBody("9", map[string]any{"resourceSubscriptions": []string{"mcphub://mail"}}), modern...)
 	st.next(t) // ack

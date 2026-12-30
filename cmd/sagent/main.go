@@ -184,7 +184,8 @@ func main() {
 		return
 	}
 	// 常駐: 多重起動を防ぎ、既起動なら状態画面を前面に出す
-	if !acquireSingleInstance() {
+	// (更新後の再起動 -elevated-launch は旧プロセスの終了を最大 30 秒待つ)
+	if !acquireSingleInstanceFor(*elevatedLaunch) {
 		return
 	}
 	lg := newFileLogger(*dir)
@@ -210,7 +211,9 @@ func main() {
 		os.Exit(2)
 	}
 	if !*consoleMode && isProcessElevated() {
-		ensureAutostartTask(*dir)
+		// 自動起動タスクの登録確認 (MessageBox) は常駐 (RunSNP) をブロックしないよう
+		// 別 goroutine で行う (v0.3.0-Suzume.7)。
+		go ensureAutostartTask(*dir)
 	}
 	agent := newAgent(nil, newBackend(lg), lg)
 	sess, err := newSNPSession(agent, st, lg, *dir)

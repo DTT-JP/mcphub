@@ -403,9 +403,34 @@ func wgcCreateFramePool(api *wgcProcs, rtDevice uintptr, width, height int32) (u
 
 // ---- フレームの画素を読む ----
 
+// wgcDeviceLost reports whether hr is one of the DXGI device-lost HRESULTs
+// (GPU reset / driver update / TDR). The cached session must be invalidated at
+// once so the next capture recreates the device or falls back to GDI.
+func wgcDeviceLost(hr uintptr) bool {
+	switch uint32(hr) {
+	case 0x887A0005 /* DXGI_ERROR_DEVICE_REMOVED */, 0x887A0006 /* DXGI_ERROR_DEVICE_HUNG */, 0x887A0007 /* DXGI_ERROR_DEVICE_RESET */ :
+		return true
+	}
+	return false
+}
+
+// wgcDeviceLostError marks an error caused by a removed/reset D3D11 device.
+// The worker exits after replying so its COM objects and OS thread are freed.
+type wgcDeviceLostError struct {
+	what string
+	hr   uintptr
+}
+
+func (e *wgcDeviceLostError) Error() string {
+	return fmt.Sprintf("%s: %s (device removed/reset)", e.what, hrHex(e.hr))
+}
+
 // wgcReadTexture は ID3D11Texture2D の内容をステージングテクスチャへ複写し、
-// トップダウンの RGBA (幅×高さ×4 バイト) で返す。
-func wgcReadTexture(dev *wgcDevice, tex uintptr, desc wgcTexture2DDesc, w, h int) ([]byte, error) {
+// トップダウンの RGBA (幅×高さ×4 バイト) で返す。ステージングテクスチャと出力
+// バッファはサイズ/形式が同じ間はセッションごとに使い回す (v0.3.0-Suzume.7)。
+// 返すスライスは次の撮影で上書きされうるので、呼び出し側は保持せずに消費する。
+func (st *wgcWinState) wgcReadTexture(tex uintptr, desc wgcTexture2DDesc, w, h int) ([]byte, error) {
+	dev := st.dev
 	var bgra bool
 	switch desc.Format {
 	case dxgiFormatB8G8R8A8UNorm, dxgiFormatB8G8R8A8UNormSrgb:
@@ -419,33 +444,44 @@ func wgcReadTexture(dev *wgcDevice, tex uintptr, desc wgcTexture2DDesc, w, h int
 		return nil, wgcFail(wgcReasonFrameInvalid, fmt.Errorf("マルチサンプルのフレームには対応していません (count=%d)", desc.SampleDesc.Count))
 	}
 
-	// ステージングテクスチャ (CPU から読める D3D11_USAGE_STAGING)。
-	stagingDesc := wgcTexture2DDesc{
-		Width:          uint32(w),
-		Height:         uint32(h),
-		MipLevels:      1,
-		ArraySize:      1,
-		Format:         desc.Format,
-		SampleDesc:     wgcSampleDesc{Count: 1},
-		Usage:          d3d11UsageStaging,
-		CPUAccessFlags: d3d11CPUAccessRead,
+	// ステージングテクスチャ (CPU から読める D3D11_USAGE_STAGING)。同じ寸法・形式なら再利用する。
+	if st.staging == 0 || st.stagingW != w || st.stagingH != h || st.stagingFormat != desc.Format {
+		if st.staging != 0 {
+			comRelease(st.staging)
+			st.staging = 0
+		}
+		stagingDesc := wgcTexture2DDesc{
+			Width:          uint32(w),
+			Height:         uint32(h),
+			MipLevels:      1,
+			ArraySize:      1,
+			Format:         desc.Format,
+			SampleDesc:     wgcSampleDesc{Count: 1},
+			Usage:          d3d11UsageStaging,
+			CPUAccessFlags: d3d11CPUAccessRead,
+		}
+		var staging uintptr
+		hr := comCall(dev.device, wgcSlotDeviceCreateTexture2D, uintptr(unsafe.Pointer(&stagingDesc)), 0, uintptr(unsafe.Pointer(&staging)))
+		if hrFailed(hr) || staging == 0 {
+			return nil, wgcFail(wgcReasonFrameInvalid, fmt.Errorf("ステージングテクスチャを作れません: %s", hrHex(hr)))
+		}
+		st.staging = staging
+		st.stagingW, st.stagingH, st.stagingFormat = w, h, desc.Format
 	}
-	var staging uintptr
-	hr := comCall(dev.device, wgcSlotDeviceCreateTexture2D, uintptr(unsafe.Pointer(&stagingDesc)), 0, uintptr(unsafe.Pointer(&staging)))
-	if hrFailed(hr) || staging == 0 {
-		return nil, wgcFail(wgcReasonFrameInvalid, fmt.Errorf("ステージングテクスチャを作れません: %s", hrHex(hr)))
-	}
-	defer comRelease(staging)
+	staging := st.staging
 
 	// CopyResource(dst=staging, src=フレームのテクスチャ)
 	comCall(dev.context, wgcSlotContextCopyResource, staging, tex)
 
 	var mapped wgcMappedSubresource
-	hr = comCall(dev.context, wgcSlotContextMap, staging, 0, d3d11MapRead, 0, uintptr(unsafe.Pointer(&mapped)))
+	hr := comCall(dev.context, wgcSlotContextMap, staging, 0, d3d11MapRead, 0, uintptr(unsafe.Pointer(&mapped)))
 	if hrFailed(hr) || mapped.Data == 0 {
+		if wgcDeviceLost(hr) {
+			return nil, &wgcDeviceLostError{what: "画素を読み出せません (Map)", hr: hr}
+		}
 		return nil, wgcFail(wgcReasonFrameInvalid, fmt.Errorf("画素を読み出せません (Map): %s", hrHex(hr)))
 	}
-	// Unmap は staging の Release より先 (defer は LIFO) に必ず走る。
+	// Unmap は必ず Map 成功後に呼ぶ。
 	defer comCall(dev.context, wgcSlotContextUnmap, staging, 0)
 
 	rowPitch := int(mapped.RowPitch)
@@ -453,23 +489,34 @@ func wgcReadTexture(dev *wgcDevice, tex uintptr, desc wgcTexture2DDesc, w, h int
 	if rowPitch < rowBytes {
 		return nil, wgcFail(wgcReasonFrameInvalid, fmt.Errorf("RowPitch が不足しています: %d < %d", rowPitch, rowBytes))
 	}
+	total := rowBytes * h
+	if cap(st.pixels) < total {
+		st.pixels = make([]byte, total)
+	}
+	pix := st.pixels[:total]
 	src := unsafeSlice[byte](mapped.Data, rowPitch*h)
-	out := make([]byte, rowBytes*h)
-	for y := 0; y < h; y++ {
-		s := src[y*rowPitch : y*rowPitch+rowBytes]
-		d := out[y*rowBytes : (y+1)*rowBytes]
-		if bgra {
-			for x := 0; x < rowBytes; x += 4 {
-				d[x], d[x+1], d[x+2], d[x+3] = s[x+2], s[x+1], s[x], 0xff
+	if bgra {
+		// 4 バイト単位で BGRA → RGBA (α = 0xff) に変換する。
+		for y := 0; y < h; y++ {
+			s := src[y*rowPitch : y*rowPitch+rowBytes]
+			d := pix[y*rowBytes : (y+1)*rowBytes]
+			for x := 0; x+4 <= rowBytes; x += 4 {
+				v := *(*uint32)(unsafe.Pointer(&s[x]))
+				*(*uint32)(unsafe.Pointer(&d[x])) = ((v & 0xff0000) >> 16) | (v & 0x0000ff00) | ((v & 0x000000ff) << 16) | 0xff000000
 			}
-		} else {
+		}
+	} else {
+		for y := 0; y < h; y++ {
+			s := src[y*rowPitch : y*rowPitch+rowBytes]
+			d := pix[y*rowBytes : (y+1)*rowBytes]
 			copy(d, s)
 			for x := 3; x < rowBytes; x += 4 {
 				d[x] = 0xff
 			}
 		}
 	}
-	return out, nil
+	st.pixels = pix
+	return pix, nil
 }
 
 // ---- 撮影本体 (セッションを使い回す WGC ワーカー) ----
@@ -478,10 +525,9 @@ func wgcReadTexture(dev *wgcDevice, tex uintptr, desc wgcTexture2DDesc, w, h int
 // 超えたら wgc_timeout として GDI 経路へフォールバックする。
 var wgcFirstFrameTimeout = 1500 * time.Millisecond
 
-// wgcNextFrameGrace は 2 枚目以降のフレームを待つ猶予。WGC は通常連続で
-// フレームを出すが、静止した画面では次のフレームが来ないことがある。この
-// 間に新しいフレームが無ければ最後に読めた画素をそのまま返す (静止画面で
-// タイムアウト → GDI フォールバックを繰り返さない)。
+// wgcNextFrameGrace は Suzume.6 以前の「2 枚目以降のフレームを 150ms 待つ猶予」。
+// v0.3.0-Suzume.7 では新フレームが無ければ即座に前回の画素を返すため capture()
+// からは使わない (参照・互換のため残してある)。
 var wgcNextFrameGrace = 150 * time.Millisecond
 
 // wgcSessionReplyTimeout はワーカーが 1 枚返すのを待つ上限。COM 呼び出しが
@@ -524,8 +570,16 @@ type wgcWinState struct {
 	pool    uintptr
 	session uintptr
 	size    wgcSizeInt32
-	// Last successfully read frame, used when no new frame arrives within
-	// wgcNextFrameGrace (static surface).
+	// ステージングテクスチャはサイズ/形式ごとに 1 枚だけ作って使い回す
+	// (以前は 1 フレームごとに CreateTexture2D → Release していた)。
+	staging       uintptr
+	stagingW      int
+	stagingH      int
+	stagingFormat uint32
+	// pixels は最後に読み出した RGBA 画素 (サイズごとに再利用)。lastPixels は
+	// これと同じスライスで、新フレームが無いときはコピーせずにそのまま返す。
+	pixels []byte
+	// Last successfully read frame, used when no new frame arrives.
 	lastPixels   []byte
 	lastW, lastH int
 }
@@ -533,6 +587,11 @@ type wgcWinState struct {
 // close releases every object in reverse creation order (session → pool →
 // device → item), each with IClosable::Close then Release.
 func (st *wgcWinState) close() {
+	if st.staging != 0 {
+		comRelease(st.staging)
+		st.staging = 0
+	}
+	st.stagingW, st.stagingH, st.stagingFormat = 0, 0, 0
 	st.stack.Close()
 	st.item, st.pool, st.session = 0, 0, 0
 	st.dev = nil
@@ -632,8 +691,13 @@ func (st *wgcWinState) rebuild() error {
 	return st.open()
 }
 
-// capture reads one frame from the running session, waiting up to
-// wgcFirstFrameTimeout for the first frame and wgcNextFrameGrace afterwards.
+// capture reads one frame from the running session.
+//
+// v0.3.0-Suzume.7: 最初の 1 枚だけ wgcFirstFrameTimeout まで待ち、2 枚目
+// 以降は TryGetNextFrame を 1 回だけ試して新フレームが無ければ即座に前回の
+// 画素 (lastPixels) をコピーせずそのまま返す (以前は静止画面で毎回 150ms
+// スピンして待った上 8MB をコピーしていた → 6.7fps 天井と CPU 消費の原因)。
+// WGC は内容が変わったときだけ新フレームを出すので、静止中は撮影が一瞬で終わる。
 func (st *wgcWinState) capture() ([]byte, int, int, error) {
 	// 1. ウィンドウが閉じられていたら、このセッションは捨てて GDI へ落とす。
 	if st.target == wgcTargetWindow {
@@ -646,6 +710,9 @@ func (st *wgcWinState) capture() ([]byte, int, int, error) {
 	var size wgcSizeInt32
 	hr := comCall(st.item, wgcSlotItemSize, uintptr(unsafe.Pointer(&size)))
 	if hrFailed(hr) || size.Width <= 0 || size.Height <= 0 {
+		if wgcDeviceLost(hr) {
+			return nil, 0, 0, &wgcDeviceLostError{what: "キャプチャ対象のサイズを取得できません", hr: hr}
+		}
 		return nil, 0, 0, wgcCaptureFailed(hr, fmt.Sprintf("キャプチャ対象のサイズを取得できません (%dx%d)", size.Width, size.Height))
 	}
 	if size.Width != st.size.Width || size.Height != st.size.Height {
@@ -654,33 +721,39 @@ func (st *wgcWinState) capture() ([]byte, int, int, error) {
 		}
 	}
 
-	// 3. 次のフレームを待つ (TryGetNextFrame を短い間隔で回す)。
-	grace := wgcNextFrameGrace
-	if st.lastPixels == nil {
-		grace = wgcFirstFrameTimeout
-	}
-	if grace <= 0 {
-		grace = 150 * time.Millisecond
-	}
+	// 3. 新フレームを 1 回試す。初回だけは届くまで最大 wgcFirstFrameTimeout 待つ。
+	first := st.lastPixels == nil
 	var frame uintptr
-	deadline := time.Now().Add(grace)
-	for {
-		hr = comCall(st.pool, wgcSlotFramePoolTryGetNextFrame, uintptr(unsafe.Pointer(&frame)))
-		if hrFailed(hr) {
-			return nil, 0, 0, wgcCaptureFailed(hr, "フレームを取得できません (TryGetNextFrame)")
+	hr = comCall(st.pool, wgcSlotFramePoolTryGetNextFrame, uintptr(unsafe.Pointer(&frame)))
+	if hrFailed(hr) {
+		if wgcDeviceLost(hr) {
+			return nil, 0, 0, &wgcDeviceLostError{what: "フレームを取得できません (TryGetNextFrame)", hr: hr}
 		}
-		if frame != 0 {
-			break
+		return nil, 0, 0, wgcCaptureFailed(hr, "フレームを取得できません (TryGetNextFrame)")
+	}
+	if frame == 0 {
+		if !first {
+			// 静止中 (新フレームなし): 前回の画素をそのまま返す。
+			return st.lastPixels, st.lastW, st.lastH, nil
 		}
-		if time.Now().After(deadline) {
-			if st.lastPixels != nil {
-				out := make([]byte, len(st.lastPixels))
-				copy(out, st.lastPixels)
-				return out, st.lastW, st.lastH, nil
+		grace := wgcFirstFrameTimeout
+		if grace <= 0 {
+			grace = 1500 * time.Millisecond
+		}
+		deadline := time.Now().Add(grace)
+		for frame == 0 {
+			if time.Now().After(deadline) {
+				return nil, 0, 0, wgcFail(wgcReasonTimeout, fmt.Errorf("%s 以内に最初のフレームが届きませんでした", grace))
 			}
-			return nil, 0, 0, wgcFail(wgcReasonTimeout, fmt.Errorf("%s 以内に最初のフレームが届きませんでした", grace))
+			time.Sleep(2 * time.Millisecond)
+			hr = comCall(st.pool, wgcSlotFramePoolTryGetNextFrame, uintptr(unsafe.Pointer(&frame)))
+			if hrFailed(hr) {
+				if wgcDeviceLost(hr) {
+					return nil, 0, 0, &wgcDeviceLostError{what: "フレームを取得できません (TryGetNextFrame)", hr: hr}
+				}
+				return nil, 0, 0, wgcCaptureFailed(hr, "フレームを取得できません (TryGetNextFrame)")
+			}
 		}
-		time.Sleep(2 * time.Millisecond)
 	}
 	pixels, w, h, rerr := st.readFrame(frame)
 	comRelease(frame)
@@ -725,7 +798,7 @@ func (st *wgcWinState) readFrame(frame uintptr) ([]byte, int, int, error) {
 	if w <= 0 || h <= 0 || w > 16384 || h > 16384 || int64(w)*int64(h) > 64*1024*1024 {
 		return nil, 0, 0, wgcFail(wgcReasonFrameInvalid, fmt.Errorf("フレームの寸法が範囲外です: %dx%d", w, h))
 	}
-	pixels, rerr := wgcReadTexture(st.dev, tex, desc, w, h)
+	pixels, rerr := st.wgcReadTexture(tex, desc, w, h)
 	if rerr != nil {
 		return nil, 0, 0, rerr
 	}
@@ -789,37 +862,27 @@ func (s *wgcWinSession) capture() ([]byte, int, int, error) {
 
 // run is the worker's main loop. Cleanup order: resources (IClosable::Close →
 // Release, reverse creation order) → RoUninitialize → cache forget → done
-// (wakes Close) → UnlockOSThread.
+// (wakes Close) → UnlockOSThread. The cleanup runs from one defer so a panic
+// (e.g. inside a COM callback helper) still closes done and releases the OS
+// thread instead of leaving Close() waiting forever.
 func (s *wgcWinSession) run(ready chan error) {
 	runtime.LockOSThread()
-	uninit, ierr := wgcInitThread(s.api)
-	if ierr != nil {
-		ready <- wgcFail(wgcReasonInitFailed, ierr)
-		if s.onExit != nil {
-			s.onExit()
-		}
-		close(s.done)
-		runtime.UnlockOSThread()
-		return
-	}
-	st := &wgcWinState{api: s.api, target: s.target, handle: s.handle}
-	if oerr := st.open(); oerr != nil {
-		if uninit {
-			wgcSyscall(s.api.roUninitialize)
-		}
-		ready <- oerr
-		if s.onExit != nil {
-			s.onExit()
-		}
-		close(s.done)
-		runtime.UnlockOSThread()
-		return
-	}
-	ready <- nil
-	idle := time.NewTimer(wgcSessionIdleTimeout)
+	var (
+		uninit    bool
+		st        *wgcWinState
+		idle      *time.Timer
+		readySent bool
+	)
 	defer func() {
-		idle.Stop()
-		st.close()
+		if r := recover(); r != nil && !readySent {
+			ready <- wgcFail(wgcReasonCaptureFailed, fmt.Errorf("WGC ワーカーが異常終了しました: %v", r))
+		}
+		if idle != nil {
+			idle.Stop()
+		}
+		if st != nil {
+			st.close()
+		}
 		if uninit {
 			wgcSyscall(s.api.roUninitialize)
 		}
@@ -829,6 +892,22 @@ func (s *wgcWinSession) run(ready chan error) {
 		close(s.done)
 		runtime.UnlockOSThread()
 	}()
+	u, ierr := wgcInitThread(s.api)
+	if ierr != nil {
+		readySent = true
+		ready <- wgcFail(wgcReasonInitFailed, ierr)
+		return
+	}
+	uninit = u
+	st = &wgcWinState{api: s.api, target: s.target, handle: s.handle}
+	if oerr := st.open(); oerr != nil {
+		readySent = true
+		ready <- oerr
+		return
+	}
+	readySent = true
+	ready <- nil
+	idle = time.NewTimer(wgcSessionIdleTimeout)
 	for {
 		select {
 		case reply := <-s.reqCh:
@@ -840,6 +919,12 @@ func (s *wgcWinSession) run(ready chan error) {
 			}
 			pixels, w, h, cerr := st.capture()
 			reply <- wgcCapReply{pixels: pixels, w: w, h: h, err: cerr}
+			// GPU のデバイス削除/リセットを検知したら即座にこのセッションを畳んで
+			// 終了する (wgcCapture が Invalidate → 次回は再作成か GDI フォールバック)。
+			var dl *wgcDeviceLostError
+			if errors.As(cerr, &dl) {
+				return
+			}
 			idle.Reset(wgcSessionIdleTimeout)
 		case <-idle.C:
 			return

@@ -671,6 +671,8 @@ func (h *Hub) putSettings(r *http.Request, s *session) (int, any, *apiError) {
 	if tx.Commit() != nil {
 		return 0, nil, errInternal
 	}
+	// 設定値のメモリキャッシュを無効化 (次の setting() から新しい値)。
+	h.invalidateSettings()
 	detail, _ := json.Marshal(in)
 	h.audit(s.ID, "settings.update", "", true, string(detail))
 	h.publishDomainEvent("settings", "settings", "updated")

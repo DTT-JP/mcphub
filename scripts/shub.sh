@@ -581,6 +581,7 @@ release_base() {
 resolve_latest_tag() {
   local api="https://api.github.com/repos/$REPO/releases?per_page=30"
   local json tokens line tag draft
+  local candidates=()
   if ! json=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 60 \
       -H 'Accept: application/vnd.github+json' -H 'User-Agent: smcphub-installer' "$api" 2>/dev/null); then
     err "GitHub API からリリース一覧を取得できませんでした: $api"
@@ -599,16 +600,26 @@ resolve_latest_tag() {
       '"draft"'*)
         draft=$(printf '%s' "$line" | sed -E 's/^"draft"[[:space:]]*:[[:space:]]*(true|false)$/\1/')
         if [[ "$draft" == "false" && "$tag" == v*-Suzume.* ]]; then
-          printf '%s' "$tag"
-          return 0
+          candidates+=("$tag")
         fi
         tag=""
         draft=""
         ;;
     esac
   done <<< "$tokens"
-  err "公開済みの Suzume リリース (v*-Suzume.*) が $REPO に見つかりませんでした: $api"
-  return 1
+  if [[ ${#candidates[@]} -eq 0 ]]; then
+    err "公開済みの Suzume リリース (v*-Suzume.*) が $REPO に見つかりませんでした: $api"
+    return 1
+  fi
+  # API の並び順 (作成日順) ではなくバージョンとして最大のものを選ぶ。
+  # 例: v0.3.0-Suzume.9 と v0.3.0-Suzume.10 が並んでいても 10 を返す (sort -V)。
+  # -V が使えない sort では文字列順にフォールバックする。
+  local sorted
+  if ! sorted=$(printf '%s\n' "${candidates[@]}" | sort -V 2>/dev/null); then
+    sorted=$(printf '%s\n' "${candidates[@]}" | sort)
+  fi
+  printf '%s\n' "$sorted" | tail -n 1
+  return 0
 }
 
 # いま入っている版を /etc/smcphub/VERSION に控える (update が使う)

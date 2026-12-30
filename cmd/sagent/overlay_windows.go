@@ -74,7 +74,7 @@ type actorOverlayWin struct {
 	hwnd  uintptr
 	label uintptr
 	ready chan struct{}
-	cmdCh chan overlayCmd
+	slot  *overlaySlot
 	ok    bool
 
 	// UI-loop-thread-only state used to skip redundant window updates (a
@@ -93,12 +93,6 @@ type ovMsg struct {
 	LParam  uintptr
 	Time    uint32
 	Pt      struct{ X, Y int32 }
-}
-
-type overlayCmd struct {
-	show  bool
-	label string
-	rect  *ovRect
 }
 
 var (
@@ -124,7 +118,7 @@ func (o *actorOverlayWin) supported() bool {
 func (o *actorOverlayWin) init() {
 	o.once.Do(func() {
 		o.ready = make(chan struct{})
-		o.cmdCh = make(chan overlayCmd, 8)
+		o.slot = newOverlaySlot()
 		go o.uiLoop()
 		<-o.ready
 	})
@@ -173,8 +167,15 @@ func (o *actorOverlayWin) uiLoop() {
 			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 		}
 		select {
-		case c := <-o.cmdCh:
-			o.apply(c)
+		case <-o.slot.notify:
+			// 最新コマンド 1 個だけを適用する (hide が消えない)。
+			for {
+				c, ok := o.slot.take()
+				if !ok {
+					break
+				}
+				o.apply(c)
+			}
 		case <-time.After(30 * time.Millisecond):
 		}
 	}
@@ -226,19 +227,14 @@ func (o *actorOverlayWin) apply(c overlayCmd) {
 
 func (o *actorOverlayWin) show(label string, rect *ovRect) {
 	o.init()
-	// Never block the job goroutine if the UI loop is busy/stalled.
-	select {
-	case o.cmdCh <- overlayCmd{show: true, label: label, rect: rect}:
-	default:
-	}
+	// Never block the job goroutine if the UI loop is busy/stalled; the slot keeps
+	// the latest command so a later hide always replaces a stale show.
+	o.slot.post(overlayCmd{show: true, label: label, rect: rect})
 }
 
 func (o *actorOverlayWin) hide() {
 	o.init()
-	select {
-	case o.cmdCh <- overlayCmd{show: false}:
-	default:
-	}
+	o.slot.post(overlayCmd{show: false})
 }
 
 func newOverlayImpl() overlayImpl { return &ovWin }

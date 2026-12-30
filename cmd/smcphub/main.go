@@ -33,6 +33,48 @@ type config struct {
 
 const hubVersion = hub.Version
 
+// selfUpdateComponent は GitHub Releases を引くときのコンポーネント名。
+// "mcphub" は Suzume チャンネル対象外 (安定版の旧 mcphub を見てしまう) なので "smcphub"。
+const selfUpdateComponent = "smcphub"
+
+// サービス名。smcphub.service だけを操作し、旧 mcphub.service には絶対に触らない
+// (存在すれば警告のみ)。
+const (
+	serviceName       = "smcphub"
+	legacyServiceName = "mcphub"
+)
+
+// serviceUnitDirs は systemd のユニットファイルを探すディレクトリ (テストで差し替える)。
+var serviceUnitDirs = []string{"/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"}
+
+// serviceActive は systemctl が使える環境で name.service が active かを返す。
+func serviceActive(name string) bool {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return false
+	}
+	return exec.Command("systemctl", "is-active", "--quiet", name).Run() == nil
+}
+
+// serviceUnitExists は name.service のユニットファイルがあるかを返す。
+func serviceUnitExists(name string) bool {
+	for _, d := range serviceUnitDirs {
+		if _, err := os.Stat(filepath.Join(d, name+".service")); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// updateCheck / updateApply / stdinIsTTY are indirections so tests can exercise
+// runSelfUpdate against an httptest release server.
+var (
+	updateCheck         = selfupdate.CheckAuto
+	updateApply         = selfupdate.ApplyManifest
+	stdinIsTTY          = func() bool { return isTTY(os.Stdin) }
+	updateAPIBase       = ""    // tests: httptest base URL
+	updateAllowLoopback = false // tests: allow http://127.0.0.1
+)
+
 // versionLine is what `smcphub --version` / `smcphub version` prints. The binary
 // names itself smcphub (not mcphub) to match shubctl and the rest of SuzumeMCP.
 func versionLine() string {
@@ -40,7 +82,7 @@ func versionLine() string {
 }
 
 func usageText() string {
-	return `使い方: mcphub [-config hub.toml] [サブコマンド]
+	return `使い方: smcphub [-config hub.toml] [サブコマンド]
 
 サブコマンド:
   (なし)     MCP Hub サーバーを起動
@@ -88,9 +130,9 @@ func formatDBOpenError(cfgPath, dataDir string, err error) string {
 data_dir: %s
 
 確認・対処:
-  1. 稼働中サービスの状態確認: systemctl status mcphub
-  2. 一般ユーザーから管理する場合: hubctl status
-  3. サービスユーザーで実行する場合: sudo -u mcphub mcphub -config %s status
+  1. 稼働中サービスの状態確認: systemctl status smcphub
+  2. 一般ユーザーから管理する場合: shubctl status
+  3. サービスユーザーで実行する場合: sudo -u smcphub smcphub -config %s status
   4. 権限エラー (SQLITE_CANTOPEN) の場合、data_dir の所有者と書込権限を確認してください。`, err, cfgPath, dataDir, cfgPath)
 }
 
@@ -112,12 +154,16 @@ func runStatus(cfgPath string) error {
 		fmt.Printf("DB: %s (未確認: %v)\n", dbPath, err)
 	}
 	if _, err := exec.LookPath("systemctl"); err == nil {
-		out, _ := exec.Command("systemctl", "is-active", "mcphub").Output()
-		state := strings.TrimSpace(string(out))
-		if state == "" {
-			state = "unknown"
+		active := serviceActive(serviceName)
+		state := "inactive"
+		if active {
+			state = "active"
 		}
-		fmt.Printf("サービス: %s\n", state)
+		fmt.Printf("サービス (%s.service): %s\n", serviceName, state)
+		// 旧 mcphub.service には触らない (別サービス)。存在するなら警告だけ出す。
+		if serviceUnitExists(legacyServiceName) {
+			fmt.Printf("警告: 旧 %s.service が存在しますが、別サービスとして無視します (停止・再起動しません)。\n", legacyServiceName)
+		}
 	}
 	return nil
 }
@@ -334,29 +380,35 @@ func updateVersionMarker(version string) {
 	}
 }
 
-func restartMcphubIfActive() {
+// restartSmcphubIfActive restarts smcphub.service when it is active. 旧
+// mcphub.service は別サービスなので絶対に操作しない (存在すれば警告のみ)。
+func restartSmcphubIfActive() {
 	if os.Geteuid() != 0 {
-		fmt.Println("再起動コマンド: sudo systemctl restart mcphub")
+		fmt.Println("再起動コマンド: sudo systemctl restart smcphub")
 		return
 	}
 	if _, err := exec.LookPath("systemctl"); err != nil {
-		fmt.Println("systemd が見つかりません。手動で mcphub を再起動してください。")
+		fmt.Println("systemd が見つかりません。手動で smcphub を再起動してください。")
 		return
 	}
-	if err := exec.Command("systemctl", "is-active", "--quiet", "mcphub").Run(); err != nil {
-		fmt.Println("mcphub サービスは停止中です。起動コマンド: sudo systemctl start mcphub")
+	if !serviceActive(serviceName) {
+		if serviceUnitExists(legacyServiceName) {
+			fmt.Printf("警告: 旧 %s.service は存在しますが、別サービスなので操作しません (停止・再起動しません)。smcphub の起動: sudo systemctl start smcphub\n", legacyServiceName)
+			return
+		}
+		fmt.Println("smcphub サービスは停止中です。起動コマンド: sudo systemctl start smcphub")
 		return
 	}
-	if err := exec.Command("systemctl", "restart", "mcphub").Run(); err != nil {
-		fmt.Printf("警告: サービスの再起動に失敗しました (%v)。手動で確認してください: sudo systemctl status mcphub\n", err)
+	if err := exec.Command("systemctl", "restart", serviceName).Run(); err != nil {
+		fmt.Printf("警告: サービスの再起動に失敗しました (%v)。手動で確認してください: sudo systemctl status smcphub\n", err)
 		return
 	}
 	time.Sleep(500 * time.Millisecond)
-	if err := exec.Command("systemctl", "is-active", "--quiet", "mcphub").Run(); err != nil {
-		fmt.Println("警告: 再起動後にサービスが active になっていません。ログを確認してください: journalctl -u mcphub -n 50 --no-pager")
+	if !serviceActive(serviceName) {
+		fmt.Println("警告: 再起動後に smcphub が active になっていません。ログを確認してください: journalctl -u smcphub -n 50 --no-pager")
 		return
 	}
-	fmt.Println("mcphub サービスを再起動しました。")
+	fmt.Println("smcphub サービスを再起動しました。")
 }
 
 func runSelfUpdate(args []string) error {
@@ -374,15 +426,15 @@ func runSelfUpdate(args []string) error {
 			return err
 		}
 		if err := selfupdate.CheckWritable(exePath); err != nil {
-			return fmt.Errorf("書き込み権限がありません: %w\n`sudo mcphub update` で実行してください（または `sudo bash update.sh`）", err)
+			return fmt.Errorf("書き込み権限がありません: %w\n`sudo smcphub update` で実行してください（または `sudo bash shub.sh update`）", err)
 		}
 	}
 	effectivePub := strings.TrimSpace(*pubKey)
 	if effectivePub == "" {
 		effectivePub = selfupdate.DefaultPubKey
 	}
-	opts := selfupdate.Options{ExpectedPubKey: effectivePub}
-	res, m, err := selfupdate.CheckAuto(*manifestURL, "mcphub", hubVersion, opts)
+	opts := selfupdate.Options{ExpectedPubKey: effectivePub, GitHubAPIBase: updateAPIBase, AllowLoopback: updateAllowLoopback}
+	res, m, err := updateCheck(*manifestURL, selfUpdateComponent, hubVersion, opts)
 	if err != nil {
 		return err
 	}
@@ -401,7 +453,7 @@ func runSelfUpdate(args []string) error {
 		return nil
 	}
 	if !*yes {
-		if !isTTY(os.Stdin) {
+		if !stdinIsTTY() {
 			return fmt.Errorf("非対話モードで適用するには --yes を付けて再実行してください")
 		}
 		fmt.Print("更新を適用しますか？ [y/N]: ")
@@ -415,11 +467,11 @@ func runSelfUpdate(args []string) error {
 	if effectivePub == "" {
 		fmt.Fprintln(os.Stderr, "警告: Ed25519 公開鍵 (--pubkey / SMCPHUB_UPDATE_PUBKEY) が未指定のため、HTTPS と SHA-256 のみで検証します。")
 	}
-	if err := selfupdate.ApplyManifest(m, hubVersion, effectivePub, opts); err != nil {
+	if err := updateApply(m, hubVersion, effectivePub, opts); err != nil {
 		return err
 	}
 	updateVersionMarker(res.LatestVersion)
 	fmt.Printf("%s に更新しました。\n", res.LatestVersion)
-	restartMcphubIfActive()
+	restartSmcphubIfActive()
 	return nil
 }

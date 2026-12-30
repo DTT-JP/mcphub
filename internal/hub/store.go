@@ -88,6 +88,17 @@ type Hub struct {
 	snpServerKey *snp.Key
 	snpE2EEKey   *snp.Key
 	snpTests     snpTestHooks
+
+	// 設定値 (settings テーブル) のメモリキャッシュ。ライブ配信では 1 フレーム
+	// あたり複数の設定を読むため、毎回 SQLite へ SELECT しない。更新
+	// (putSettings) と invalidateSettings で丸ごと捨てる。
+	setMu    sync.RWMutex
+	setCache map[string]int64
+
+	// ライブ配信ジョブの最新フレーム seq/時刻のメモリ保持 (1 秒に 1 回だけ
+	// snp_jobs へ書き戻す)。
+	liveProgMu sync.Mutex
+	liveProg   map[string]*liveJobProgress
 }
 
 // Open はDBを開き、空ならschema.sqlを適用する。
@@ -106,6 +117,8 @@ func Open(dbPath string) (*Hub, error) {
 		liveByKey:   map[string]*liveSession{},
 		aiCancels:   map[string]context.CancelFunc{},
 		cimdCache:   map[string]cimdEntry{},
+		setCache:    map[string]int64{},
+		liveProg:    map[string]*liveJobProgress{},
 	}
 	if err := json.Unmarshal(assets.Settings, &h.defs); err != nil {
 		return nil, fmt.Errorf("settings.json: %w", err)
@@ -336,8 +349,35 @@ func (h *Hub) ensureAdminGrants() error {
 
 func (h *Hub) Close() error { return h.db.Close() }
 
+// setting returns the effective value of one settings key. Values are cached
+// in memory (invalidateSettings / putSettings clears the cache) so hot paths
+// such as live frame delivery do not run a SELECT per frame.
 func (h *Hub) setting(key string) int64 {
-	return h.settingQ(h.db, key)
+	if _, ok := h.defs[key]; !ok {
+		panic("unknown setting " + key)
+	}
+	h.setMu.RLock()
+	v, cached := h.setCache[key]
+	h.setMu.RUnlock()
+	if cached {
+		return v
+	}
+	v = h.settingQ(h.db, key)
+	h.setMu.Lock()
+	if h.setCache == nil {
+		h.setCache = map[string]int64{}
+	}
+	h.setCache[key] = v
+	h.setMu.Unlock()
+	return v
+}
+
+// invalidateSettings drops the in-memory settings cache (after any write to
+// the settings table).
+func (h *Hub) invalidateSettings() {
+	h.setMu.Lock()
+	h.setCache = map[string]int64{}
+	h.setMu.Unlock()
 }
 
 func (h *Hub) settingTx(tx *sql.Tx, key string) int64 {

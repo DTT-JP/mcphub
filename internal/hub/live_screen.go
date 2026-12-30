@@ -33,22 +33,27 @@ type screenshotReqOpts struct {
 
 // 連続ライブ配信 (v0.3.0-Suzume.6) の定数。
 const (
-	// liveDefaultFPS は fps 未指定時の既定値。SNP 0.2 の live_options.fps は 1..10。
+	// liveDefaultFPS は fps 未指定時の既定値。上限は 60 fps (v0.3.0-Suzume.7)。
 	liveDefaultFPS = 5
 	liveMinFPS     = 1
-	liveMaxFPS     = 10
+	liveMaxFPS     = 60
 	// liveJobStreamSec は 1 つの連続ライブジョブが配信する秒数 (フレーム上限は fps×これ)。
 	// 上限で正常終了したら、視聴中のリクエストが次の連続ジョブを自動で張り直す。
-	liveJobStreamSec = 60
+	// 300 秒にして張り直しのヒッチを減らす (v0.3.0-Suzume.7)。
+	liveJobStreamSec = 300
 	// liveJobTimeoutSlackSec はジョブのタイムアウト = 配信秒数 + 余裕。
 	liveJobTimeoutSlackSec = 20
 	// liveSessionIdleTimeout は視聴リクエストが来なくなったセッションを畳むまで。
 	liveSessionIdleTimeout = 5 * time.Second
 	// liveNextFrameWait は既存セッションで次のフレームを待つ上限。
 	liveNextFrameWait = 3 * time.Second
+	// liveHighFPSThreshold 以上の fps では、品質未指定のときの既定 JPEG 品質を
+	// liveHighFPSDefaultQuality まで下げて 1 フレームのエンコード時間を抑える。
+	liveHighFPSThreshold      = 30
+	liveHighFPSDefaultQuality = 55
 )
 
-// clampLiveFPS は fps を 1..10 に収める。
+// clampLiveFPS は fps を liveMinFPS..liveMaxFPS (1..60) に収める。
 func clampLiveFPS(fps int) int {
 	if fps < liveMinFPS {
 		return liveMinFPS
@@ -316,8 +321,8 @@ func parseScreenshotReqOpts(r *http.Request, body []byte) (screenshotReqOpts, *a
 	if opts.MaxWidth != 0 && (opts.MaxWidth < 320 || opts.MaxWidth > 3840) {
 		return opts, fail(400, "bad_request", "max_width は 320..3840 にしてください")
 	}
-	if opts.FPS != 0 && (opts.FPS < liveMinFPS || opts.FPS > 120) {
-		return opts, fail(400, "bad_request", "fps は 1..10 にしてください")
+	if opts.FPS != 0 && (opts.FPS < liveMinFPS || opts.FPS > liveMaxFPS) {
+		return opts, fail(400, "bad_request", "fps は 1..60 にしてください")
 	}
 	opts.Format = f
 	return opts, nil
@@ -330,18 +335,24 @@ func (h *Hub) applyScreenshotDefaults(opts *screenshotReqOpts, honorLive bool) {
 	if opts.Format == "" {
 		opts.Format = defaultLiveFormat
 	}
-	if opts.Format == "jpeg" && opts.Quality == 0 {
-		opts.Quality = int(h.setting("live_screenshot_quality"))
-	}
-	if opts.MaxWidth == 0 {
-		opts.MaxWidth = int(h.setting("live_screenshot_max_width"))
-	}
 	// 要求された fps が無ければ設定の既定 (live_screenshot_fps, 既定 5) を使い、
-	// どちらでも SNP の上限 10 fps にクランプする。
+	// どちらでも上限 60 fps にクランプする。
 	if opts.FPS <= 0 {
 		opts.FPS = int(h.setting("live_screenshot_fps"))
 	}
 	opts.FPS = clampLiveFPS(opts.FPS)
+	if opts.Format == "jpeg" && opts.Quality == 0 {
+		q := int(h.setting("live_screenshot_quality"))
+		// 高 fps (30 以上) で品質未指定なら、1 フレームのエンコード時間を抑えるため
+		// 既定品質を下げる。視聴者が品質を明示した場合は尊重する。
+		if opts.FPS >= liveHighFPSThreshold && q > liveHighFPSDefaultQuality {
+			q = liveHighFPSDefaultQuality
+		}
+		opts.Quality = q
+	}
+	if opts.MaxWidth == 0 {
+		opts.MaxWidth = int(h.setting("live_screenshot_max_width"))
+	}
 }
 
 func screenshotJobArgs(winID string, opts screenshotReqOpts, honorLive bool) map[string]any {

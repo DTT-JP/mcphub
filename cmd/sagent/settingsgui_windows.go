@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -44,6 +45,10 @@ type settingsDialog struct {
 var (
 	settingsDlg     settingsDialog
 	settingsWndProc = syscall.NewCallback(settingsWndProcFn)
+	// settingsDialogOpen は設定ダイアログの単一インスタンスガード。
+	// 二重クリック等で showSettingsModal が並行に走り、グローバルな settingsDlg を
+	// 壊す (クラッシュ・フリーズ) のを防ぐ。
+	settingsDialogOpen atomic.Bool
 )
 
 func settingsWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
@@ -123,6 +128,11 @@ func launchPairWithURL(dir, hubURL, pcName string) error {
 }
 
 func showSettingsModal(dir, curURL, curName, hint string) (submitted bool, hubURL, pcName string) {
+	// 単一インスタンスガード: すでに開いていれば何もしない。
+	if !settingsDialogOpen.CompareAndSwap(false, true) {
+		return false, "", ""
+	}
+	defer settingsDialogOpen.Store(false)
 	if curName == "" {
 		curName, _ = os.Hostname()
 	}

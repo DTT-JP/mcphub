@@ -82,6 +82,18 @@ type Options struct {
 	ExpectedPubKey string // optional hex-encoded Ed25519 public key
 	GOOS           string
 	GOARCH         string
+	// GitHubAPIBase overrides https://api.github.com (tests point it at an
+	// httptest server serving /repos/<repo>/releases arrays). Empty = default.
+	GitHubAPIBase string
+}
+
+// githubAPIBase returns the API base URL without a trailing slash.
+func (o Options) githubAPIBase() string {
+	b := strings.TrimRight(strings.TrimSpace(o.GitHubAPIBase), "/")
+	if b == "" {
+		return "https://api.github.com"
+	}
+	return b
 }
 
 func (o Options) ctx() context.Context {
@@ -427,7 +439,7 @@ func CheckGitHubRelease(repo, component, currentVersion string, opts ...Options)
 	if !repoNameRE.MatchString(repo) {
 		return nil, nil, fmt.Errorf("selfupdate: invalid GitHub repository name: %q", repo)
 	}
-	apiURL := "https://api.github.com/repos/" + repo + "/releases/latest"
+	apiURL := o.githubAPIBase() + "/repos/" + repo + "/releases/latest"
 	return CheckGitHubReleaseURL(apiURL, component, currentVersion, o)
 }
 
@@ -489,7 +501,20 @@ func CheckGitHubReleases(repo, component, currentVersion string, opts ...Options
 	if !repoNameRE.MatchString(repo) {
 		return nil, nil, fmt.Errorf("selfupdate: invalid GitHub repository name: %q", repo)
 	}
-	apiURL := "https://api.github.com/repos/" + repo + "/releases?per_page=30"
+	apiURL := o.githubAPIBase() + "/repos/" + repo + "/releases?per_page=30"
+	return checkGitHubReleasesURL(apiURL, component, currentVersion, o)
+}
+
+// CheckGitHubReleasesURL is CheckGitHubReleases against an explicit releases
+// list URL (e.g. an httptest server in tests). The endpoint must return a
+// GitHub Releases API array; non-draft v*-Suzume.* entries are considered and
+// the highest version is picked. Used by shubctl/smcphub update tests to
+// simulate Pre-Release releases with .sig assets.
+func CheckGitHubReleasesURL(apiURL, component, currentVersion string, opts ...Options) (*CheckResult, *Manifest, error) {
+	var o Options
+	if len(opts) > 0 {
+		o = opts[0]
+	}
 	return checkGitHubReleasesURL(apiURL, component, currentVersion, o)
 }
 

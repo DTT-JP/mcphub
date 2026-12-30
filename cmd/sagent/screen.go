@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 )
 
 type Rect struct {
@@ -84,16 +85,87 @@ func downscaleNRGBA(src *image.NRGBA, maxWidth int) *image.NRGBA {
 		dh = 1
 	}
 	dst := image.NewNRGBA(image.Rect(0, 0, dw, dh))
+	downscaleNRGBAInto(src, dst)
+	return dst
+}
+
+// downscaleNRGBAInto writes the nearest-neighbour downscale of src into dst
+// (dst's Rect defines the target size, e.g. a reused scratch buffer). 列の対応表
+// を事前計算し、4 バイトを uint32 単位でコピーする (以前は 1 ピクセルずつ
+// copy() を呼んでいた)。
+func downscaleNRGBAInto(src, dst *image.NRGBA) {
+	sw, sh := src.Rect.Dx(), src.Rect.Dy()
+	dw, dh := dst.Rect.Dx(), dst.Rect.Dy()
+	if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+		return
+	}
+	var table [256]uint32
+	var xmap []uint32
+	if dw <= len(table) {
+		xmap = table[:dw]
+	} else {
+		xmap = make([]uint32, dw)
+	}
+	for x := 0; x < dw; x++ {
+		xmap[x] = uint32(x) * uint32(sw) / uint32(dw)
+	}
+	dStride, sStride := dst.Stride, src.Stride
 	for y := 0; y < dh; y++ {
 		sy := y * sh / dh
-		srow := src.Pix[sy*src.Stride:]
-		drow := dst.Pix[y*dst.Stride:]
+		srow := src.Pix[sy*sStride:]
+		drow := dst.Pix[y*dStride:]
 		for x := 0; x < dw; x++ {
-			sx := x * sw / dw
-			copy(drow[x*4:x*4+4], srow[sx*4:sx*4+4])
+			sx := int(xmap[x]) * 4
+			*(*uint32)(unsafe.Pointer(&drow[x*4])) = *(*uint32)(unsafe.Pointer(&srow[sx]))
 		}
 	}
-	return dst
+}
+
+// staticEncodeCache は同じ撮影条件での直前フレームの画素とエンコード結果を覚えておく。
+// 次のフレームの画素が 1 バイトも違わなければ (静止画面)、縮小も JPEG/PNG
+// エンコードもやり直さず前回のエンコード結果をそのまま返す。
+type staticEncodeCache struct {
+	mu     sync.Mutex
+	key    string
+	pixels []byte
+	w, h   int
+	image  []byte
+	mime   string
+	hits   int64
+	misses int64
+}
+
+// get returns the cached encoded image when the pixels are identical to the
+// previous frame for the same key.
+func (c *staticEncodeCache) get(key string, pixels []byte, w, h int) (image []byte, mime string, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.key == key && c.w == w && c.h == h && len(c.pixels) == len(pixels) && bytes.Equal(c.pixels, pixels) {
+		c.hits++
+		return c.image, c.mime, true
+	}
+	c.misses++
+	return nil, "", false
+}
+
+// put remembers the pixels and encoded image of the latest frame.
+func (c *staticEncodeCache) put(key string, pixels []byte, w, h int, image []byte, mime string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.pixels) != len(pixels) {
+		c.pixels = make([]byte, len(pixels))
+	}
+	copy(c.pixels, pixels)
+	c.key, c.w, c.h = key, w, h
+	c.image = image
+	c.mime = mime
+}
+
+// stats returns hit/miss counters (tests and diagnostics).
+func (c *staticEncodeCache) stats() (hits, misses int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits, c.misses
 }
 
 // normalizeCaptureOpts は要求の format / quality / max_width を検証して正規化する。
@@ -180,6 +252,35 @@ type Backend interface {
 
 // ---- capture_id ----
 
+// windowMetaTTL is how long window title/app lookups are cached. Live captures
+// read the metadata for every frame; opening the target process token per
+// frame is wasted work when the title rarely changes.
+const windowMetaTTL = 2 * time.Second
+
+// windowMetaCached returns the window title/app name of windowID, cached for a
+// short TTL (a.now() is the agent clock so tests can advance it).
+func (a *Agent) windowMetaCached(windowID string) (title, app string) {
+	now := a.now()
+	a.metaMu.Lock()
+	ttl := a.metaTTL
+	if ttl <= 0 {
+		ttl = windowMetaTTL
+	}
+	if e, ok := a.metaCache[windowID]; ok && now.Sub(e.at) < ttl {
+		a.metaMu.Unlock()
+		return e.title, e.app
+	}
+	a.metaMu.Unlock()
+	title, app = a.backend.WindowMeta(windowID)
+	a.metaMu.Lock()
+	if a.metaCache == nil || len(a.metaCache) > 256 {
+		a.metaCache = map[string]windowMetaEntry{}
+	}
+	a.metaCache[windowID] = windowMetaEntry{title: title, app: app, at: now}
+	a.metaMu.Unlock()
+	return title, app
+}
+
 type captureEntry struct {
 	windowID string
 	rect     Rect
@@ -187,16 +288,24 @@ type captureEntry struct {
 }
 
 type captureRegistry struct {
-	mu   sync.Mutex
-	m    map[string]captureEntry
-	now  func() time.Time
-	life time.Duration
+	mu    sync.Mutex
+	m     map[string]captureEntry
+	order []string // 挿入順 (古い順)。先頭から時間順に追い出す
+	now   func() time.Time
+	life  time.Duration
 }
+
+// captureRegistryMax は登録しておく capture_id の最大件数。
+const captureRegistryMax = 512
 
 func newCaptureRegistry() *captureRegistry {
 	return &captureRegistry{m: map[string]captureEntry{}, now: time.Now, life: 10 * time.Minute}
 }
 
+// add records one capture and returns its capture_id. 以前は追加のたびに全マップを
+// 走査して 512 件を超えると任意の 1 件を消していた (ライブ閲覧中に直近の
+// capture_id が消え、入力操作が stale_capture になる副作用があった)。
+// 挿入順のキュー (order) の先頭から、期限切れ・上限超過分だけを時間順に落とす。
 func (c *captureRegistry) add(windowID string, rect Rect) string {
 	b := make([]byte, 12)
 	rand.Read(b)
@@ -204,12 +313,18 @@ func (c *captureRegistry) add(windowID string, rect Rect) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
-	for k, v := range c.m { // 古いものを片付ける
-		if now.Sub(v.at) > c.life || len(c.m) > 512 {
-			delete(c.m, k)
+	for len(c.order) > 0 {
+		k := c.order[0]
+		e, ok := c.m[k]
+		if ok && now.Sub(e.at) <= c.life && len(c.m) < captureRegistryMax {
+			break
 		}
+		delete(c.m, k)
+		c.order = c.order[1:]
 	}
+	// 期限切れで削除済みのキーが order に残っていても上のループで消える。
 	c.m[id] = captureEntry{windowID: windowID, rect: rect, at: now}
+	c.order = append(c.order, id)
 	return id
 }
 
@@ -406,11 +521,13 @@ func (a *Agent) screenshotWithOpts(windowID string, opts CaptureOpts) (*Capture,
 	id := a.captures.add(windowID, rect)
 	var title, app string
 	if _, _, special, _ := parseScreenTarget(windowID); !special {
-		title, app = a.backend.WindowMeta(windowID)
+		title, app = a.windowMetaCached(windowID)
 	}
 	c := &Capture{CaptureID: id, Rect: rect, ImageBase64: base64.StdEncoding.EncodeToString(img), MimeType: mime, WindowTitle: title, App: app,
 		CaptureMode: frame.Mode, CaptureFallbackReason: frame.FallbackReason, Raw: img}
-	if fw, fh := imageDimensions(img); fw > 0 && fh > 0 {
+	if frame.Width > 0 && frame.Height > 0 {
+		c.Width, c.Height = frame.Width, frame.Height
+	} else if fw, fh := imageDimensions(img); fw > 0 && fh > 0 {
 		c.Width, c.Height = fw, fh
 	} else {
 		c.Width, c.Height = rect.Width, rect.Height

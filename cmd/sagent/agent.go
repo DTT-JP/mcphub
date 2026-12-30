@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const agentVersion = "0.3.0-Suzume.6"
+const agentVersion = "0.3.0-Suzume.7"
 
 // exitError はコマンドが 0 以外で終わったことを表す。
 type exitError struct{ code int }
@@ -113,8 +113,19 @@ type Agent struct {
 	now     func() time.Time
 	sysInfo func() (cpu float64, memUsed, memTotal int64)
 
+	// ウィンドウのタイトル/アプリ名の短い TTL キャッシュ (ライブ配信で毎フレーム
+	// WindowMeta を呼んでプロセス照会しないようにする)。
+	metaMu    sync.Mutex
+	metaCache map[string]windowMetaEntry
+	metaTTL   time.Duration
+
 	// Suzume Node Protocol v0.2 session (sagent runtime)
 	snp *snpSession
+}
+
+type windowMetaEntry struct {
+	title, app string
+	at         time.Time
 }
 
 // setHubVersions は heartbeat 応答の Hub 版・Agent 互換下限を記録する。

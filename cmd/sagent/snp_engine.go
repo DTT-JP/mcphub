@@ -922,6 +922,17 @@ func (a *Agent) snpScreenshot(ctx context.Context, s *snpSession, job snp.Job, e
 	}
 	if live {
 		fps, maxFrames := parseLiveOptions(args)
+		// discovery / heartbeat で広告された上限 (limits.live_rate_limit_per_sec) を
+		// 超えないようにする。
+		if cap := s.liveRateLimit(); cap > 0 && fps > cap {
+			fps = cap
+		}
+		if fps < liveMinFPS {
+			fps = liveMinFPS
+		}
+		if fps > liveMaxFPS {
+			fps = liveMaxFPS
+		}
 		return a.snpLiveStream(ctx, s, job, req, fps, maxFrames, em)
 	}
 	shot, serr := s.desktop.Screenshot(ctx, req)
@@ -949,13 +960,26 @@ func (a *Agent) snpScreenshot(ctx context.Context, s *snpSession, job snp.Job, e
 	return out, nil
 }
 
-// liveMinFPS / liveMaxFPS bound the requested live frame rate. SNP 0.2 accepts
-// 1..10 fps; out-of-range requests are clamped instead of failing the job.
+// liveMinFPS / liveMaxFPS bound the requested live frame rate. v0.3.0-Suzume.7
+// raises the ceiling to 60 fps (1..60); out-of-range requests are clamped
+// instead of failing the job.
 const (
 	liveMinFPS     = 1
-	liveMaxFPS     = 10
+	liveMaxFPS     = 60
 	liveDefaultFPS = 5
 )
+
+// Live pipeline tuning (v0.3.0-Suzume.7).
+const (
+	// liveMaxInFlight は同時に送る POST /live の上限。撮影と送信をパイプライン化し
+	// RTT に縛られないようにするが、詰まったときに備えて小さく抑える。
+	liveMaxInFlight = 3
+)
+
+// liveStaticKeepalive は画素が前回と同一 (静止画面) のときに送信を間引く間隔。
+// Hub の待機リクエスト (liveNextFrameWait 3s) より十分短くして視聴を切らさない。
+// テストで差し替えられるよう var。
+var liveStaticKeepalive = 500 * time.Millisecond
 
 // parseLiveOptions reads live_options.fps / live_options.max_frames and clamps
 // them into the supported range. max_frames 0 means unlimited (the Hub always
@@ -979,13 +1003,19 @@ func parseLiveOptions(args map[string]any) (fps, maxFrames int) {
 // snpLiveStream streams frames of one capture request in a single job until
 // maxFrames (0 = unlimited), cancellation, or a hub error.
 //
-// 途切れにくさの要点:
-//   - 1 フレームの撮影・送信が間隔より長引いたら、遅れた分を取り戻そうと
-//     まとめて連射せず、その回を飛ばして次の時刻から再開する (遅延を溜めない)。
-//   - Hub が 429 (レート制限) を返したら Retry-After 待ち、410 (ジョブ終了) なら
-//     即座に止まる。
-//   - ctx 終了 (Hub からのキャンセル / タイムアウト) は撮影中でも次の機会に
-//     拾って cancelled で抜ける。
+// v0.3.0-Suzume.7: 撮影と送信をパイプライン化した。
+//   - 撮影ループは fps の間隔で撮り、未送信フレームは最新 1 枚だけを保持する
+//     (送信が詰まっている間に新しいフレームが撮れたら古い未送信分は捨てる)。
+//   - 送信は小さな in-flight 上限 (liveMaxInFlight) で並行実行し、RTT に縛られず
+//     に 60 fps を狙えるようにした。seq は送信開始順に単調増加で割り当てる。
+//   - Hub が 429 (レート制限) を返したら Retry-After 秒以上待ち、待機中のフレームは
+//     落とす (frame-drop、seq は実際に送ったフレームで単調なまま)。410 (ジョブ終了)
+//     なら即座に止まる。
+//   - 画素 (エンコード結果) が前回送信と同一なら静止画面とみなし、送信を
+//     liveStaticKeepalive 間隔に間引く (再縮小・再エンコードは screen 側の
+//     キャッシュが省く)。視聴者は Hub の最新フレームを変わらず受け取れる。
+//   - ctx 終了 (Hub からのキャンセル / タイムアウト) は撮影中でも拾って cancelled
+//     で抜ける。
 func (a *Agent) snpLiveStream(ctx context.Context, s *snpSession, job snp.Job, req shotReq, fps, maxFrames int, em *snpEmitter) (map[string]any, *snp.EngineError) {
 	if fps < liveMinFPS {
 		fps = liveMinFPS
@@ -994,12 +1024,47 @@ func (a *Agent) snpLiveStream(ctx context.Context, s *snpSession, job snp.Job, r
 		fps = liveMaxFPS
 	}
 	interval := time.Second / time.Duration(fps)
-	seq := 0
-	framesSent := 0
-	stopped := "max_frames"
 	s.c.mu.Lock()
 	e2eeLive := s.c.mode == "e2ee" && s.c.peerE2EE != nil
 	s.c.mu.Unlock()
+
+	// runCtx はこのストリームの全 POST に使う。終了時 (410/エラー) に cancel して
+	// 残りの in-flight リクエストを打ち切る。
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type liveSendResult struct {
+		seq    int
+		status int
+		retry  time.Duration
+		err    error
+		apiErr *snpAPIError
+	}
+	// 結果の受け口は in-flight 上限より大きくとる (終了後も残りの goroutine が
+	// ブロックせずに抜けられる)。
+	results := make(chan liveSendResult, liveMaxInFlight+2)
+
+	type liveFrame struct {
+		seq  int
+		body []byte
+		hdr  map[string]string
+		opts snpDoOpts
+	}
+
+	var (
+		framesSent  int        // 204 を受け取ったフレーム数
+		launched    int        // 送信を開始したフレーム数 (seq の割当元)
+		inFlight    int        // 送信待ちのリクエスト数
+		pending     *liveFrame // 未送信の最新フレーム (1 枚だけ)
+		lastSentSeq int        // 204 を得たフレームの最大 seq
+		lastImage   []byte     // 最後に送信したフレームの画素 (エンコード結果)
+		lastSendAt  time.Time  // 最後に送信を開始した時刻 (静止 keepalive 用)
+		retryUntil  time.Time  // 429 の Retry-After 待ちの終了時刻
+		stopped     string
+		stopErr     *snp.EngineError
+	)
+	nextAt := time.Now()
+
 	buildMetaJSON := func(shot *shotOut) ([]byte, snp.LiveFrameMeta) {
 		meta := snp.LiveFrameMeta{
 			CaptureID: shot.CaptureID, Width: shot.Width, Height: shot.Height, Rect: shot.Rect,
@@ -1025,119 +1090,232 @@ func (a *Agent) snpLiveStream(ctx context.Context, s *snpSession, job snp.Job, r
 		}
 		return nil, meta
 	}
-	nextAt := time.Now()
-loop:
-	for {
-		if maxFrames > 0 && framesSent >= maxFrames {
-			stopped = "max_frames"
-			break
-		}
-		// 次のフレーム時刻まで待つ。撮影・送信が間隔より長引いた回は
-		// 遅れを取り戻そうと連射せず、最後のフレームから interval 後に再開する。
-		if wait := time.Until(nextAt); wait > 0 {
-			t := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				stopped = "cancelled"
-				break loop
-			case <-t.C:
-			}
-		}
-		if ctx.Err() != nil {
-			stopped = "cancelled"
-			break
-		}
-		if em.cancelRequested() {
-			stopped = "cancelled"
-			break
-		}
-		shot, serr := s.desktop.Screenshot(ctx, req)
-		if serr != nil {
-			if ctx.Err() != nil {
-				stopped = "cancelled"
-				break
-			}
-			return map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": seq, "stopped_reason": "error"}, serr
-		}
-		nextSeq := seq + 1
+
+	makeFrame := func(shot *shotOut) *liveFrame {
 		meta := snp.LiveFrameMeta{
 			CaptureID: shot.CaptureID, Width: shot.Width, Height: shot.Height, Rect: shot.Rect,
 			WindowTitle: shot.WindowTitle, App: shot.App, MimeType: shot.MimeType,
 			ActualCaptureMode: shot.ActualCaptureMode, CaptureFallbackReason: shot.CaptureFallbackReason,
 			CoordSpace: shot.CoordSpace,
 		}
-		var body []byte
-		hdr := map[string]string{"Node-Frame-Seq": strconv.Itoa(nextSeq)}
-		opts := snpDoOpts{}
+		f := &liveFrame{hdr: map[string]string{}}
 		if e2eeLive {
 			metaJSON, fullMeta := buildMetaJSON(shot)
 			meta = fullMeta
 			_ = meta
-			body = make([]byte, 4+len(metaJSON)+len(shot.Image))
+			body := make([]byte, 4+len(metaJSON)+len(shot.Image))
 			body[0] = byte(len(metaJSON) >> 24)
 			body[1] = byte(len(metaJSON) >> 16)
 			body[2] = byte(len(metaJSON) >> 8)
 			body[3] = byte(len(metaJSON))
 			copy(body[4:], metaJSON)
 			copy(body[4+len(metaJSON):], shot.Image)
-			hdr["Content-Type"] = "application/x-suzume-live-frame"
-			opts.e2eeType = "application/x-suzume-live-frame"
+			f.body = body
+			f.hdr["Content-Type"] = "application/x-suzume-live-frame"
+			f.opts.e2eeType = "application/x-suzume-live-frame"
 		} else {
-			body = shot.Image
-			hdr["Content-Type"] = shot.MimeType
-			hdr["Node-Frame-Meta"] = snpFrameMetaHeader(meta)
+			f.body = shot.Image
+			f.hdr["Content-Type"] = shot.MimeType
+			f.hdr["Node-Frame-Meta"] = snpFrameMetaHeader(meta)
 		}
-		res, err := s.c.do(ctx, "POST", "/node/v0/jobs/"+job.ID+"/live", body, hdr, opts)
-		if err != nil {
-			if ctx.Err() != nil {
-				stopped = "cancelled"
-				break
+		return f
+	}
+
+	// dispatch sends pending frames while the in-flight slot and the retry
+	// window allow it. seq is assigned in dispatch order so frames are sent
+	// with monotonically increasing Node-Frame-Seq values.
+	dispatch := func() {
+		if time.Now().Before(retryUntil) {
+			return
+		}
+		for pending != nil && inFlight < liveMaxInFlight {
+			if maxFrames > 0 && framesSent+inFlight >= maxFrames {
+				pending = nil // 予算切れ: 未送信フレームは捨てる
+				return
 			}
-			stopped = "error"
-			return map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": seq, "stopped_reason": stopped}, snp.NewError("SYS803", err.Error())
-		}
-		switch res.Status {
-		case 204:
-			seq = nextSeq
-			framesSent++
-		case 410:
-			stopped = "live_gone"
-			break loop
-		case 429:
-			retry := 1
-			if ra := res.Header.Get("Retry-After"); ra != "" {
-				if n, cerr := strconv.Atoi(strings.TrimSpace(ra)); cerr == nil && n > 0 {
-					retry = n
+			f := pending
+			pending = nil
+			launched++
+			f.seq = launched
+			f.hdr["Node-Frame-Seq"] = strconv.Itoa(f.seq)
+			inFlight++
+			lastSendAt = time.Now()
+			go func(f *liveFrame) {
+				res, err := s.c.do(runCtx, "POST", "/node/v0/jobs/"+job.ID+"/live", f.body, f.hdr, f.opts)
+				sr := liveSendResult{seq: f.seq}
+				if err != nil {
+					sr.err = err
+				} else {
+					sr.status = res.Status
+					switch res.Status {
+					case 204, 410:
+					case 429:
+						sr.retry = liveRetryAfter(res.Header.Get("Retry-After"))
+					default:
+						sr.apiErr = snpErrOf(res)
+					}
 				}
-			}
-			// Drop frames scheduled during the wait; seq stays monotonic for sent frames.
-			select {
-			case <-ctx.Done():
-				stopped = "cancelled"
-				break loop
-			case <-time.After(time.Duration(retry) * time.Second):
-			}
-		default:
-			e := snpErrOf(res)
-			stopped = "error"
-			return map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": seq, "stopped_reason": stopped}, snp.NewError(e.Obj.Code, e.Obj.Detail)
-		}
-		if em.cancelRequested() {
-			stopped = "cancelled"
-			break
-		}
-		// 次フレームは「この回の開始時刻 + interval」。既に過ぎていたら今すぐ次を撮る。
-		nextAt = nextAt.Add(interval)
-		if now := time.Now(); nextAt.Before(now) {
-			nextAt = now
+				results <- sr
+			}(f)
 		}
 	}
-	out := map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": seq, "stopped_reason": stopped}
+
+	// processResult applies one completed send. It returns false when the
+	// stream must stop.
+	processResult := func(sr liveSendResult) bool {
+		inFlight--
+		if sr.err != nil {
+			if ctx.Err() != nil {
+				stopped = "cancelled"
+				return false
+			}
+			stopped = "error"
+			stopErr = snp.NewError("SYS803", sr.err.Error())
+			return false
+		}
+		switch sr.status {
+		case 204:
+			framesSent++
+			if sr.seq > lastSentSeq {
+				lastSentSeq = sr.seq
+			}
+		case 410:
+			stopped = "live_gone"
+			cancel()
+			return false
+		case 429:
+			// Retry-After 秒以上待ってから次を送る。待機中のフレームは落とす
+			// (frame-drop。貯めて後から送り直さない)。
+			pending = nil
+			if sr.retry > 0 {
+				if until := time.Now().Add(sr.retry); until.After(retryUntil) {
+					retryUntil = until
+				}
+			}
+		default:
+			stopped = "error"
+			if sr.apiErr != nil {
+				stopErr = snp.NewError(sr.apiErr.Obj.Code, sr.apiErr.Obj.Detail)
+			} else {
+				stopErr = snp.NewError("SYS803", "unexpected live response")
+			}
+			cancel()
+			return false
+		}
+		return true
+	}
+
+	for stopped == "" {
+		// 1) 完了した送信を処理する。
+		for {
+			select {
+			case sr := <-results:
+				if !processResult(sr) {
+					break
+				}
+				continue
+			default:
+			}
+			break
+		}
+		if stopped != "" {
+			break
+		}
+		// 2) 送れるものがあれば送る。
+		dispatch()
+		// 3) max_frames に達して残りが無ければ正常終了。
+		if maxFrames > 0 && framesSent >= maxFrames && inFlight == 0 && pending == nil {
+			stopped = "max_frames"
+			break
+		}
+
+		now := time.Now()
+		inRetry := now.Before(retryUntil)
+		budget := maxFrames <= 0 || framesSent+inFlight < maxFrames
+		captureWindow := ctx.Err() == nil && !em.cancelRequested() && budget && !inRetry
+
+		// 4) 撮影時刻なら撮る (撮影と送信は並行: in-flight の応答は select で拾う)。
+		if captureWindow && !now.Before(nextAt) {
+			shot, serr := s.desktop.Screenshot(ctx, req)
+			if serr != nil {
+				if ctx.Err() != nil {
+					stopped = "cancelled"
+				} else {
+					stopped = "error"
+					stopErr = serr
+				}
+				break
+			}
+			nextAt = nextAt.Add(interval)
+			if n2 := time.Now(); nextAt.Before(n2) {
+				nextAt = n2
+			}
+			// 静止画面: 前回送ったフレームと画素が同一なら、keepalive 間隔まで送信を
+			// 間引く (再縮小・エンコードは screen 側のキャッシュが省いている)。
+			static := lastImage != nil && bytes.Equal(shot.Image, lastImage)
+			if static && time.Since(lastSendAt) < liveStaticKeepalive {
+				continue
+			}
+			lastImage = shot.Image
+			// 送信が詰まっていたら未送信の古いフレームは新しいものに差し替える
+			// (最新フレーム優先)。
+			pending = makeFrame(shot)
+			dispatch()
+			continue
+		}
+
+		// 5) 次のイベント (送信結果 / 次の撮影時刻 / Retry-After 明け / ctx) を待つ。
+		var (
+			timer   *time.Timer
+			timerCh <-chan time.Time
+		)
+		if captureWindow {
+			if d := time.Until(nextAt); d > 0 {
+				timer = time.NewTimer(d)
+				timerCh = timer.C
+			}
+		} else if inRetry {
+			if d := time.Until(retryUntil); d > 0 {
+				timer = time.NewTimer(d)
+				timerCh = timer.C
+			}
+		}
+		select {
+		case sr := <-results:
+			processResult(sr)
+		case <-timerCh:
+		case <-ctx.Done():
+			stopped = "cancelled"
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+	// 残りの in-flight リクエストを打ち切る (結果は受け口のバッファに収まり、
+	// goroutine はブロックせずに抜ける)。
+	cancel()
+	out := map[string]any{"live": true, "frames_sent": framesSent, "last_frame_seq": lastSentSeq, "stopped_reason": stopped}
 	if stopped == "cancelled" {
 		return out, snp.NewError("JOB505", "cancelled")
 	}
+	if stopErr != nil {
+		return out, stopErr
+	}
 	return out, nil
+}
+
+// liveRetryAfter parses a Retry-After header (whole seconds). 0 means "retry
+// immediately" (Retry-After: 0): the frame is dropped and the next scheduled
+// frame is sent without waiting.
+func liveRetryAfter(v string) time.Duration {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	if n > 60 {
+		n = 60
+	}
+	return time.Duration(n) * time.Second
 }
 
 func trimUTF8Half(s string) string {

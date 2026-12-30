@@ -121,6 +121,9 @@ func (h *Hub) snpHeartbeat(c *snpCtx) {
 			"device_file_max_bytes":  h.setting("device_file_max_bytes"),
 			"transfer_max_bytes":     h.setting("transfer_max_bytes"),
 			"transfer_timeout_sec":   h.setting("transfer_timeout_sec"),
+			// ライブ配信の上限 (discovery limits.live_rate_limit_per_sec と同じ値)。
+			// Node はこれを超えないようフレームを間引く。
+			"live_rate_limit_per_sec": h.snpLiveRateLimitPerSec(),
 		},
 	})
 }
