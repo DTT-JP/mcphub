@@ -200,6 +200,94 @@ for pair in 'hub-install.sh:install.sh' 'hub-update.sh:update.sh' 'hub-uninstall
   check "$w は $t へ取り次ぐ薄いラッパー" "$(contains "$(< "$HERE/$w")" "TARGET=\"$t\"" && echo 0 || echo 1)"
 done
 
+# ---- Suzume: shub-install.sh / shub-update.sh / shub-uninstall.sh は sinstall.sh 等へ取り次ぐ ----
+for pair in 'shub-install.sh:sinstall.sh' 'shub-update.sh:supdate.sh' 'shub-uninstall.sh:sremove.sh'; do
+  w="${pair%%:*}"
+  t="${pair#*:}"
+  body="$(< "$HERE/$w")"
+  check "$w は $t へ取り次ぐ薄いラッパー" "$(contains "$body" "TARGET=\"$t\"" && echo 0 || echo 1)"
+  check "$w は SMCPHUB_REF の既定が suzume/v0.3-snp" "$(contains "$body" 'SMCPHUB_REF:-suzume/v0.3-snp' && echo 0 || echo 1)"
+  check "$w に main/scripts への参照が無い" "$(not_contains "$body" 'main/scripts' && echo 0 || echo 1)"
+done
+
+# ---- Suzume: sinstall.sh / supdate.sh / sremove.sh / shub.sh は Suzume ブランチの shub.sh を使う ----
+for s in sinstall.sh supdate.sh sremove.sh; do
+  body="$(< "$HERE/$s")"
+  check "$s は SMCPHUB_REF の既定が suzume/v0.3-snp" "$(contains "$body" 'SMCPHUB_REF:-suzume/v0.3-snp' && echo 0 || echo 1)"
+  check "$s に main/scripts への参照が無い" "$(not_contains "$body" 'main/scripts' && echo 0 || echo 1)"
+  check "$s の HUB_URL は \$REPO/\$REF/scripts/shub.sh" "$(contains "$body" "raw.githubusercontent.com/\$REPO/\$REF/scripts/shub.sh" && echo 0 || echo 1)"
+done
+check "shub.sh に main/scripts への参照が無い" "$(not_contains "$(< "$HERE/shub.sh")" 'main/scripts' && echo 0 || echo 1)"
+check "shub.sh に releases/latest への参照が無い" "$(not_contains "$(< "$HERE/shub.sh")" 'releases/latest' && echo 0 || echo 1)"
+check "shub.sh の使い方の URL は suzume/v0.3-snp を指す" \
+  "$(contains "$(< "$HERE/shub.sh")" 'raw.githubusercontent.com/DTT-JP/mcphub/suzume/v0.3-snp/scripts/shub.sh' && echo 0 || echo 1)"
+
+# ---- Suzume: resolve_latest_tag は GitHub API の一覧から draft でない v*-Suzume.* を選ぶ ----
+stub_releases_json() {
+  cat <<'JSON'
+[
+  {
+    "url": "https://api.github.com/repos/DTT-JP/mcphub/releases/2",
+    "tag_name": "v0.2.2",
+    "name": "v0.2.2",
+    "draft": false,
+    "prerelease": false
+  },
+  {
+    "url": "https://api.github.com/repos/DTT-JP/mcphub/releases/3",
+    "tag_name": "v0.3.1-Suzume.9",
+    "name": "v0.3.1-Suzume.9",
+    "draft": true,
+    "prerelease": true
+  },
+  {
+    "url": "https://api.github.com/repos/DTT-JP/mcphub/releases/1",
+    "tag_name": "v0.3.0-Suzume.0",
+    "name": "v0.3.0-Suzume.0",
+    "draft": false,
+    "prerelease": true
+  }
+]
+JSON
+}
+
+out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
+  curl() { stub_releases_json; }
+  resolve_latest_tag
+) 2>&1 )
+check "resolve_latest_tag は draft を除いて最新の v*-Suzume.* を返す (got: $out)" \
+  "$([[ "$out" == 'v0.3.0-Suzume.0' ]] && echo 0 || echo 1)"
+
+# 未認証の GitHub API は 1 行の JSON を返すので、整形されていなくても選べること
+out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
+  curl() { printf '%s\n' '[{"tag_name":"v0.2.2","draft":false},{"tag_name":"v0.3.0-Suzume.1","draft":true},{"tag_name":"v0.3.0-Suzume.0","draft":false}]'; }
+  resolve_latest_tag
+) 2>&1 )
+check "resolve_latest_tag は 1 行の JSON でも draft を除いて選ぶ (got: $out)" \
+  "$([[ "$out" == 'v0.3.0-Suzume.0' ]] && echo 0 || echo 1)"
+
+out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
+  curl() { printf '[]\n'; }
+  resolve_latest_tag
+) 2>&1 ); rc=$?
+check "resolve_latest_tag は Suzume リリースが無ければ失敗し理由を出す (rc=$rc)" \
+  "$([[ $rc -ne 0 ]] && contains "$out" 'v*-Suzume.*' && echo 0 || echo 1)"
+
+out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
+  curl() { return 22; }
+  resolve_latest_tag
+) 2>&1 ); rc=$?
+check "resolve_latest_tag は API に届かなければ失敗し理由を出す (rc=$rc)" \
+  "$([[ $rc -ne 0 ]] && contains "$out" 'GitHub API' && echo 0 || echo 1)"
+
+# latest のまま release_base を呼ぶと失敗する (安定版の latest へ黙って落ちない)
+out=$( ( source "$HERE/shub.sh"; set +euo pipefail; trap - EXIT
+  REPO="DTT-JP/mcphub"; VERSION="latest"
+  release_base
+) 2>&1 ); rc=$?
+check "release_base は VERSION=latest のままなら失敗する (rc=$rc)" \
+  "$([[ $rc -ne 0 ]] && contains "$out" 'latest' && echo 0 || echo 1)"
+
 # ---- 非 root でも hub.sh status が動く ----
 out=$(bash "$HERE/hub.sh" status 2>&1)
 rc=$?

@@ -16,7 +16,7 @@
 ;
 ; コンパイル:
 ;   ISCC.exe deploy\windows\sagent.iss
-;   ISCC.exe /DAppVersion=0.2.2 /DBinDir=<dir> /DOutDir=<dir> deploy\windows\sagent.iss
+;   ISCC.exe /DAppVersion=0.3.0-Suzume.1 /DBinDir=<dir> /DOutDir=<dir> deploy\windows\sagent.iss
 ;
 ; 必要なファイル (ISCC を実行するとき):
 ;   {#BinDir}\sagent.exe   … 必須
@@ -24,7 +24,7 @@
 ;   sinstall.ps1 / suninstall.ps1 / spair.ps1 / supdate.ps1 … このスクリプトと同じフォルダ
 
 #ifndef AppVersion
-  #define AppVersion "0.2.2"
+  #define AppVersion "0.3.0-Suzume.1"
 #endif
 #ifndef OutDir
   #define OutDir "..\..\dist\installer"

@@ -12,7 +12,7 @@
 # 設定作り直し / ユニット再生成 / インストール / 更新 / アンインストール)。
 #
 # 使い方:
-#   curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/shub.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/suzume/v0.3-snp/scripts/shub.sh | sudo bash
 #     → 未導入ならインストール / 導入済みなら緊急修復・レスキューメニューが出ます。
 #   sudo bash shub.sh              # メニュー (未導入ならインストール)
 #   sudo bash shub.sh install      # インストール (sinstall.sh と同じ)
@@ -22,7 +22,7 @@
 #   sudo bash shub.sh status       # 状態・設定の表示 (root 不要・キーは非表示)
 #
 # 主なオプション:
-#   --version vX.Y.Z    使うリリースを指定 (既定: latest / v は省略可)
+#   --version vX.Y.Z    使うリリースを指定 (既定: latest = 最新の v*-Suzume.* プレリリース / v は省略可)
 #   --repo owner/name   リポジトリを指定 (既定: DTT-JP/mcphub)
 #   --check             update の確認だけして終わる
 #   --force             update: 同じ版でも入れ直す / install: 導入済みでも上書き再インストール
@@ -96,7 +96,7 @@ MCP Hub 緊急修復・レスキューツール (Linux)
 この shub.sh は、壊れたときの修復や設定・権限・ユニットの直しに使う便利メニューです。
 
 使い方:
-  curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/shub.sh | sudo bash
+  curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/suzume/v0.3-snp/scripts/shub.sh | sudo bash
     → 未導入ならインストール / 導入済みなら緊急修復・レスキューメニューが出ます
   sudo bash shub.sh [コマンド] [オプション]
 
@@ -115,7 +115,7 @@ MCP Hub 緊急修復・レスキューツール (Linux)
   9) アンインストール  0) 終了 (q でも終了)
 
 オプション:
-  --version vX.Y.Z   使うリリース (既定: latest / v は省略可。0.2.1 のように v なしでも可)
+  --version vX.Y.Z   使うリリース (既定: latest = 最新の v*-Suzume.* プレリリース / v は省略可。0.2.1 のように v なしでも可)
   --repo owner/name  リポジトリ (既定: DTT-JP/mcphub)
   --check            update の確認だけして終わる
   --force            update: 同じ版でも入れ直す / install: 導入済みでも上書き再インストール
@@ -566,26 +566,50 @@ verify_release_signature() {
   return "$rc"
 }
 
+# リリースのダウンロード元。VERSION は呼ぶ前に resolve_latest_tag などでタグに決めておく
+# (GitHub の「最新リリース」エンドポイントは Pre-Release を除外して旧 mcphub の安定版を
+#  返すため使わない)。
 release_base() {
-  if [[ "$VERSION" == "latest" || -z "$VERSION" ]]; then
-    printf 'https://github.com/%s/releases/latest/download' "$REPO"
-  else
-    printf 'https://github.com/%s/releases/download/%s' "$REPO" "$VERSION"
+  if [[ -z "$VERSION" || "$VERSION" == "latest" ]]; then
+    err "使うリリースのタグが決まっていません (VERSION=$VERSION)"
+    return 1
   fi
+  printf 'https://github.com/%s/releases/download/%s' "$REPO" "$VERSION"
 }
 
-# GitHub の releases/latest が指すタグ (例: v0.1.3) を返す。取れなければ失敗。
+# GitHub API の Releases 一覧から、最新の公開済み Suzume リリース (draft でない
+# v*-Suzume.* タグ。例: v0.3.0-Suzume.1) を返す。取れなければ失敗 (err に理由を出す)。
+# /releases の latest エンドポイントは Pre-Release を除外して旧 mcphub の安定版 (v0.2.2) を指すため使わない。
 resolve_latest_tag() {
-  local url
-  if url=$(curl -fsSL -o /dev/null --connect-timeout 20 --max-time 60 -w '%{url_effective}' \
-      "https://github.com/$REPO/releases/latest" 2>/dev/null); then
-    case "$url" in
-      */tag/*)
-        printf '%s' "${url##*/}"
-        return 0
+  local api="https://api.github.com/repos/$REPO/releases?per_page=30"
+  local json tokens line tag draft
+  if ! json=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 60 \
+      -H 'Accept: application/vnd.github+json' -H 'User-Agent: smcphub-installer' "$api" 2>/dev/null); then
+    err "GitHub API からリリース一覧を取得できませんでした: $api"
+    err "ネットワーク接続とリポジトリ ($REPO) が公開かどうかを確認してください。"
+    return 1
+  fi
+  # 1 行の JSON でも整形済み JSON でも同じように tag_name と draft を順に取り出す
+  tokens=$(printf '%s' "$json" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"|"draft"[[:space:]]*:[[:space:]]*(true|false)' || true)
+  tag=""
+  draft=""
+  while IFS= read -r line; do
+    case "$line" in
+      '"tag_name"'*)
+        tag=$(printf '%s' "$line" | sed -E 's/^"tag_name"[[:space:]]*:[[:space:]]*"([^"]*)"$/\1/')
+        ;;
+      '"draft"'*)
+        draft=$(printf '%s' "$line" | sed -E 's/^"draft"[[:space:]]*:[[:space:]]*(true|false)$/\1/')
+        if [[ "$draft" == "false" && "$tag" == v*-Suzume.* ]]; then
+          printf '%s' "$tag"
+          return 0
+        fi
+        tag=""
+        draft=""
         ;;
     esac
-  fi
+  done <<< "$tokens"
+  err "公開済みの Suzume リリース (v*-Suzume.*) が $REPO に見つかりませんでした: $api"
   return 1
 }
 
@@ -873,6 +897,13 @@ do_install() {
   stamp=$(date +%Y%m%d-%H%M%S)
   TMP_ROOT=$(mktemp -d "/tmp/smcphub-install-$stamp.XXXXXX")
 
+  if [[ -z "$VERSION" || "$VERSION" == "latest" ]]; then
+    info "最新の Suzume リリースを確認しています: https://api.github.com/repos/$REPO/releases?per_page=30"
+    if ! VERSION=$(resolve_latest_tag); then
+      die "最新の Suzume リリース (v*-Suzume.*) のタグを確認できませんでした。ネットワーク接続とリポジトリ($REPO)が公開かどうかを確認してください。"
+    fi
+  fi
+
   fetch_release_binaries "$TMP_ROOT"
 
   echo
@@ -908,9 +939,6 @@ do_install() {
   start_service || die "サービスの起動に失敗しました。設定とログを確認してください。"
 
   local installed_version="$VERSION"
-  if [[ "$installed_version" == "latest" || -z "$installed_version" ]]; then
-    installed_version=$(resolve_latest_tag || printf 'latest')
-  fi
   write_version_marker "$installed_version"
 
   echo
@@ -1119,9 +1147,9 @@ do_update() {
   cur=$(read_version_file)
 
   if [[ -z "$VERSION" || "$VERSION" == "latest" ]]; then
-    info "最新リリースを確認しています: https://github.com/$REPO/releases/latest"
+    info "最新の Suzume リリースを確認しています: https://api.github.com/repos/$REPO/releases?per_page=30"
     if ! VERSION=$(resolve_latest_tag); then
-      die "最新リリースのタグを確認できませんでした。ネットワーク接続とリポジトリ($REPO)が公開かどうかを確認してください。"
+      die "最新の Suzume リリース (v*-Suzume.*) のタグを確認できませんでした。ネットワーク接続とリポジトリ($REPO)が公開かどうかを確認してください。"
     fi
   fi
 

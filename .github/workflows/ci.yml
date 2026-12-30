@@ -249,9 +249,9 @@ jobs:
           cp scripts/sinstall.sh release/sinstall.sh
           cp scripts/supdate.sh release/supdate.sh
           cp scripts/sremove.sh release/sremove.sh
-          cp scripts/hub-install.sh release/shub-install.sh
-          cp scripts/hub-update.sh release/shub-update.sh
-          cp scripts/hub-uninstall.sh release/shub-uninstall.sh
+          cp scripts/shub-install.sh release/shub-install.sh
+          cp scripts/shub-update.sh release/shub-update.sh
+          cp scripts/shub-uninstall.sh release/shub-uninstall.sh
           cp deploy/windows/supdate.ps1 release/supdate.ps1
           chmod +x release/shub.sh release/sinstall.sh release/supdate.sh release/sremove.sh release/shub-install.sh release/shub-update.sh release/shub-uninstall.sh
           (cd release && sha256sum smcphub shubctl shubctl.exe sagent.exe sagent-setup.exe shub.sh sinstall.sh supdate.sh sremove.sh shub-install.sh shub-update.sh shub-uninstall.sh supdate.ps1 > SHA256SUMS.txt)

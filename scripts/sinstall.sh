@@ -4,7 +4,7 @@
 #
 # 使い方:
 #   sudo bash sinstall.sh
-#   curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/main/scripts/sinstall.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/DTT-JP/mcphub/suzume/v0.3-snp/scripts/sinstall.sh | sudo bash
 #
 # まだ入っていないサーバーに MCP Hub を入れて起動します (未導入→導入)。
 # すでに入っているときは何も書き換えず、「MCP Hub はもう入っています。
@@ -24,6 +24,8 @@ set -euo pipefail
 
 MODE="install"
 REPO="${SMCPHUB_REPO:-DTT-JP/mcphub}"
+# 共通処理 shub.sh を取るブランチ (Suzume チャンネル。main の shub.sh は使わない)
+REF="${SMCPHUB_REF:-suzume/v0.3-snp}"
 
 # --repo owner/name が渡されていれば shub.sh の取得先にも使う
 want_repo=0
@@ -43,6 +45,10 @@ if [[ ! "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
   echo "無効な SMCPHUB_REPO です: $REPO" >&2
   exit 1
 fi
+if [[ ! "$REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+  echo "無効な SMCPHUB_REF です: $REF" >&2
+  exit 1
+fi
 
 self="${BASH_SOURCE[0]:-}"
 dir=""
@@ -58,7 +64,7 @@ if [[ -n "$dir" && -f "$dir/shub.sh" ]]; then
 fi
 
 # 無ければリポジトリの shub.sh を取ってきて実行する (実装は shub.sh に集約)
-HUB_URL="https://raw.githubusercontent.com/$REPO/main/scripts/shub.sh"
+HUB_URL="https://raw.githubusercontent.com/$REPO/$REF/scripts/shub.sh"
 echo "==> 共通処理 (shub.sh) を取得しています: $HUB_URL"
 tmp="$(mktemp)"
 cleanup() { rm -f "$tmp"; }
