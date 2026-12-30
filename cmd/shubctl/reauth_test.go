@@ -282,6 +282,25 @@ func TestClientConfigPathIsSmcpHub(t *testing.T) {
 
 // ---- URL の末尾スラッシュ ----
 
+// Cloudflare の Bot Fight Mode は Go 既定の User-Agent (Go-http-client/1.1) を 403 で止めるため、
+// shubctl はすべてのリクエストで自分を名乗る。
+func TestSendOnceSetsUserAgent(t *testing.T) {
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.UserAgent()
+		w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	s := &state{URL: srv.URL}
+	if _, _, _, err := s.sendE("GET", "/api/v1/meta", nil, "", nil, nil); err != nil {
+		t.Fatalf("sendE: %v", err)
+	}
+	want := "shubctl/" + Version + " (suzume-node-protocol/0.2)"
+	if gotUA != want {
+		t.Fatalf("User-Agent = %q, want %q", gotUA, want)
+	}
+}
+
 // 古い client.json に残っていた末尾 / 付きの URL でも //api/... にならないこと。
 func TestSendOnceTrimsTrailingSlash(t *testing.T) {
 	var gotPath string

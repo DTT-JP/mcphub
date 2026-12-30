@@ -236,6 +236,11 @@ func (s *state) sendOnce(method, uri string, body []byte, challenge string, clie
 	for i := 0; i+1 < len(headers); i += 2 {
 		req.Header.Set(headers[i], headers[i+1])
 	}
+	// Cloudflare の Bot Fight Mode は Go 既定の User-Agent (Go-http-client/1.1) を 403 で止めるので、
+	// 必ず shubctl の名前を名乗る (呼び出し側が User-Agent を渡したときはそちらを優先)。
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "shubctl/"+Version+" (suzume-node-protocol/0.2)")
+	}
 	if s.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.Token)
 	}
