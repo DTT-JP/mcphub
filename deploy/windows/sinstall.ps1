@@ -1,25 +1,25 @@
 # sMCPHub Agent インストーラー (Windows / 管理者 PowerShell で実行)
 #
-#   .\install.ps1                          … このフォルダの sagent.exe を Program Files に置いて常駐登録
-#   .\install.ps1 -Dir 'D:\Apps\MCPHub'    … インストール先を変える
-#   .\install.ps1 -SkipCopy                … exe のコピーを飛ばす(Inno Setup のインストーラーから呼ぶ用)
-#   .\install.ps1 -NoAcl                   … ACL 制限処理を飛ばす (token.dat の保護はファイル ACL 頼みのため非推奨)
-#   .\install.ps1 -NoTask                  … タスクスケジューラへの登録を飛ばす
-#   .\install.ps1 -NoStart                 … 起動しない
+#   .\sinstall.ps1                         … このフォルダの sagent.exe を Program Files に置いて常駐登録
+#   .\sinstall.ps1 -Dir 'D:\Apps\MCPHub'   … インストール先を変える
+#   .\sinstall.ps1 -SkipCopy               … exe のコピーを飛ばす(Inno Setup のインストーラーから呼ぶ用)
+#   .\sinstall.ps1 -NoAcl                  … ACL 制限処理を飛ばす (snp_state.json / token.dat の保護はファイル ACL 頼みのため非推奨)
+#   .\sinstall.ps1 -NoTask                 … タスクスケジューラへの登録を飛ばす
+#   .\sinstall.ps1 -NoStart                … 起動しない
 #
 # やること:
 #   1. 管理者権限の確認
 #   2. インストール先 (既定: C:\Program Files\sMCPHub) に配置し、機密ファイルのみ管理者と SYSTEM 限定 ACL にする
 #      (フォルダ・exe・スクリプトは一般ユーザーが起動できるよう Users:(RX) を許可。
-#       インストール時点でまだ無い token.dat / config.json / agent.log は、エージェントが作成時に同じ ACL を設定する)
+#       インストール時点でまだ無い snp_state.json / token.dat / config.json / agent.log は、エージェントが作成時に同じ ACL を設定する)
 #   3. タスクスケジューラに「ログオン時に最上位の特権で起動」を登録する (実ログオンユーザーを優先。
 #      ACL 制限時は管理者/SYSTEM 限定の機密ファイルを読めるアカウントに限る)
 #   4. 端末が登録済みなら起動する(未登録なら登録後に起動する)
 #
 # 配置のあと、端末を登録するにはスタートメニューの「sMCPHub Agent」を起動するか、管理者 PowerShell で次を1回だけ実行:
 #   & "<インストール先>\sagent.exe" -pair https://hub.example.com
-# 表示されたコードを、持ち主が shubctl で承認する:
-#   shubctl approve <コード>
+# 表示された pairing_id と確認コードを、持ち主が shubctl で承認する:
+#   shubctl snp approve <pairing_id> <コード>
 
 param(
     [string]$Dir = '',
@@ -67,7 +67,7 @@ function Resolve-InteractiveUser {
 
 # アカウントが管理者 (インストール実行中の昇格アカウント自身、またはローカルの
 # Administrators グループ S-1-5-32-544 のメンバー。入れ子のグループも辿る) かを返す。
-# ACL 制限時 (hardacl) は管理者/SYSTEM 限定の config.json / token.dat を
+# ACL 制限時 (hardacl) は管理者/SYSTEM 限定の config.json / snp_state.json / token.dat を
 # 読めない標準ユーザーに常駐タスクを紐づけないために使う。
 function Test-IsAdministratorUser {
     param([string]$Account)
@@ -157,11 +157,11 @@ if (-not (Test-Path $Exe)) {
 if (-not $NoAcl) {
     # ACL を「機密」と「実行に必要」に分離する:
     # - フォルダと実行ファイル/スクリプト: Admins/SYSTEM に F、Users に RX (通常ユーザーが起動・UAC 昇格可能)
-    # - 機密ファイル (token.dat / config.json / agent.log): Admins/SYSTEM の F のみ
+    # - 機密ファイル (snp_state.json / token.dat / config.json / agent.log): Admins/SYSTEM の F のみ
     $Admins = '*S-1-5-32-544'   # BUILTIN\Administrators
     $System = '*S-1-5-18'       # NT AUTHORITY\SYSTEM
     $Users  = '*S-1-5-32-545'   # BUILTIN\Users
-    $SecretNames = @('token.dat', 'config.json', 'agent.log')
+    $SecretNames = @('snp_state.json', 'token.dat', 'config.json', 'agent.log')
 
     icacls $Dir /inheritance:r /grant:r "${Admins}:(OI)(CI)F" "${System}:(OI)(CI)F" "${Users}:(OI)(CI)RX" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls でフォルダの権限設定に失敗しました: $Dir" }
@@ -181,19 +181,19 @@ if (-not $NoAcl) {
     }
     Write-Host 'アクセス権を設定しました (機密ファイルは管理者と SYSTEM のみ、実行ファイルは Users 読取可):' $Dir
 } else {
-    Write-Warning '注意: -NoAcl が指定されたため token.dat 等の ACL 制限を行っていません (DPAPI LOCAL_MACHINE は同一 PC の他ユーザーも復号可能です)。'
+    Write-Warning '注意: -NoAcl が指定されたため snp_state.json / token.dat 等の ACL 制限を行っていません (DPAPI LOCAL_MACHINE は同一 PC の他ユーザーも復号可能です)。'
 }
 
 $TaskUserLoggedOn = $true
 if (-not $NoTask) {
     # 別管理者の資格情報で UAC 昇格した場合でも、対話ログオン中の実ユーザーにタスクを紐づける。
-    # ただし ACL 制限時 (hardacl) は、管理者/SYSTEM 限定にした config.json / token.dat を
+    # ただし ACL 制限時 (hardacl) は、管理者/SYSTEM 限定にした config.json / snp_state.json / token.dat を
     # 読めない標準ユーザーに紐づけるとログオン時に読み込みで失敗する (Codex P2: PR #46)。
     # その場合はインストールに使った管理者アカウントへ紐づける。
     $User = Resolve-InteractiveUser
     if (-not $NoAcl -and -not (Test-IsAdministratorUser $User)) {
         $AdminUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-        Write-Warning ("ログオン中のユーザー '$User' は管理者ではないため、管理者と SYSTEM だけに制限された config.json / token.dat を読み取れません。")
+        Write-Warning ("ログオン中のユーザー '$User' は管理者ではないため、管理者と SYSTEM だけに制限された config.json / snp_state.json / token.dat を読み取れません。")
         Write-Warning ("タスクの登録先を、インストールに使った管理者アカウント '$AdminUser' に変更します (このアカウントでログオンすると自動起動します)。")
         $User = $AdminUser
         # Interactive ログオンのタスクはそのユーザーのログオンセッションが無いと起動できないので、
@@ -215,7 +215,7 @@ if (-not $NoTask) {
     Write-Host 'タスクスケジューラ:' $TaskName '(ログオン時に最上位の特権で起動)'
 }
 
-$Paired = Test-Path (Join-Path $Dir 'token.dat')
+$Paired = (Test-Path (Join-Path $Dir 'snp_state.json')) -or (Test-Path (Join-Path $Dir 'token.dat'))
 if (-not $NoStart -and -not $NoTask) {
     if ($Paired) {
         if ($TaskUserLoggedOn) {
@@ -234,5 +234,5 @@ if (-not $Paired) {
     Write-Host '次に、端末を登録してください(管理者 PowerShell で1回だけ):'
     Write-Host "  & `"$Exe`" -pair https://hub.example.com"
     Write-Host 'ペアリング画面に表示されたコードを持ち主が承認します:'
-    Write-Host '  shubctl approve <コード>'
+    Write-Host '  shubctl snp approve <pairing_id> <コード>'
 }

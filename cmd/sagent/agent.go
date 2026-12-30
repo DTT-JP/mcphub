@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const agentVersion = "0.3.0-Suzume.2"
+const agentVersion = "0.3.0-Suzume.3"
 
 // exitError はコマンドが 0 以外で終わったことを表す。
 type exitError struct{ code int }
@@ -209,6 +209,13 @@ func (a *Agent) isStopped() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.localStop || a.hubStop
+}
+
+// localStopActive reports whether the local pause (tray / status window) is on.
+func (a *Agent) localStopActive() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.localStop
 }
 
 // SetLocalStop はトレイの「停止/再開」。

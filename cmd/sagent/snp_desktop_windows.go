@@ -644,7 +644,7 @@ func (w *windowsDesktop) buildLegacyInputArgs(args map[string]any, screen bool, 
 	return legacy, nil
 }
 
-func (w *windowsDesktop) Input(ctx context.Context, args map[string]any, screen bool, overlayReq, overlayOK bool) (map[string]any, *snp.EngineError) {
+func (w *windowsDesktop) Input(ctx context.Context, args map[string]any, screen bool, overlayReq, overlayOK bool, overlayLabel string) (map[string]any, *snp.EngineError) {
 	actions, _, perr := parseInputActions(args["actions"])
 	if perr != nil {
 		return nil, perr
@@ -656,7 +656,10 @@ func (w *windowsDesktop) Input(ctx context.Context, args map[string]any, screen 
 		if !overlayOK || globalOverlay == nil || !globalOverlay.supported() {
 			return nil, snp.NewError("OPS709", "AI actor overlay is unavailable; refusing attributed input")
 		}
-		globalOverlay.show("AI", nil)
+		if strings.TrimSpace(overlayLabel) == "" {
+			overlayLabel = "AI"
+		}
+		globalOverlay.show(overlayLabel, nil)
 		defer globalOverlay.hide()
 	}
 	winID := sStr(args, "window_id")

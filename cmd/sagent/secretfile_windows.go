@@ -69,8 +69,10 @@ func restrictSecretFileIfExists(path string) error {
 // versions created with inherited Users read access. It is a no-op unless the
 // process is elevated (see restrictSecretFile), and errors are ignored because
 // a later installer run or elevated start retries the same restriction.
+// snp_state.json holds the node signing key and E2EE key (plain PKCS#8 base64)
+// so it must be protected like token.dat.
 func hardenStateFiles(dir string) {
-	for _, name := range []string{"token.dat", "config.json", "agent.log"} {
+	for _, name := range []string{"token.dat", "config.json", "snp_state.json", "agent.log"} {
 		_ = restrictSecretFileIfExists(filepath.Join(dir, name))
 	}
 }

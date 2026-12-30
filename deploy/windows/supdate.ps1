@@ -14,7 +14,7 @@
 #   4. 同じフォルダに作った一時ファイル経由で入れ替え (ACL はそのまま)、タスクを開始
 #   5. 起動しなければ自動で元に戻す
 #
-# 触らないもの: config.json, token.dat (端末の登録と設定はそのまま残します)
+# 触らないもの: config.json, snp_state.json, token.dat (端末の登録と設定はそのまま残します)
 
 param(
     [string]$Repo = 'DTT-JP/mcphub',
@@ -369,9 +369,9 @@ try {
     New-Item -ItemType Directory -Force $tmpDir | Out-Null
     $base = 'https://github.com/' + $Repo + '/releases/download/' + $target
     $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest -Uri ($base + '/SHA256SUMS.txt') -OutFile (Join-Path $tmpDir 'SHA256SUMS.txt') -UseBasicParsing
+    Invoke-WebRequest -Uri ($base + '/SHA256SUMS.txt') -OutFile (Join-Path $tmpDir 'SHA256SUMS.txt') -UseBasicParsing -Headers @{ 'User-Agent' = 'sagent-updater' }
     try {
-        Invoke-WebRequest -Uri ($base + '/SHA256SUMS.txt.sig') -OutFile (Join-Path $tmpDir 'SHA256SUMS.txt.sig') -UseBasicParsing
+        Invoke-WebRequest -Uri ($base + '/SHA256SUMS.txt.sig') -OutFile (Join-Path $tmpDir 'SHA256SUMS.txt.sig') -UseBasicParsing -Headers @{ 'User-Agent' = 'sagent-updater' }
     } catch {
         throw ('署名ファイル SHA256SUMS.txt.sig を取得できませんでした (署名なしのため中止します): ' + $_.Exception.Message)
     }
@@ -391,10 +391,10 @@ try {
         throw 'SHA256SUMS.txt の Ed25519 署名の検証に失敗しました (改ざん・破損の可能性)。ダウンロードしたファイルは信用できないため中止しました。'
     }
     Write-Host '[OK] SHA256SUMS.txt の Ed25519 署名を確認しました'
-    Invoke-WebRequest -Uri ($base + '/sagent.exe') -OutFile (Join-Path $tmpDir 'sagent.exe') -UseBasicParsing
+    Invoke-WebRequest -Uri ($base + '/sagent.exe') -OutFile (Join-Path $tmpDir 'sagent.exe') -UseBasicParsing -Headers @{ 'User-Agent' = 'sagent-updater' }
     $hasHubctl = Test-Path $Hubctl
     if ($hasHubctl) {
-        Invoke-WebRequest -Uri ($base + '/shubctl.exe') -OutFile (Join-Path $tmpDir 'shubctl.exe') -UseBasicParsing
+        Invoke-WebRequest -Uri ($base + '/shubctl.exe') -OutFile (Join-Path $tmpDir 'shubctl.exe') -UseBasicParsing -Headers @{ 'User-Agent' = 'sagent-updater' }
     }
 
     $files = @('sagent.exe')
@@ -413,7 +413,7 @@ try {
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Stop-AgentProcess
 
-    # バックアップ (config.json / token.dat には触れない)
+    # バックアップ (config.json / snp_state.json / token.dat には触れない)
     $backupDir = Join-Path $env:ProgramData ('sagent-backup\' + $stamp)
     New-Item -ItemType Directory -Force $backupDir | Out-Null
     Copy-Item -Path $Exe -Destination (Join-Path $backupDir 'sagent.exe') -Force
@@ -458,7 +458,7 @@ try {
         $exitCode = 1
     } else {
         # タスクを開始して、常駐しているか確かめる (端末が未登録なら常駐しないので確認しない)
-        $paired = Test-Path (Join-Path $Dir 'token.dat')
+        $paired = (Test-Path (Join-Path $Dir 'snp_state.json')) -or (Test-Path (Join-Path $Dir 'token.dat'))
         $started = $true
         if ($null -ne $task -and $paired) {
             Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -486,7 +486,7 @@ try {
             Write-Host ('[OK] 更新が完了しました: ' + $current + ' -> ' + $targetVersion)
             Write-Host ('  エージェントの版: ' + $newVer)
             Write-Host ('  前のバイナリ: ' + $backupDir)
-            Write-Host '  config.json と token.dat (端末の登録と設定) はそのまま残しています。'
+            Write-Host '  config.json・snp_state.json・token.dat (端末の登録と設定) はそのまま残しています。'
         }
     }
     Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue

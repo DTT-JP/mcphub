@@ -37,7 +37,7 @@ type snpDesktop interface {
 	Screenshot(ctx context.Context, req shotReq) (*shotOut, *snp.EngineError)
 	Elements(args map[string]any) (map[string]any, *snp.EngineError)
 	Window(args map[string]any) (map[string]any, *snp.EngineError)
-	Input(ctx context.Context, args map[string]any, screen bool, overlayReq, overlayOK bool) (map[string]any, *snp.EngineError)
+	Input(ctx context.Context, args map[string]any, screen bool, overlayReq, overlayOK bool, overlayLabel string) (map[string]any, *snp.EngineError)
 	ClipboardGet() (map[string]any, *snp.EngineError)
 	ClipboardSet(args map[string]any) (map[string]any, *snp.EngineError)
 	SecureDesktop() bool

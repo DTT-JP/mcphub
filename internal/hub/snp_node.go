@@ -95,7 +95,11 @@ func (h *Hub) snpHeartbeat(c *snpCtx) {
 	manifestRequired := storedManifestHash == "" || (in.ManifestHash != "" && in.ManifestHash != storedManifestHash)
 	serverStopped := h.stopped(n.ID)
 	c.json(200, map[string]any{
-		"stopped":           serverStopped || in.Stopped,
+		"stopped": serverStopped || in.Stopped,
+		// hub_stopped is the Hub-side stop decision only (stops table). The
+		// stopped echo above includes the node's own reported flag, which
+		// must not latch a local pause into the node's hub-stop state.
+		"hub_stopped":       serverStopped,
 		"manifest_required": manifestRequired,
 		"server_time":       c.now.UTC().Format(time.RFC3339),
 		"e2ee_recheck":      false,

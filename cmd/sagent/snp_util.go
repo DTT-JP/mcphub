@@ -5,17 +5,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
-	"time"
 )
-
-func newNoRedirectClient() *http.Client {
-	return &http.Client{
-		Timeout: 25 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
 
 func newGetRequest(ctx context.Context, url string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)

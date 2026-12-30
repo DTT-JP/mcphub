@@ -54,7 +54,7 @@ func (c *client) do(ctx context.Context, method, path string, body io.Reader, le
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	req.Header.Set("User-Agent", "mcphub-agent/"+agentVersion)
+	req.Header.Set("User-Agent", "sagent/"+agentVersion)
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}

@@ -1,16 +1,15 @@
 # sMCPHub Agent アンインストーラー (管理者 PowerShell で実行)
 #
-#   .\uninstall.ps1                          … プロセス停止・タスク削除・exe 削除(トークンと設定は残す)
-#   .\uninstall.ps1 -Dir 'D:\Apps\MCPHub'    … インストール先を指定する(既定: Program Files\sMCPHub)
-#   .\uninstall.ps1 -PurgeToken              … トークン(token.dat)と config.json も消す
-#   .\uninstall.ps1 -RemoveAll               … フォルダごと消す
-#   .\uninstall.ps1 -SkipExeRemoval          … Inno Setup のアンインストーラーから呼ぶ用(exe 削除を任せる)
+#   .\suninstall.ps1                         … プロセス停止・タスク削除・exe 削除(登録情報と設定は残す)
+#   .\suninstall.ps1 -Dir 'D:\Apps\MCPHub'   … インストール先を指定する(既定: Program Files\sMCPHub)
+#   .\suninstall.ps1 -PurgeToken             … 端末の登録情報 (snp_state.json / token.dat) と config.json も消す
+#   .\suninstall.ps1 -RemoveAll              … フォルダごと消す
+#   .\suninstall.ps1 -SkipExeRemoval         … Inno Setup のアンインストーラーから呼ぶ用(exe 削除を任せる)
 #
-# 注意: トークンを消しても Hub 側の端末(主体)は残ります。
+# 注意: 登録情報を消しても Hub 側の端末 (SNP ノード) は残ります。
 # 不要になったら Hub の持ち主が次のように失効させてください:
-#   shubctl GET /api/admin/principals
-#   shubctl POST /api/admin/stops '{"scope":"device","target":"<PCのID>"}'
-#   (端末のトークンは DELETE /api/admin/tokens/{id} でも失効できます)
+#   shubctl snp nodes
+#   shubctl snp revoke <node_id>
 
 param(
     [string]$Dir = '',
@@ -71,6 +70,7 @@ Stop-AgentProcess
 Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
 
 if ($PurgeToken -or $RemoveAll) {
+    Remove-Item (Join-Path $Dir 'snp_state.json') -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $Dir 'token.dat') -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $Dir 'config.json') -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $Dir 'agent.log') -Force -ErrorAction SilentlyContinue
@@ -90,5 +90,5 @@ if ($RemoveAll) {
 
 Write-Host 'sMCPHub Agent をアンインストールしました。'
 if (-not ($PurgeToken -or $RemoveAll)) {
-    Write-Host '端末トークンと設定は残しています(消す場合は -PurgeToken を付けて再実行)。'
+    Write-Host '端末の登録情報 (snp_state.json / token.dat) と設定は残しています(消す場合は -PurgeToken を付けて再実行)。'
 }

@@ -95,7 +95,12 @@ func main() {
 		os.Exit(handleElevatedAction(*dir, *elevatedAction))
 	}
 	if *checkUpdate || *doUpdate {
-		opts := selfupdate.Options{ExpectedPubKey: strings.TrimSpace(*pubKey)}
+		// CLI と GUI/常駐で署名検証ポリシーを揃える (未指定なら DefaultPubKey)。
+		effectivePub := strings.TrimSpace(*pubKey)
+		if effectivePub == "" {
+			effectivePub = selfupdate.DefaultPubKey
+		}
+		opts := selfupdate.Options{ExpectedPubKey: effectivePub}
 		res, m, err := selfupdate.CheckAuto(*manifestURL, "sagent", agentVersion, opts)
 		if err != nil {
 			cliPrint("更新確認に失敗しました: "+err.Error(), *consoleMode)
@@ -110,29 +115,33 @@ func main() {
 			cliPrint(msg+"\n更新があります。`sagent.exe -update` で適用できます。", *consoleMode)
 			return
 		}
-		if err := selfupdate.ApplyManifest(m, agentVersion, strings.TrimSpace(*pubKey), opts); err != nil {
+		if err := selfupdate.ApplyManifest(m, agentVersion, effectivePub, opts); err != nil {
 			cliPrint("更新の適用に失敗しました: "+err.Error(), *consoleMode)
 			os.Exit(1)
 		}
 		cliPrint(fmt.Sprintf("%s へ更新しました。エージェントを再起動してください。", res.LatestVersion), *consoleMode)
 		return
 	}
-	// 非昇格かつ ACL でフォルダ・設定ファイルを読めない場合は自動で UAC 昇格再起動する (#10)
-	if !*consoleMode && !*elevatedLaunch && !isProcessElevated() && !canReadDirOrConfig(*dir) {
-		extra := []string{"-elevated-launch"}
-		if *pair != "" {
-			extra = append(extra, "-pair", `"`+strings.ReplaceAll(*pair, `"`, `\"`)+`"`)
+	// 非昇格かつ ACL でフォルダ・設定ファイルを読めない／書けない場合は自動で UAC 昇格再起動する (#10)
+	// (-pair / -unpair は config.json / snp_state.json を書くため書込可否も調べる)
+	if !*consoleMode && !*elevatedLaunch && !isProcessElevated() {
+		needWrite := *pair != "" || *unpair
+		if !canReadDirOrConfig(*dir) || (needWrite && !canWriteDir(*dir)) {
+			extra := []string{"-elevated-launch"}
+			if *pair != "" {
+				extra = append(extra, "-pair", quoteWinArg(*pair))
+			}
+			if *name != "" {
+				extra = append(extra, "-name", quoteWinArg(*name))
+			}
+			if *unpair {
+				extra = append(extra, "-unpair")
+			}
+			if err := relaunchElevated(*dir, extra...); err != nil {
+				showErrorDialog("sMCPHub Agent", "管理者権限での起動がキャンセルされました。必要な場合は再度起動してください。")
+			}
+			return
 		}
-		if *name != "" {
-			extra = append(extra, "-name", `"`+strings.ReplaceAll(*name, `"`, `\"`)+`"`)
-		}
-		if *unpair {
-			extra = append(extra, "-unpair")
-		}
-		if err := relaunchElevated(*dir, extra...); err != nil {
-			showErrorDialog("sMCPHub Agent", "管理者権限での起動がキャンセルされました。必要な場合は再度起動してください。")
-		}
-		return
 	}
 	hardenStateFiles(*dir)
 	cfgPath := filepath.Join(*dir, "config.json")
@@ -140,14 +149,20 @@ func main() {
 	if *unpair {
 		_ = store.remove()
 		_ = os.Remove(snpStatePath(*dir))
-		cliPrint("端末の登録情報 (SNP state) を消しました", *consoleMode)
+		_ = os.Remove(cfgPath)
+		stopRunningAgent()
+		cliPrint("端末の登録情報 (SNP state) と設定 (config.json) を消しました", *consoleMode)
 		return
 	}
 	if *pair != "" {
 		base, err := validHubURL(*pair)
 		if err != nil {
-			showErrorDialog("sMCPHub Agent", err.Error())
-			log.Fatal(err)
+			if *consoleMode {
+				cliPrint(err.Error(), true)
+			} else {
+				showErrorDialog("sMCPHub Agent", err.Error())
+			}
+			os.Exit(1)
 		}
 		n := *name
 		if n == "" {
@@ -158,6 +173,13 @@ func main() {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		if !*consoleMode {
+			// 画面付き (-H=windowsgui) はネイティブの SNP ペアリング画面を開く。
+			if ok, code := runPairGUI(ctx, base, n, cfgPath, *dir); ok {
+				stop()
+				os.Exit(code)
+			}
+		}
 		pairSNPDevice(ctx, base, n, cfgPath, *dir)
 		return
 	}
@@ -178,8 +200,12 @@ func main() {
 	}
 	st, err := loadSNPState(*dir)
 	if err != nil {
-		lg.Println("SNP の登録情報がありません。端末の再登録が必要です。")
-		cliPrint("端末が未登録です。管理者権限で `sagent.exe -pair <URL>` を実行して SNP v0.2 で登録してください。", *consoleMode)
+		lg.Println("SNP の登録情報がありません。端末の再登録が必要です。", err)
+		if !*consoleMode && runInitialPairPrompt(*dir, cfg.URL, cfg.Name,
+			"SNP の登録情報 (snp_state.json) が見つかりません。旧版 (token.dat) で登録済みの場合も、SNP で使い続けるには端末の再登録が必要です。Hub URL と端末名を確認して「登録画面を開く」を押してください。") {
+			return
+		}
+		cliPrint("端末が未登録です。旧版で登録済みの場合も再登録が必要です。管理者権限で `sagent.exe -pair <URL>` を実行して SNP v0.2 で登録してください。", *consoleMode)
 		time.Sleep(3 * time.Second)
 		os.Exit(2)
 	}
@@ -187,9 +213,12 @@ func main() {
 		ensureAutostartTask(*dir)
 	}
 	agent := newAgent(nil, newBackend(lg), lg)
-	sess, err := newSNPSession(agent, st, lg)
+	sess, err := newSNPSession(agent, st, lg, *dir)
 	if err != nil {
 		lg.Println("SNP 初期化失敗:", err)
+		if !*consoleMode {
+			showErrorDialog("sMCPHub Agent", "SNP の初期化に失敗しました。端末の再登録が必要な場合があります:\n"+err.Error())
+		}
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -200,14 +229,27 @@ func main() {
 		pcName, _ = os.Hostname()
 	}
 	shutdownTray := startTray(agent, trayInfo{Dir: *dir, HubURL: cfg.URL, PCName: pcName}, quit)
-	startPeriodicUpdateCheck(ctx)
+	startPeriodicUpdateCheck(ctx, *dir)
 	lg.Println("started", agentVersion)
+	revoked := false
 	if err := agent.RunSNP(ctx, sess); err != nil && ctx.Err() == nil {
 		lg.Println("stopped:", err)
+		var apiErr *snpAPIError
+		if errors.As(err, &apiErr) && apiErr.Obj.Code == "AUT201" {
+			revoked = true
+			if !*consoleMode {
+				showBalloon("sMCPHub Agent", "この端末は Hub 側で失効しました。再登録が必要です。")
+			}
+		}
 	}
 	if shutdownTray != nil {
 		shutdownTray()
 		time.Sleep(150 * time.Millisecond) // トレイアイコンを片付けてから終わる
+	}
+	if revoked && !*consoleMode {
+		// 失効後は設定ダイアログから再登録へ誘導する。
+		runInitialPairPrompt(*dir, cfg.URL, cfg.Name,
+			"この端末は Hub 側で失効しました (AUT201)。端末の再登録が必要です。Hub URL と端末名を確認して「登録画面を開く」を押してください。")
 	}
 	lg.Println("exit")
 }
@@ -236,22 +278,28 @@ func newFileLogger(dir string) *log.Logger {
 	return log.New(f, "", log.LstdFlags)
 }
 
-// pairSNPDevice performs Suzume Node Protocol v0.2 pairing: discovery +
-// signed_bundle verification (fail closed), POST /pair (TOFU server_key),
-// Crockford confirmation code, reveal, and wait for owner approval.
+// pairSNPDevice performs Suzume Node Protocol v0.2 pairing in console mode:
+// discovery + signed_bundle verification (fail closed), POST /pair (TOFU
+// server_key), Crockford confirmation code, reveal, and wait for owner
+// approval. Errors are printed with cliPrint and exit non-zero (no silent
+// log.Fatalf in the GUI binary).
 func pairSNPDevice(ctx context.Context, base, name, cfgPath, dir string) {
-	if _, _, err := snpDiscover(ctx, base, nil); err != nil {
-		log.Fatalf("Hub の signed_bundle を検証できません (fail closed): %v", err)
+	fail := func(msg string) {
+		cliPrint(msg, true)
+		os.Exit(1)
 	}
-	st, err := snpPair(ctx, base, name, dir, func(msg string) { fmt.Println(msg) }, nil)
+	if _, _, err := snpDiscover(ctx, base, nil); err != nil {
+		fail(fmt.Sprintf("Hub の signed_bundle を検証できません (fail closed): %v", err))
+	}
+	st, err := snpPair(ctx, base, name, dir, func(msg string) { cliPrint(msg, true) }, nil)
 	if err != nil {
-		log.Fatalf("SNP 登録に失敗: %v", err)
+		fail(fmt.Sprintf("SNP 登録に失敗: %v", err))
 	}
 	if err := saveConfig(cfgPath, config{URL: base, Name: name}); err != nil {
-		log.Fatal("config.json を書けません")
+		fail("config.json を書けません: " + err.Error())
 	}
 	if err := saveSNPState(dir, st); err != nil {
-		log.Fatal(err)
+		fail("snp_state.json を書けません: " + err.Error())
 	}
-	fmt.Println("登録しました (node_id=" + st.NodeID + ")。sagent.exe を起動してください。")
+	cliPrint("登録しました (node_id="+st.NodeID+")。sagent.exe を起動してください。", true)
 }

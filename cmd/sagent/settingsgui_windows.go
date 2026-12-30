@@ -117,9 +117,12 @@ func launchPairWithURL(dir, hubURL, pcName string) error {
 	return shellExecute("open", exe, full, dir, swShowNormal)
 }
 
-func showSettingsModal(dir, curURL, curName string) (submitted bool, hubURL, pcName string) {
+func showSettingsModal(dir, curURL, curName, hint string) (submitted bool, hubURL, pcName string) {
 	if curName == "" {
 		curName, _ = os.Hostname()
+	}
+	if strings.TrimSpace(hint) == "" {
+		hint = "「登録画面を開く」を押すとペアリングコードを発行し、完了後に常駐を再起動します。"
 	}
 	s := &settingsDlg
 	*s = settingsDialog{dir: dir, hubURL: curURL, pcName: curName}
@@ -128,7 +131,7 @@ func showSettingsModal(dir, curURL, curName string) (submitted bool, hubURL, pcN
 	defer runtime.UnlockOSThread()
 
 	hinst, _, _ := pGetModuleHandleW.Call(0)
-	className := utf16Ptr("McphubAgentSettingsWnd")
+	className := utf16Ptr("SmcphubAgentSettingsWnd")
 	arrow, _, _ := pLoadCursorW.Call(0, idcArrow)
 	s.brushBg, _, _ = pCreateSolidBrush.Call(uintptr(rgbColor(0xFA, 0xFA, 0xFA)))
 	wc := wndClassExW{
@@ -145,7 +148,7 @@ func showSettingsModal(dir, curURL, curName string) (submitted bool, hubURL, pcN
 		return false, "", ""
 	}
 
-	const w96, h96 = 460, 260
+	const w96, h96 = 460, 282
 	style := uint32(wsOverlapped | wsCaption | wsSysMenu)
 	hwnd, _, _ := pCreateWindowExW.Call(wsExDlgModal,
 		uintptr(unsafe.Pointer(className)),
@@ -174,11 +177,11 @@ func showSettingsModal(dir, curURL, curName string) (submitted bool, hubURL, pcN
 	createControl(hwnd, "STATIC", "端末名 (PC 名)", child|ssLeft|ssNoPrefix, x(20), x(104), x(404), x(18), idSetNameLbl, s.fontSmall)
 	s.editName = createControl(hwnd, "EDIT", curName, editStyle, x(20), x(124), x(404), x(26), idSetNameEdit, s.fontUI)
 
-	createControl(hwnd, "STATIC", "「登録画面を開く」を押すとペアリングコードを発行し、完了後に常駐を再起動します。",
-		child|ssLeft|ssNoPrefix, x(20), x(158), x(404), x(20), idSetHint, s.fontSmall)
+	createControl(hwnd, "STATIC", hint,
+		child|ssLeft|ssNoPrefix, x(20), x(156), x(420), x(44), idSetHint, s.fontSmall)
 
-	createControl(hwnd, "BUTTON", "登録画面を開く", btn|bsDefPushButton, x(216), x(188), x(120), x(30), idSetBtnOK, s.fontUI)
-	createControl(hwnd, "BUTTON", "キャンセル", btn, x(344), x(188), x(80), x(30), idSetBtnClose, s.fontUI)
+	createControl(hwnd, "BUTTON", "登録画面を開く", btn|bsDefPushButton, x(216), x(208), x(120), x(30), idSetBtnOK, s.fontUI)
+	createControl(hwnd, "BUTTON", "キャンセル", btn, x(344), x(208), x(80), x(30), idSetBtnClose, s.fontUI)
 
 	pShowWindow.Call(hwnd, swShow)
 	pSetForegroundWindow.Call(hwnd)
@@ -198,7 +201,7 @@ func showSettingsModal(dir, curURL, curName string) (submitted bool, hubURL, pcN
 // openSettingsDialog は状態画面・トレイから設定変更／再登録ダイアログを開く。
 func openSettingsDialog(_ uintptr, dir, curURL, curName string) {
 	go func() {
-		ok, url, name := showSettingsModal(dir, curURL, curName)
+		ok, url, name := showSettingsModal(dir, curURL, curName, "")
 		if !ok {
 			return
 		}
@@ -208,9 +211,15 @@ func openSettingsDialog(_ uintptr, dir, curURL, curName string) {
 	}()
 }
 
-// runInitialPairPrompt は未登録起動時に同期で設定ダイアログを出し、登録処理を開始できたら true を返す。
-func runInitialPairPrompt(dir, curURL, curName string) bool {
-	ok, url, name := showSettingsModal(dir, curURL, curName)
+// runInitialPairPrompt は未登録起動時 (または失効・再登録時) に同期で設定ダイアログを出し、
+// 登録処理を開始できたら true を返す。notes を渡すとダイアログの案内文を差し替える
+// (旧版からの移行・ノード失効の説明など)。
+func runInitialPairPrompt(dir, curURL, curName string, notes ...string) bool {
+	hint := ""
+	if len(notes) > 0 {
+		hint = notes[0]
+	}
+	ok, url, name := showSettingsModal(dir, curURL, curName, hint)
 	if !ok {
 		return false
 	}

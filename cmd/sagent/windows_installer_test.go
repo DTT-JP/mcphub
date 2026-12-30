@@ -132,3 +132,42 @@ func TestSelfUpdateRestartDoesNotUseTimeoutCommand(t *testing.T) {
 		"sagent-restart-",
 	)
 }
+
+// P1-4 / P1-5 / P2-10 / P2-11 / P2-14: the Suzume installer protects
+// snp_state.json like token.dat, checks SNP state for the paired flag,
+// validates loopback Hub URLs strictly, and sends an explicit User-Agent.
+func TestSuzumeInstallerProtectsSNPState(t *testing.T) {
+	iss := readRepoFile(t, "deploy/windows/sagent.iss")
+	mustContain(t, "sagent.iss", iss,
+		"0.3.0-Suzume.3",
+		"snp_state.json",
+		"token.dat",
+		"[::1]",
+		"http://",
+	)
+	mustNotContain(t, "sagent.iss", iss, "0.3.0-Suzume.2")
+
+	sin := readRepoFile(t, "deploy/windows/sinstall.ps1")
+	mustContain(t, "sinstall.ps1", sin,
+		"$SecretNames = @('snp_state.json', 'token.dat', 'config.json', 'agent.log')",
+		"shubctl snp approve <pairing_id>",
+		"snp_state.json",
+	)
+	mustNotContain(t, "sinstall.ps1", sin, "shubctl approve <コード>", `.\install.ps1`)
+
+	sun := readRepoFile(t, "deploy/windows/suninstall.ps1")
+	mustContain(t, "suninstall.ps1", sun, "snp_state.json", "shubctl snp nodes", "shubctl snp revoke <node_id>")
+	mustNotContain(t, "suninstall.ps1", sun, `"scope":"device"`, "GET /api/admin/principals", `.\uninstall.ps1`)
+
+	spair := readRepoFile(t, "deploy/windows/spair.ps1")
+	mustContain(t, "spair.ps1", spair, "snp_state.json", "shubctl snp approve <pairing_id>", `.\spair.ps1`)
+	mustNotContain(t, "spair.ps1", spair, "shubctl approve <コード>", `.\pair.ps1`)
+
+	upd := readRepoFile(t, "deploy/windows/supdate.ps1")
+	mustContain(t, "supdate.ps1", upd, "snp_state.json", "'User-Agent' = 'sagent-updater'")
+	for _, line := range strings.Split(upd, "\n") {
+		if strings.Contains(line, "Invoke-WebRequest") && !strings.Contains(line, "'User-Agent' = 'sagent-updater'") {
+			t.Errorf("supdate.ps1 Invoke-WebRequest without User-Agent: %s", strings.TrimSpace(line))
+		}
+	}
+}

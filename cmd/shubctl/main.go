@@ -597,6 +597,8 @@ func execArgs(a []string) error {
 		return cliDevice(load(), r.args)
 	case "clients":
 		return cliClients(load())
+	case "snp":
+		return cliSNP(load(), r.args)
 	case "client":
 		return cliClient(load(), r.args)
 	case "ai":
@@ -706,7 +708,7 @@ func parseRoute(a []string) (route, error) {
 		"grants", "grant", "approvals", "allow", "deny", "audit", "stops", "stop", "resume",
 		"badges", "activity", "board", "screen", "clipboard", "mail", "guides", "guide", "update",
 		"service", "logs", "log", "files", "settings", "setting", "jobs", "job",
-		"ai-tasks", "ai-task", "sessions", "session", "oauth":
+		"ai-tasks", "ai-task", "sessions", "session", "oauth", "snp":
 		return route{cmd: head, args: a[1:]}, nil
 	}
 	return route{}, fmt.Errorf("不明なコマンドです: %s\n`hubctl help` で使い方を確認できます。", head)

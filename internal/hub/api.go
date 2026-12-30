@@ -361,6 +361,7 @@ func (h *Hub) Handler() http.Handler {
 		"POST /api/admin/snp/pairings/{id}/deny":                 {"admin", h.adminSNPDeny},
 		"GET /api/admin/snp/nodes":                               {"admin", h.adminSNPNodes},
 		"DELETE /api/admin/snp/nodes/{id}":                       {"admin", h.adminSNPRevoke},
+		"POST /api/admin/snp/nodes/{id}/revoke":                  {"admin", h.adminSNPRevoke},
 		"GET /api/admin/snp/nodes/{id}/manifest":                 {"admin", h.adminSNPManifest},
 		"PUT /api/admin/snp/nodes/{id}/manifest/operations/{op}": {"admin", h.adminSNPManifestOp},
 		"PUT /api/admin/snp/nodes/{id}/manifest/docs/{doc}":      {"admin", h.adminSNPManifestDoc},

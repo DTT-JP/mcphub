@@ -384,13 +384,13 @@ func TestStatusAndPairTexts(t *testing.T) {
 	if got := statusToggleLabel(false); got != "一時停止する" {
 		t.Errorf("toggle(false) = %q", got)
 	}
-	if got := approveCommand("ABCD2345"); got != "hubctl approve ABCD2345" {
+	if got := approveCommand("p_abc123", "ABCD-2345"); got != "shubctl snp approve p_abc123 ABCD-2345" {
 		t.Errorf("approveCommand = %q", got)
 	}
-	if got := trayStateTip("稼働中（オンライン）"); got != "MCP Hub Agent — 稼働中（オンライン）" {
+	if got := trayStateTip("稼働中（オンライン）"); got != "sMCPHub Agent — 稼働中（オンライン）" {
 		t.Errorf("trayStateTip = %q", got)
 	}
-	if got := trayStateTip(""); got != "MCP Hub Agent" {
+	if got := trayStateTip(""); got != "sMCPHub Agent" {
 		t.Errorf("trayStateTip empty = %q", got)
 	}
 	if !strings.Contains(pairStatusWaiting(), "承認を待っています") {
@@ -420,7 +420,7 @@ func TestStatusAndPairTexts(t *testing.T) {
 	if hub != "Hub の URL:  https://hub.example.com" || pc != "PC の名前:   VR-PC" || ver != "バージョン:  "+agentVersion {
 		t.Errorf("statusInfoLines = %q / %q / %q", hub, pc, ver)
 	}
-	if agentVersion != "0.3.0-Suzume.2" {
-		t.Errorf("agentVersion = %q, want 0.3.0-Suzume.2", agentVersion)
+	if agentVersion != "0.3.0-Suzume.3" {
+		t.Errorf("agentVersion = %q, want 0.3.0-Suzume.3", agentVersion)
 	}
 }

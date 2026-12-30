@@ -201,12 +201,19 @@ func (o *actorOverlayWin) apply(c overlayCmd) {
 
 func (o *actorOverlayWin) show(label string, rect *ovRect) {
 	o.init()
-	o.cmdCh <- overlayCmd{show: true, label: label, rect: rect}
+	// Never block the job goroutine if the UI loop is busy/stalled.
+	select {
+	case o.cmdCh <- overlayCmd{show: true, label: label, rect: rect}:
+	default:
+	}
 }
 
 func (o *actorOverlayWin) hide() {
 	o.init()
-	o.cmdCh <- overlayCmd{show: false}
+	select {
+	case o.cmdCh <- overlayCmd{show: false}:
+	default:
+	}
 }
 
 func newOverlayImpl() overlayImpl { return &ovWin }

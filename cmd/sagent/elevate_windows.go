@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	autostartTaskName = "sMCPHub-Agent"
-	mbIconWarning     = 0x00000030
+	autostartTaskName       = "sMCPHub-Agent"
+	singleInstanceMutexName = `Local\sMCPHub-Agent_SingleInstance`
+	mbIconWarning           = 0x00000030
 )
 
 var (
@@ -51,7 +52,7 @@ func canReadDirOrConfig(dir string) bool {
 	}
 	f.Close()
 
-	for _, name := range []string{"config.json", "token.dat"} {
+	for _, name := range []string{"config.json", "snp_state.json", "token.dat"} {
 		p := filepath.Join(dir, name)
 		fi, err := os.Open(p)
 		if err != nil {
@@ -65,13 +66,22 @@ func canReadDirOrConfig(dir string) bool {
 	return true
 }
 
-func quoteWinArg(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return `""`
+// canWriteDir はフォルダに一時ファイルを作れるか (書き込めるか) を調べる。
+// インストール直後はフォルダが Users:(RX) だけで書けないため、-pair や
+// -unpair が config.json / snp_state.json を書く前に昇格が必要かを判定する。
+func canWriteDir(dir string) bool {
+	f, err := os.CreateTemp(dir, ".sagent-probe-*")
+	if err != nil {
+		if isAccessDenied(err) {
+			return false
+		}
+		// フォルダが無い等の別理由は昇格しても直らないので、ここでは通す。
+		return true
 	}
-	s = strings.ReplaceAll(s, `"`, `\"`)
-	return `"` + s + `"`
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
 }
 
 func relaunchElevated(dir string, extraArgs ...string) error {
@@ -221,7 +231,7 @@ func ensureAutostartTask(dir string) {
 
 // acquireSingleInstance は多重起動を防ぎ、既に起動中なら状態ウィンドウを前面へ出す。
 func acquireSingleInstance() bool {
-	name, err := windows.UTF16PtrFromString(`Local\sMCPHub-Agent_SingleInstance`)
+	name, err := windows.UTF16PtrFromString(singleInstanceMutexName)
 	if err != nil {
 		return true
 	}
@@ -230,7 +240,13 @@ func acquireSingleInstance() bool {
 		if h != 0 {
 			_ = windows.CloseHandle(h)
 		}
-		if hwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr("McphubAgentStatusWnd"))), 0); hwnd != 0 {
+		// 状態ウィンドウはまだ開いていないことが多いので、トレイに
+		// 「状態を開く」メッセージを送る。トレイが居なければ状態ウィンドウを直接前面化。
+		if trayHwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr("SmcphubAgentTrayWnd"))), 0); trayHwnd != 0 {
+			pPostMessageW.Call(trayHwnd, wmTrayOpenStatus, 0, 0)
+			return false
+		}
+		if hwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr("SmcphubAgentStatusWnd"))), 0); hwnd != 0 {
 			pShowWindow.Call(hwnd, swShow)
 			pShowWindow.Call(hwnd, swRestore)
 			pSetForegroundWindow.Call(hwnd)
@@ -242,4 +258,40 @@ func acquireSingleInstance() bool {
 	}
 	singleInstanceMutex = h
 	return true
+}
+
+// closeRunningInstanceAndWait asks the running tray instance to exit (WM_CLOSE)
+// and waits until the single-instance mutex is released or timeout elapses.
+func closeRunningInstanceAndWait(timeout time.Duration) {
+	if hwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr("SmcphubAgentTrayWnd"))), 0); hwnd != 0 {
+		pPostMessageW.Call(hwnd, wmClose, 0, 0)
+	}
+	if hwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr("SmcphubAgentStatusWnd"))), 0); hwnd != 0 {
+		pPostMessageW.Call(hwnd, wmClose, 0, 0)
+	}
+	name, err := windows.UTF16PtrFromString(singleInstanceMutexName)
+	if err != nil {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		h, oerr := windows.OpenMutex(windows.SYNCHRONIZE, false, name)
+		if oerr != nil {
+			return // mutex gone: previous instance exited
+		}
+		_ = windows.CloseHandle(h)
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// stopRunningAgent stops the scheduled task and asks the tray instance to quit
+// (used by -unpair so the daemon does not keep using the deleted state).
+func stopRunningAgent() {
+	_ = hiddenCmd("schtasks", "/End", "/TN", autostartTaskName).Run()
+	if hwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr("SmcphubAgentTrayWnd"))), 0); hwnd != 0 {
+		pPostMessageW.Call(hwnd, wmClose, 0, 0)
+	} else if hwnd, _, _ := pFindWindowW.Call(uintptr(unsafe.Pointer(utf16Ptr("SmcphubAgentStatusWnd"))), 0); hwnd != 0 {
+		pPostMessageW.Call(hwnd, wmClose, 0, 0)
+	}
+	time.Sleep(300 * time.Millisecond)
 }

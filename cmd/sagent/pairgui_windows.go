@@ -14,8 +14,12 @@ import (
 )
 
 // -pair のネイティブ Win32 画面 (コンソール無し / -H=windowsgui)。
-// 8 文字のコードを大きく表示し、承認を待つ。承認されたら config.json と token.dat を
-// 保存し、常駐 (スケジュールタスクまたは mcphub-agent.exe) を自動で開始する。
+// Suzume Node Protocol v0.2 で端末を登録する:
+//  1. discovery と signed_bundle を fail-closed で検証
+//  2. POST /node/v0/pair → 確認コード (Crockford XXXX-XXXX) と pairing_id を大きく表示
+//  3. 持ち主が `shubctl snp approve <pairing_id> <code>` で承認 (10分以内)
+//  4. 承認後に config.json と snp_state.json を保存し、node_id を表示して
+//     常駐 (スケジュールタスク sMCPHub-Agent または sagent.exe) を自動で開始する。
 
 const (
 	idPairHead    = 300
@@ -26,6 +30,8 @@ const (
 	idPairStatus  = 305
 	idPairNote    = 306
 	idPairCmdHint = 307
+	idPairIDLbl   = 308
+	idPairNodeLbl = 309
 	idBtnCopyCode = 310
 	idBtnCopyCmd  = 311
 	idBtnCancel   = 312
@@ -33,6 +39,7 @@ const (
 	wmPairApproved = wmApp + 10
 	wmPairExpired  = wmApp + 11
 	wmPairFailed   = wmApp + 12
+	wmPairReady    = wmApp + 13
 
 	pairTimerNote  = 2
 	pairTimerClose = 3
@@ -43,21 +50,22 @@ type pairWindow struct {
 	dir      string
 	hubURL   string
 	pcName   string
-	code     string
 	cfgPath  string
-	store    tokenStore
 	cancel   context.CancelFunc
 	exitCode int
 	approved bool
 
-	lblUrl, lblName, lblCode, lblStatus, lblNote, lblCmdHint uintptr
-	btnCopy, btnCopyCmd, btnCancel                           uintptr
+	lblUrl, lblName, lblCode, lblStatus, lblNote, lblCmdHint, lblPairing, lblNode uintptr
+	btnCopy, btnCopyCmd, btnCancel                                                uintptr
 
 	fontUI, fontBold, fontCode, fontNote uintptr
 	bgBrush, whiteBrush                  uintptr
 
-	mu      sync.Mutex
-	failMsg string
+	mu        sync.Mutex
+	code      string
+	pairingID string
+	nodeID    string
+	failMsg   string
 }
 
 var (
@@ -77,6 +85,30 @@ func (s *pairWindow) getFail() string {
 	return s.failMsg
 }
 
+func (s *pairWindow) setPairing(code, pairingID string) {
+	s.mu.Lock()
+	s.code, s.pairingID = code, pairingID
+	s.mu.Unlock()
+}
+
+func (s *pairWindow) pairingInfo() (code, pairingID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.code, s.pairingID
+}
+
+func (s *pairWindow) setNodeID(id string) {
+	s.mu.Lock()
+	s.nodeID = id
+	s.mu.Unlock()
+}
+
+func (s *pairWindow) getNodeID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nodeID
+}
+
 func (s *pairWindow) showNote(text string) {
 	setControlText(s.lblNote, text)
 	pKillTimer.Call(s.hwnd, pairTimerNote)
@@ -92,13 +124,19 @@ func pairWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 		}
 		switch int(wparam & 0xffff) {
 		case idBtnCopyCode:
-			if err := clipboardSetText(s.code); err == nil {
+			code, _ := s.pairingInfo()
+			if code == "" {
+				s.showNote("確認コードはまだ取得できていません")
+				return 0
+			}
+			if err := clipboardSetText(code); err == nil {
 				s.showNote("コードをコピーしました ✓")
 			} else {
 				s.showNote("コピーできませんでした: " + asJobError(err).Message)
 			}
 		case idBtnCopyCmd:
-			if err := clipboardSetText(approveCommand(s.code)); err == nil {
+			code, id := s.pairingInfo()
+			if err := clipboardSetText(approveCommand(id, code)); err == nil {
 				s.showNote("承認コマンドをコピーしました ✓")
 			} else {
 				s.showNote("コピーできませんでした: " + asJobError(err).Message)
@@ -132,14 +170,30 @@ func pairWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 			return s.whiteBrush
 		}
 		pSetBkMode.Call(hdc, transparent)
-		if lparam == s.lblNote || lparam == s.lblCmdHint {
+		if lparam == s.lblNote || lparam == s.lblCmdHint || lparam == s.lblPairing || lparam == s.lblNode {
 			pSetTextColor.Call(hdc, uintptr(getSysColor(colorGrayText)))
 		}
 		return s.bgBrush
+	case wmPairReady:
+		code, id := s.pairingInfo()
+		setControlText(s.lblCode, code)
+		setControlText(s.lblPairing, "pairing_id: "+id)
+		setControlText(s.lblCmdHint, "承認コマンド: "+approveCommand(id, code))
+		enableControl(s.btnCopy, true)
+		enableControl(s.btnCopyCmd, true)
+		return 0
 	case wmPairApproved:
 		s.approved = true
 		s.exitCode = 0
-		setControlText(s.lblStatus, pairStatusApproved())
+		nodeID := s.getNodeID()
+		status := pairStatusApproved()
+		if nodeID != "" {
+			status += "  (node_id: " + nodeID + ")"
+		}
+		setControlText(s.lblStatus, status)
+		if nodeID != "" {
+			setControlText(s.lblNode, "node_id: "+nodeID)
+		}
 		enableControl(s.btnCopy, false)
 		enableControl(s.btnCopyCmd, false)
 		enableControl(s.btnCancel, false)
@@ -206,7 +260,7 @@ func pairWndProcFn(hwnd, msg, wparam, lparam uintptr) uintptr {
 
 func createPairWindow(s *pairWindow) uintptr {
 	hinst, _, _ := pGetModuleHandleW.Call(0)
-	className := utf16Ptr("McphubAgentPairWnd")
+	className := utf16Ptr("SmcphubAgentPairWnd")
 	arrow, _, _ := pLoadCursorW.Call(0, idcArrow)
 	wc := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
@@ -221,7 +275,7 @@ func createPairWindow(s *pairWindow) uintptr {
 	if atom, _, err := pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 && err != syscall.Errno(1410) {
 		return 0
 	}
-	const w96, h96 = 560, 396
+	const w96, h96 = 560, 404
 	style := uint32(wsOverlapped | wsCaption | wsSysMenu)
 	hwnd, _, _ := pCreateWindowExW.Call(wsExDlgModal|wsExAppWindow,
 		uintptr(unsafe.Pointer(className)),
@@ -243,19 +297,21 @@ func createPairWindow(s *pairWindow) uintptr {
 	s.fontNote = createUIFont(dpi, 9, false, "Yu Gothic UI")
 
 	child := uint32(wsChild | wsVisible)
-	createControl(hwnd, "STATIC", "この端末を MCP Hub に登録します", child|ssLeft|ssNoPrefix, x(24), x(14), x(512), x(26), idPairHead, s.fontBold)
-	s.lblUrl = createControl(hwnd, "STATIC", "Hub の URL:  "+s.hubURL, child|ssLeft|ssNoPrefix, x(24), x(48), x(512), x(20), idPairUrl, s.fontUI)
-	s.lblName = createControl(hwnd, "STATIC", "PC の名前:   "+s.pcName, child|ssLeft|ssNoPrefix, x(24), x(70), x(512), x(20), idPairName, s.fontUI)
-	createControl(hwnd, "STATIC", "持ち主は次のコードを hubctl で承認してください（10分以内）", child|ssLeft|ssNoPrefix, x(24), x(98), x(512), x(20), idPairHint, s.fontUI)
-	s.lblCode = createControl(hwnd, "STATIC", s.code, child|ssCenter|ssCenterImg|ssNoPrefix|wsBorder, x(24), x(120), x(512), x(76), idPairCode, s.fontCode)
-	s.lblStatus = createControl(hwnd, "STATIC", pairStatusWaiting(), child|ssLeft|ssNoPrefix, x(24), x(204), x(512), x(24), idPairStatus, s.fontUI)
-	s.lblNote = createControl(hwnd, "STATIC", "", child|ssLeft|ssNoPrefix, x(24), x(230), x(512), x(20), idPairNote, s.fontNote)
+	createControl(hwnd, "STATIC", "この端末を sMCPHub に登録します", child|ssLeft|ssNoPrefix, x(24), x(14), x(512), x(26), idPairHead, s.fontBold)
+	s.lblUrl = createControl(hwnd, "STATIC", "Hub の URL:  "+s.hubURL, child|ssLeft|ssNoPrefix, x(24), x(46), x(512), x(20), idPairUrl, s.fontUI)
+	s.lblName = createControl(hwnd, "STATIC", "PC の名前:   "+s.pcName, child|ssLeft|ssNoPrefix, x(24), x(68), x(512), x(20), idPairName, s.fontUI)
+	createControl(hwnd, "STATIC", "持ち主は次のコマンドで承認してください（10分以内）", child|ssLeft|ssNoPrefix, x(24), x(96), x(512), x(20), idPairHint, s.fontUI)
+	s.lblCode = createControl(hwnd, "STATIC", "--------", child|ssCenter|ssCenterImg|ssNoPrefix|wsBorder, x(24), x(116), x(512), x(76), idPairCode, s.fontCode)
+	s.lblPairing = createControl(hwnd, "STATIC", "pairing_id: …", child|ssLeft|ssNoPrefix, x(24), x(196), x(512), x(18), idPairIDLbl, s.fontNote)
+	s.lblStatus = createControl(hwnd, "STATIC", pairStatusWaiting(), child|ssLeft|ssNoPrefix, x(24), x(218), x(512), x(24), idPairStatus, s.fontUI)
+	s.lblNote = createControl(hwnd, "STATIC", "", child|ssLeft|ssNoPrefix, x(24), x(244), x(512), x(18), idPairNote, s.fontNote)
+	s.lblNode = createControl(hwnd, "STATIC", "", child|ssLeft|ssNoPrefix, x(24), x(266), x(512), x(18), idPairNodeLbl, s.fontNote)
 
 	btn := child | wsTabStop | bsPushButton
-	s.btnCopy = createControl(hwnd, "BUTTON", "コードをコピー", btn, x(24), x(262), x(132), x(34), idBtnCopyCode, s.fontUI)
-	s.btnCopyCmd = createControl(hwnd, "BUTTON", "承認コマンドをコピー", btn, x(166), x(262), x(190), x(34), idBtnCopyCmd, s.fontUI)
-	s.btnCancel = createControl(hwnd, "BUTTON", "キャンセル", btn, x(420), x(262), x(116), x(34), idBtnCancel, s.fontUI)
-	s.lblCmdHint = createControl(hwnd, "STATIC", "承認コマンド: "+approveCommand(s.code), child|ssLeft|ssNoPrefix, x(24), x(330), x(512), x(20), idPairCmdHint, s.fontNote)
+	s.btnCopy = createControl(hwnd, "BUTTON", "コードをコピー", btn, x(24), x(294), x(132), x(34), idBtnCopyCode, s.fontUI)
+	s.btnCopyCmd = createControl(hwnd, "BUTTON", "承認コマンドをコピー", btn, x(166), x(294), x(190), x(34), idBtnCopyCmd, s.fontUI)
+	s.btnCancel = createControl(hwnd, "BUTTON", "キャンセル", btn, x(420), x(294), x(116), x(34), idBtnCancel, s.fontUI)
+	s.lblCmdHint = createControl(hwnd, "STATIC", "承認コマンド: shubctl snp approve <pairing_id> <code>", child|ssLeft|ssNoPrefix, x(24), x(340), x(512), x(20), idPairCmdHint, s.fontNote)
 
 	if hicon := stateHICON(statusKeyOnline, dp(48, dpi)); hicon != 0 {
 		pSendMessageW.Call(hwnd, 0x0080 /*WM_SETICON*/, 1 /*ICON_BIG*/, hicon)
@@ -265,29 +321,29 @@ func createPairWindow(s *pairWindow) uintptr {
 	return hwnd
 }
 
-// runPairGUI はネイティブのペアリング画面を出して承認を待つ。
+// runPairGUI はネイティブのペアリング画面を出して SNP の承認を待つ。
 // 戻り値: handled=true なら GUI で処理済み (exitCode をそのまま終了コードにする)。
-func runPairGUI(ctx context.Context, base, name, cfgPath, dir string, store tokenStore) (handled bool, exitCode int) {
-	c := newClient(base, "")
-	sctx, scancel := context.WithTimeout(ctx, 30*time.Second)
-	p, err := c.startPairing(sctx, name)
-	scancel()
-	if err != nil {
-		showErrorDialog("sMCPHub Agent — 端末のペアリング", "登録を始められません: "+err.Error())
+func runPairGUI(ctx context.Context, base, name, cfgPath, dir string) (handled bool, exitCode int) {
+	// Discovery と signed_bundle を fail-closed で検証してから画面を出す。
+	dctx, dcancel := context.WithTimeout(ctx, 30*time.Second)
+	_, _, derr := snpDiscover(dctx, base, nil)
+	dcancel()
+	if derr != nil {
+		showErrorDialog("sMCPHub Agent — 端末のペアリング", "Hub の署名付きバンドル (signed_bundle) を検証できません (fail closed):\n"+derr.Error())
 		return true, 1
 	}
 
 	cancelCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	pairWin = pairWindow{dir: dir, hubURL: base, pcName: name, code: p.Code, cfgPath: cfgPath, store: store, cancel: cancel}
+	pairWin = pairWindow{dir: dir, hubURL: base, pcName: name, cfgPath: cfgPath, cancel: cancel}
 	hwnd := createPairWindow(&pairWin)
 	if hwnd == 0 {
 		showErrorDialog("sMCPHub Agent — 端末のペアリング", "ペアリング画面を作れませんでした")
 		return true, 1
 	}
 
-	go pollPairingLoop(cancelCtx, hwnd, c, p, cfgPath, store)
+	go runSNPPairLoop(cancelCtx, hwnd, base, name, cfgPath, dir)
 
 	var msg winMSG
 	for {
@@ -301,77 +357,73 @@ func runPairGUI(ctx context.Context, base, name, cfgPath, dir string, store toke
 	return true, pairWin.exitCode
 }
 
-// pollPairingLoop は 3 秒ごとに承認状況を確認し、結果を画面へメッセージで知らせる。
-func pollPairingLoop(ctx context.Context, hwnd uintptr, c *client, p *pairStart, cfgPath string, store tokenStore) {
-	deadline := time.Now().Add(10 * time.Minute)
-	for time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(3 * time.Second):
-		}
-		st, err := c.pollPairing(ctx, p.ID, p.PollSecret)
-		if err != nil {
-			var he *httpErr
-			if errors.As(err, &he) && he.Status == 404 {
-				pPostMessageW.Call(hwnd, wmPairExpired, 0, 0)
-				return
-			}
-			continue // 一時的な通信エラーは待つ
-		}
-		switch st.Status {
-		case "pending":
-			continue
-		case "approved":
-			if st.Token == "" {
-				pairWin.setFail("トークンを受け取れませんでした")
-				pPostMessageW.Call(hwnd, wmPairFailed, 0, 0)
-				return
-			}
-			if err := saveConfig(cfgPath, config{URL: pairWin.hubURL, Name: pairWin.pcName}); err != nil {
-				pairWin.setFail("config.json を書けません")
-				pPostMessageW.Call(hwnd, wmPairFailed, 0, 0)
-				return
-			}
-			if err := store.save(st.Token); err != nil {
-				pairWin.setFail("端末トークンを保存できません")
-				pPostMessageW.Call(hwnd, wmPairFailed, 0, 0)
-				return
-			}
-			pPostMessageW.Call(hwnd, wmPairApproved, 0, 0)
-			return
-		default:
-			pairWin.setFail(st.Status)
-			pPostMessageW.Call(hwnd, wmPairFailed, 0, 0)
-			return
-		}
+// runSNPPairLoop runs SNP pairing in the background and reports progress to the
+// window via PostMessage. config.json and snp_state.json are saved only after
+// the owner approved the confirmation code.
+func runSNPPairLoop(ctx context.Context, hwnd uintptr, base, name, cfgPath, dir string) {
+	hooks := snpPairHooks{
+		OnPairing: func(pairingID, code string) {
+			pairWin.setPairing(code, pairingID)
+			pPostMessageW.Call(hwnd, wmPairReady, 0, 0)
+		},
 	}
-	pPostMessageW.Call(hwnd, wmPairExpired, 0, 0)
+	st, err := snpPairWithHooks(ctx, base, name, dir, nil, hooks)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSNPPairExpired):
+			pPostMessageW.Call(hwnd, wmPairExpired, 0, 0)
+		case errors.Is(err, errSNPPairDenied):
+			pairWin.setFail("持ち主が登録を拒否しました")
+			pPostMessageW.Call(hwnd, wmPairFailed, 0, 0)
+		case ctx.Err() != nil:
+			return // cancelled by the user or process shutdown
+		default:
+			pairWin.setFail(err.Error())
+			pPostMessageW.Call(hwnd, wmPairFailed, 0, 0)
+		}
+		return
+	}
+	if err := saveConfig(cfgPath, config{URL: base, Name: name}); err != nil {
+		pairWin.setFail("config.json を書けません: " + err.Error())
+		pPostMessageW.Call(hwnd, wmPairFailed, 0, 0)
+		return
+	}
+	if err := saveSNPState(dir, st); err != nil {
+		pairWin.setFail("snp_state.json を書けません: " + err.Error())
+		pPostMessageW.Call(hwnd, wmPairFailed, 0, 0)
+		return
+	}
+	pairWin.setNodeID(st.NodeID)
+	pPostMessageW.Call(hwnd, wmPairApproved, 0, 0)
 }
 
 // launchDaemonAfterPair は承認後に常駐を始める。
 // タスクスケジューラの sMCPHub-Agent があればそれで起動し (ログオン時と同じ経路)、
-// 無ければ mcphub-agent.exe を直接 (コンソール無しで) 起動する。
+// 無ければ sagent.exe を直接 (コンソール無しで) 起動する。
 func launchDaemonAfterPair(dir string) error {
-	q := exec.Command("schtasks", "/Query", "/TN", "sMCPHub-Agent")
+	q := exec.Command("schtasks", "/Query", "/TN", autostartTaskName)
 	q.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000 /*CREATE_NO_WINDOW*/}
 	if q.Run() == nil {
-		// 既存インスタンスが動いている場合は一旦停止して新しい設定/トークンで起動する (#5)
-		endCmd := exec.Command("schtasks", "/End", "/TN", "sMCPHub-Agent")
+		// 既存インスタンスが動いている場合は一旦停止して新しい設定/登録で起動する (#5)
+		endCmd := exec.Command("schtasks", "/End", "/TN", autostartTaskName)
 		endCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 		_ = endCmd.Run()
 		time.Sleep(400 * time.Millisecond)
-		r := exec.Command("schtasks", "/Run", "/TN", "sMCPHub-Agent")
+		r := exec.Command("schtasks", "/Run", "/TN", autostartTaskName)
 		r.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 		if err := r.Run(); err == nil {
 			return nil
 		}
 	}
+	// フォールバック: タスク未登録のまま常駐している旧インスタンスがいると
+	// 単一起動のミューテクスで新プロセスが即終了してしまうため、先に閉じて
+	// ミューテクスが解放されるのを待つ。
+	closeRunningInstanceAndWait(3 * time.Second)
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(exe, "-dir", dir)
+	cmd := exec.Command(exe, "-dir", dir, "-elevated-launch")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x00000008 /*DETACHED_PROCESS*/}
 	return cmd.Start()
 }

@@ -20,6 +20,7 @@ const updateCheckInterval = 6 * time.Hour
 
 type updateState struct {
 	mu              sync.Mutex
+	dir             string // -dir (exeDir() の代わりに使う)
 	checking        bool
 	applying        bool
 	lastChecked     time.Time
@@ -63,8 +64,20 @@ func writeVersionFile(dir, ver string) {
 // しているので、旧プロセスがまだ動いている間の /Run は無視され、終了後は
 // エージェントが上がらないままになる。ここでは一時的な .cmd で、この PID が
 // 消えるまで確実に待ってから、タスクがあり 1 ならタスクを、無ければ exe を起動し直す。
+// updateDir returns the configured state directory (the -dir flag), falling
+// back to the executable's folder when the updater is used standalone.
+func updateDir() string {
+	updState.mu.Lock()
+	d := updState.dir
+	updState.mu.Unlock()
+	if strings.TrimSpace(d) == "" {
+		return exeDir()
+	}
+	return d
+}
+
 func restartAgentViaTask() error {
-	dir := exeDir()
+	dir := updateDir()
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -94,8 +107,13 @@ func restartAgentViaTask() error {
 	return nil
 }
 
-func startPeriodicUpdateCheck(ctx context.Context) {
-	cleanupOldBackups(exeDir())
+func startPeriodicUpdateCheck(ctx context.Context, dir string) {
+	if strings.TrimSpace(dir) != "" {
+		updState.mu.Lock()
+		updState.dir = dir
+		updState.mu.Unlock()
+	}
+	cleanupOldBackups(updateDir())
 	go func() {
 		// Short initial delay so startup UI and pairing/heartbeat settle first.
 		select {
@@ -166,13 +184,13 @@ func checkUpdateAsync(userInitiated bool) {
 		updState.mu.Unlock()
 
 		if notifyVer != "" {
-			showBalloon("MCP Hub Agent 更新", fmt.Sprintf("新しいバージョン %s があります。状態画面から更新できます。", notifyVer))
+			showBalloon("sMCPHub Agent 更新", fmt.Sprintf("新しいバージョン %s があります。状態画面から更新できます。", notifyVer))
 		} else if userInitiated && err == nil && res != nil && res.UpdateAvailable && res.AssetURL == "" {
-			showBalloon("MCP Hub Agent 更新確認", fmt.Sprintf("新しいバージョン %s がありますが、この環境向けのファイルが見つかりませんでした。", res.LatestVersion))
+			showBalloon("sMCPHub Agent 更新確認", fmt.Sprintf("新しいバージョン %s がありますが、この環境向けのファイルが見つかりませんでした。", res.LatestVersion))
 		} else if userInitiated && err == nil && res != nil && !res.UpdateAvailable {
-			showBalloon("MCP Hub Agent", fmt.Sprintf("最新バージョン (%s) を使用しています。", agentVersion))
+			showBalloon("sMCPHub Agent", fmt.Sprintf("最新バージョン (%s) を使用しています。", agentVersion))
 		} else if userInitiated && err != nil {
-			showBalloon("MCP Hub Agent 更新確認エラー", "更新の確認に失敗しました。状態画面で詳細を確認してください。")
+			showBalloon("sMCPHub Agent 更新確認エラー", "更新の確認に失敗しました。状態画面で詳細を確認してください。")
 		}
 	}()
 }
@@ -203,16 +221,16 @@ func applyUpdateAsync() {
 		updState.mu.Unlock()
 
 		if err != nil {
-			showBalloon("MCP Hub Agent 更新エラー", "更新の適用に失敗しました: "+err.Error())
+			showBalloon("sMCPHub Agent 更新エラー", "更新の適用に失敗しました: "+err.Error())
 			return
 		}
-		writeVersionFile(exeDir(), targetVer)
+		writeVersionFile(updateDir(), targetVer)
 		if err := restartAgentViaTask(); err == nil {
-			showBalloon("MCP Hub Agent 更新完了", fmt.Sprintf("%s に更新しました。自動的に再起動します。", targetVer))
+			showBalloon("sMCPHub Agent 更新完了", fmt.Sprintf("%s に更新しました。自動的に再起動します。", targetVer))
 			time.Sleep(500 * time.Millisecond)
 			os.Exit(0)
 		}
-		showBalloon("MCP Hub Agent 更新完了", fmt.Sprintf("%s に更新しました。エージェントを再起動すると反映されます。", targetVer))
+		showBalloon("sMCPHub Agent 更新完了", fmt.Sprintf("%s に更新しました。エージェントを再起動すると反映されます。", targetVer))
 	}()
 }
 

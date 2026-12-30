@@ -54,9 +54,13 @@ func statusToggleLabel(stopped bool) string {
 	return "一時停止する"
 }
 
-// approveCommand は持ち主が承認に使うコマンド文字列。
-func approveCommand(code string) string {
-	return "hubctl approve " + code
+// approveCommand は持ち主が SNP の端末登録を承認するコマンド文字列。
+// SNP の確認コードは pairing_id とセットで `shubctl snp approve` に渡す。
+func approveCommand(pairingID, code string) string {
+	if pairingID == "" {
+		return "shubctl snp approve <pairing_id> <code>"
+	}
+	return "shubctl snp approve " + pairingID + " " + code
 }
 
 // pairStatusLine はペアリング画面の状態表示の文言。
@@ -76,9 +80,9 @@ func pairStatusFailed(reason string) string {
 // trayStateTip はトレイアイコンのツールチップに出す文言。
 func trayStateTip(label string) string {
 	if label == "" {
-		return "MCP Hub Agent"
+		return "sMCPHub Agent"
 	}
-	return "MCP Hub Agent — " + label
+	return "sMCPHub Agent — " + label
 }
 
 // formatContactTime は最終通信時刻の表示文字列。

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -189,5 +190,98 @@ func TestCheckGitHubReleaseAndRedirectGuard(t *testing.T) {
 	// 3. Redirect to non-loopback HTTP must be rejected
 	if _, err := doGet(srv.URL+"/redirect-http", optsLin, ""); err == nil {
 		t.Fatal("expected redirect to plain HTTP non-loopback host to be rejected")
+	}
+}
+
+// P1-3: Suzume チャンネル (v*-Suzume.* Pre-Release) を Releases 一覧から選び、
+// 下書き・Suzume 以外・低い版を無視して一番高い Suzume 版を返す。
+func TestCheckGitHubReleasesPicksHighestSuzume(t *testing.T) {
+	payload := []byte("sagent-windows-binary")
+	sum := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sum[:])
+	sigHex := strings.Repeat("ab", 64)
+
+	var gotPerPage string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases":
+			gotPerPage = r.URL.Query().Get("per_page")
+			rel := func(tag string, draft, pre bool, withAgent bool) map[string]any {
+				assets := []map[string]any{
+					{"name": "shubctl.exe", "browser_download_url": "http://" + r.Host + "/shubctl.exe"},
+					{"name": "SHA256SUMS.txt", "browser_download_url": "http://" + r.Host + "/SHA256SUMS.txt"},
+				}
+				if withAgent {
+					assets = append(assets,
+						map[string]any{"name": "sagent.exe", "browser_download_url": "http://" + r.Host + "/sagent.exe", "digest": "sha256:" + sumHex},
+						map[string]any{"name": "sagent.exe.sig", "browser_download_url": "http://" + r.Host + "/sagent.exe.sig"},
+						map[string]any{"name": "sagent-setup.exe", "browser_download_url": "http://" + r.Host + "/sagent-setup.exe"},
+					)
+				}
+				return map[string]any{"tag_name": tag, "draft": draft, "prerelease": pre, "body": "notes " + tag, "assets": assets}
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				rel("v0.3.0-Suzume.5", true, true, true),  // draft: ignore
+				rel("v0.3.0-Suzume.2", false, true, true), // older Suzume
+				rel("v0.3.0-Suzume.3", false, true, true), // expected pick (prerelease allowed)
+				rel("v0.3.0-Suzume.10", false, true, true),
+				rel("v0.2.9", false, false, true), // stable non-Suzume: ignore
+				rel("v0.3.1", false, true, true),  // no -Suzume. marker: ignore
+			})
+		case "/sagent.exe.sig":
+			_, _ = w.Write([]byte(sigHex + "\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	opts := Options{AllowLoopback: true, GOOS: "windows", GOARCH: "amd64"}
+	res, m, err := checkGitHubReleasesURL(srv.URL+"/releases?per_page=30", "sagent", "0.3.0-Suzume.2", opts)
+	if err != nil {
+		t.Fatalf("checkGitHubReleasesURL: %v", err)
+	}
+	if gotPerPage != "30" {
+		t.Errorf("per_page = %q, want 30", gotPerPage)
+	}
+	if res.LatestVersion != "v0.3.0-Suzume.10" {
+		t.Fatalf("LatestVersion = %q, want v0.3.0-Suzume.10 (numeric pre-release order, draft ignored)", res.LatestVersion)
+	}
+	if !res.UpdateAvailable {
+		t.Error("UpdateAvailable = false, want true")
+	}
+	if res.AssetName != "sagent.exe" || res.SHA256 != sumHex || !res.HasSignature {
+		t.Errorf("asset = %q sha=%q sig=%v", res.AssetName, res.SHA256, res.HasSignature)
+	}
+	if m == nil || m.Version != "v0.3.0-Suzume.10" || m.Assets["windows/amd64"].SHA256 != sumHex {
+		t.Fatalf("manifest = %+v", m)
+	}
+	if m.Assets["windows/amd64"].Sig != sigHex {
+		t.Errorf("sig = %q", m.Assets["windows/amd64"].Sig)
+	}
+
+	// 0.3.0-Suzume.10 が最新なら更新なし。
+	res2, _, err := checkGitHubReleasesURL(srv.URL+"/releases?per_page=30", "sagent", "0.3.0-Suzume.10", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.UpdateAvailable {
+		t.Error("same version reported UpdateAvailable")
+	}
+}
+
+func TestCheckAutoSuzumeChannelRouting(t *testing.T) {
+	for _, c := range []string{"sagent", "shubctl", "smcphub", "SAgent"} {
+		if !isSuzumeChannelComponent(c) {
+			t.Errorf("isSuzumeChannelComponent(%q) = false, want true", c)
+		}
+	}
+	for _, c := range []string{"mcphub", "hubctl", "mcphub-agent", ""} {
+		if isSuzumeChannelComponent(c) {
+			t.Errorf("isSuzumeChannelComponent(%q) = true, want false (stable channel must stay unchanged)", c)
+		}
+	}
+	if _, _, err := CheckGitHubReleases("bad repo name", "sagent", "0.3.0-Suzume.2"); err == nil {
+		t.Error("invalid repo name accepted")
 	}
 }

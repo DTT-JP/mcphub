@@ -22,6 +22,9 @@ const (
 	trayCmdAutostart    = 7
 	trayCmdRestartAdmin = 8
 
+	// 2 重起動時に ensureSingleInstance から状態ウィンドウを開くよう頼むメッセージ。
+	wmTrayOpenStatus = wmApp + 20
+
 	nimAdd    = 0
 	nimDelete = 2
 	nimModify = 1
@@ -128,7 +131,7 @@ func createTrayWindow(a *Agent, info trayInfo, quit func()) uintptr {
 	trayAgent, trayQuit, trayMeta, trayState = a, quit, info, ""
 	trayMu.Unlock()
 	hinst, _, _ := pGetModuleHandleW.Call(0)
-	className := utf16Ptr("McphubAgentTrayWnd")
+	className := utf16Ptr("SmcphubAgentTrayWnd")
 	wc := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		LpfnWndProc:   trayWndPrc,
@@ -139,7 +142,7 @@ func createTrayWindow(a *Agent, info trayInfo, quit func()) uintptr {
 	if atom, _, err := pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 && err != syscall.Errno(1410) {
 		return 0
 	}
-	hwnd, _, _ := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(utf16Ptr("MCP Hub Agent"))),
+	hwnd, _, _ := pCreateWindowExW.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(utf16Ptr("sMCPHub Agent"))),
 		0, 0, 0, 0, 0, 0, 0, hinst, 0)
 	if hwnd == 0 {
 		return 0
@@ -157,7 +160,7 @@ func createTrayWindow(a *Agent, info trayInfo, quit func()) uintptr {
 	copy(nid.SzTip[:], windows.StringToUTF16(trayStateTip(label)))
 	pShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 	pSetTimer.Call(hwnd, trayTimerID, 1000, 0)
-	showBalloon("MCP Hub Agent", "常駐を始めました。通知領域のアイコンをクリックすると状態を表示します。")
+	showBalloon("sMCPHub Agent", "常駐を始めました。通知領域のアイコンをクリックすると状態を表示します。")
 	return hwnd
 }
 
@@ -216,6 +219,9 @@ func updateTrayState() {
 
 func trayWndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	switch msg {
+	case wmTrayOpenStatus:
+		openStatusWindow()
+		return 0
 	case trayCallbackMsg:
 		switch lparam {
 		case wmRButtonUp:
@@ -285,9 +291,9 @@ func toggleLocalStop() {
 	a.mu.Unlock()
 	if stop {
 		a.CancelAll()
-		showBalloon("MCP Hub Agent", "一時停止しました。画面操作は止まっています。")
+		showBalloon("sMCPHub Agent", "一時停止しました。画面操作は止まっています。")
 	} else {
-		showBalloon("MCP Hub Agent", "再開しました。")
+		showBalloon("sMCPHub Agent", "再開しました。")
 	}
 	updateTrayState()
 }

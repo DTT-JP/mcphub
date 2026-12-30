@@ -10,13 +10,13 @@
 ;   - アンインストールは「設定 > アプリ」(Programs and Features) から。トークンと設定を消すか聞く
 ;   - すでにインストール済みの PC で開いたときは、最初にメンテナンス画面が出る:
 ;       更新 / 修復 (おすすめ) … 既存のインストール先でプログラムだけ入れ替え、
-;                                  config.json・token.dat・ACL はそのまま残し、タスクを再起動する (再ペアリングなし)
+;                                  config.json・snp_state.json・token.dat・ACL はそのまま残し、タスクを再起動する (再ペアリングなし)
 ;       設定を変更 (再構成 / 再ペアリング) … Hub の URL・PC名・タスク・ACL・shubctl を変更 (終了画面で再ペアリング可)
 ;       アンインストール … 既存のアンインストーラーを起動し、何も変更せずセットアップを終える
 ;
 ; コンパイル:
 ;   ISCC.exe deploy\windows\sagent.iss
-;   ISCC.exe /DAppVersion=0.3.0-Suzume.2 /DBinDir=<dir> /DOutDir=<dir> deploy\windows\sagent.iss
+;   ISCC.exe /DAppVersion=0.3.0-Suzume.3 /DBinDir=<dir> /DOutDir=<dir> deploy\windows\sagent.iss
 ;
 ; 必要なファイル (ISCC を実行するとき):
 ;   {#BinDir}\sagent.exe   … 必須
@@ -24,7 +24,7 @@
 ;   sinstall.ps1 / suninstall.ps1 / spair.ps1 / supdate.ps1 … このスクリプトと同じフォルダ
 
 #ifndef AppVersion
-  #define AppVersion "0.3.0-Suzume.2"
+  #define AppVersion "0.3.0-Suzume.3"
 #endif
 #ifndef OutDir
   #define OutDir "..\..\dist\installer"
@@ -137,7 +137,8 @@ var
 
 function IsValidHubUrl(S: String): Boolean;
 var
-  U: String;
+  U, Host: String;
+  I: Integer;
 begin
   U := Trim(S);
   Result := False;
@@ -146,9 +147,29 @@ begin
     Result := True;
     Exit;
   end;
-  if ((CompareText(Copy(U, 1, 16), 'http://127.0.0.1') = 0) and (Length(U) > 16)) or
-     ((CompareText(Copy(U, 1, 16), 'http://localhost') = 0) and (Length(U) > 16)) then
-    Result := True;
+  if CompareText(Copy(U, 1, 7), 'http://') <> 0 then
+    Exit;
+  U := Copy(U, 8, Length(U));
+  if Length(U) = 0 then
+    Exit;
+  { [::1] は : を含むので先に完全一致で調べる }
+  if CompareText(Copy(U, 1, 5), '[::1]') = 0 then
+  begin
+    if (Length(U) = 5) or (U[6] = '/') or (U[6] = ':') then
+      Result := True;
+    Exit;
+  end;
+  { ホスト部分は最初の / または : まで。127.0.0.1.evil.com や localhostX は通さない }
+  I := 1;
+  while (I <= Length(U)) and (U[I] <> '/') and (U[I] <> ':') do
+    Inc(I);
+  Host := LowerCase(Copy(U, 1, I - 1));
+  if (Host <> '127.0.0.1') and (Host <> 'localhost') then
+    Exit;
+  if I > Length(U) then
+    Result := True
+  else
+    Result := (U[I] = '/') or (U[I] = ':');
 end;
 
 function SanitizeDeviceName(S: String): String;
@@ -392,7 +413,7 @@ end;
 
 function ShouldPair: Boolean;
 begin
-  { 更新 / 修復: 再ペアリングしない (config.json と token.dat をそのまま使う) }
+  { 更新 / 修復: 再ペアリングしない (config.json と snp_state.json / token.dat をそのまま使う) }
   if AlreadyInstalled and (MaintenanceMode = 0) then
   begin
     Result := False;
@@ -404,7 +425,9 @@ begin
     Result := GetHubUrl('') <> '';
     Exit;
   end;
-  Result := (GetHubUrl('') <> '') and (not FileExists(ExpandConstant('{app}\token.dat')));
+  Result := (GetHubUrl('') <> '') and
+            (not FileExists(ExpandConstant('{app}\snp_state.json'))) and
+            (not FileExists(ExpandConstant('{app}\token.dat')));
 end;
 
 { メンテナンス画面で選んだ内容に応じて、ページの表示・非表示を決める }
@@ -441,7 +464,7 @@ begin
     MaintPage := CreateInputOptionPage(wpWelcome,
       'sMCPHub Agent はすでにインストールされています',
       '行う操作を選んでください。',
-      '「更新 / 修復」は config.json・token.dat・ACL をそのまま残してプログラムだけを入れ替え、' +
+      '「更新 / 修復」は config.json・snp_state.json・token.dat・ACL をそのまま残してプログラムだけを入れ替え、' +
       'タスクを再起動します（再ペアリングは行いません）。',
       True, False);
     MaintPage.Add('更新 / 修復（おすすめ） — プログラムを入れ替えて、設定・トークン・ACL はそのまま残す');
@@ -538,9 +561,9 @@ begin
   begin
     AppDir := ExpandConstant('{app}');
     if (not IsSilentContext) and
-       (FileExists(AddBackslash(AppDir) + 'token.dat') or FileExists(AddBackslash(AppDir) + 'config.json')) then
+       (FileExists(AddBackslash(AppDir) + 'snp_state.json') or FileExists(AddBackslash(AppDir) + 'token.dat') or FileExists(AddBackslash(AppDir) + 'config.json')) then
     begin
-      if MsgBox('保存されている端末トークン (token.dat) と設定 (config.json) も削除しますか?' + #13#10 + #13#10 +
+      if MsgBox('保存されている端末の登録情報 (snp_state.json / token.dat) と設定 (config.json) も削除しますか?' + #13#10 + #13#10 +
                 '「いいえ」を選ぶと残ります (あとで入れ直すとそのまま使えます)。',
                 mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         DeleteSavedData := True;
@@ -551,6 +574,7 @@ begin
     if DeleteSavedData then
     begin
       AppDir := ExpandConstant('{app}');
+      DeleteFile(AddBackslash(AppDir) + 'snp_state.json');
       DeleteFile(AddBackslash(AppDir) + 'token.dat');
       DeleteFile(AddBackslash(AppDir) + 'config.json');
       DeleteFile(AddBackslash(AppDir) + 'agent.log');

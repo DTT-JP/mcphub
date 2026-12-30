@@ -63,7 +63,11 @@ func (a *Agent) snpExecute(ctx context.Context, s *snpSession, job snp.Job, em *
 	case "std.input.send", "std.input.send_screen":
 		actor := job.Actor
 		overlayReq := actor != nil && actor.Overlay
-		return s.desktop.Input(ctx, argsOf(job.Args), job.Operation == "std.input.send_screen", overlayReq, s.overlayAvailable())
+		label := "AI"
+		if actor != nil && strings.TrimSpace(actor.Label) != "" {
+			label = strings.TrimSpace(actor.Label)
+		}
+		return s.desktop.Input(ctx, argsOf(job.Args), job.Operation == "std.input.send_screen", overlayReq, s.overlayAvailable(), label)
 	case "std.clipboard.get":
 		return s.desktop.ClipboardGet()
 	case "std.clipboard.set":

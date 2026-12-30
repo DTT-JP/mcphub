@@ -1,12 +1,12 @@
 # sMCPHub Agent ペアリング補助 (インストーラーの最後から起動される / 手動でも実行できる)
 #
-#   .\pair.ps1 -HubUrl https://mcp.example.com [-Name このPCの名前]
+#   .\spair.ps1 -HubUrl https://mcp.example.com [-Name このPCの名前]
 #
 # 1. 端末を登録する (sagent.exe -pair <URL>)
-#    ネイティブのペアリング画面に 8 文字のコードが大きく表示されるので、
-#    持ち主が承認する:
-#      shubctl approve <コード>
-# 2. 承認されて登録できたら、常駐を開始する (タスクスケジューラの sMCPHub)
+#    ネイティブのペアリング画面に pairing_id と 8 文字の確認コード (XXXX-XXXX) が
+#    大きく表示されるので、持ち主が承認する:
+#      shubctl snp approve <pairing_id> <確認コード>
+# 2. 承認されて登録できたら、常駐を開始する (タスクスケジューラの sMCPHub-Agent)
 
 param(
     [Parameter(Mandatory = $true)][string]$HubUrl,
@@ -37,7 +37,7 @@ $proc = Start-Process -FilePath $Exe -ArgumentList $AgentArgs -Wait -PassThru
 $Code = $proc.ExitCode
 
 Write-Host ''
-if ($Code -eq 0 -and (Test-Path (Join-Path $Dir 'token.dat'))) {
+if ($Code -eq 0 -and ((Test-Path (Join-Path $Dir 'snp_state.json')) -or (Test-Path (Join-Path $Dir 'token.dat')))) {
     try {
         Start-ScheduledTask -TaskName 'sMCPHub-Agent' -ErrorAction SilentlyContinue
     } catch {

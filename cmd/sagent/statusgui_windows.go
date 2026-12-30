@@ -141,13 +141,13 @@ func toggleAutostartTask(dir string) {
 		action = "unregister-task"
 	}
 	if err := launchElevatedHelper(dir, action); err != nil {
-		showErrorDialog("MCP Hub Agent", "自動起動の設定を変更できませんでした: "+err.Error())
+		showErrorDialog("sMCPHub Agent", "自動起動の設定を変更できませんでした: "+err.Error())
 	}
 }
 
 func restartAsAdmin(hwnd uintptr, dir string, quit func()) {
 	if err := launchElevatedHelper(dir, "restart"); err != nil {
-		showErrorDialog("MCP Hub Agent", "管理者として再起動できませんでした: "+err.Error())
+		showErrorDialog("sMCPHub Agent", "管理者として再起動できませんでした: "+err.Error())
 		return
 	}
 	if !isProcessElevated() {
@@ -264,7 +264,7 @@ func confirmAndApplyUpdate(hwnd uintptr) {
 	if ver == "" {
 		return
 	}
-	msg := fmt.Sprintf("MCP Hub Agent を %s に更新します。\nDTT-JP/mcphub Releases からダウンロードし、ハッシュ検証のうえ置き換えます。\n\n適用しますか？", ver)
+	msg := fmt.Sprintf("sMCPHub Agent を %s に更新します。\nDTT-JP/mcphub Releases からダウンロードし、ハッシュ検証のうえ置き換えます。\n\n適用しますか？", ver)
 	r, _, _ := pMessageBoxW.Call(hwnd,
 		uintptr(unsafe.Pointer(utf16Ptr(msg))),
 		uintptr(unsafe.Pointer(utf16Ptr("アップデートの確認"))),
@@ -302,7 +302,7 @@ func createStatusWindow(a *Agent, meta trayInfo, quit func()) uintptr {
 	s.quit = quit
 
 	hinst, _, _ := pGetModuleHandleW.Call(0)
-	className := utf16Ptr("McphubAgentStatusWnd")
+	className := utf16Ptr("SmcphubAgentStatusWnd")
 	arrow, _, _ := pLoadCursorW.Call(0, idcArrow)
 	wc := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
@@ -321,7 +321,7 @@ func createStatusWindow(a *Agent, meta trayInfo, quit func()) uintptr {
 	style := uint32(wsOverlapped | wsCaption | wsSysMenu)
 	hwnd, _, _ := pCreateWindowExW.Call(wsExDlgModal,
 		uintptr(unsafe.Pointer(className)),
-		uintptr(unsafe.Pointer(utf16Ptr("MCP Hub Agent"))),
+		uintptr(unsafe.Pointer(utf16Ptr("sMCPHub Agent"))),
 		uintptr(style), 0, 0, w96, h96, 0, 0, hinst, 0)
 	if hwnd == 0 {
 		return 0
@@ -366,7 +366,7 @@ func (s *statusWindow) buildControls() {
 	// Header band
 	s.dot = createControl(hwnd, "STATIC", "", child|ssOwnerDraw, x(22), x(24), x(16), x(16), idStatusDot, 0)
 	s.lblStatus = createControl(hwnd, "STATIC", "", child|ssLeft|ssNoPrefix, x(46), x(18), x(416), x(28), idStatusLabel, s.fontTitle)
-	s.lblSubtitle = createControl(hwnd, "STATIC", s.pcName+"  |  MCP Hub Windows Agent", child|ssLeft|ssNoPrefix, x(46), x(48), x(416), x(20), idStatusSubtitle, s.fontSmall)
+	s.lblSubtitle = createControl(hwnd, "STATIC", s.pcName+"  |  sMCPHub Windows Agent", child|ssLeft|ssNoPrefix, x(46), x(48), x(416), x(20), idStatusSubtitle, s.fontSmall)
 
 	// Connection info band (aligned 2-column label/value rows)
 	rowY := func(i int) int { return x(96 + i*24) }

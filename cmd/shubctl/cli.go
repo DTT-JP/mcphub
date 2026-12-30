@@ -151,7 +151,7 @@ func cliDevices(s *state) error {
 	devs := filterKind(all, "device")
 	if len(devs) == 0 {
 		fmt.Println("Windows PC はまだ登録されていません。")
-		fmt.Println("  PC のインストーラーに表示されたコードを承認する: hubctl approve <コード>")
+		fmt.Println("  SNP の承認待ち: hubctl snp pending → hubctl snp approve <pairing_id> <確認コード>")
 		return nil
 	}
 	rows := make([][]string, len(devs))

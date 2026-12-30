@@ -97,7 +97,7 @@ type snpSession struct {
 	bundleFetch snp.FetchFunc
 }
 
-func newSNPSession(a *Agent, st *snpState, lg *log.Logger) (*snpSession, error) {
+func newSNPSession(a *Agent, st *snpState, lg *log.Logger, dir string) (*snpSession, error) {
 	nodeKey, err := keyFromPKCS8(st.NodeKey)
 	if err != nil {
 		return nil, err
@@ -113,6 +113,13 @@ func newSNPSession(a *Agent, st *snpState, lg *log.Logger) (*snpSession, error) 
 			return nil, err
 		}
 		st.E2EEKey = keyToPKCS8(ek)
+		// Persist the regenerated key so the Hub and the node do not drift
+		// apart across restarts.
+		if dir != "" {
+			if serr := saveSNPState(dir, st); serr != nil {
+				return nil, fmt.Errorf("再生成した E2EE 鍵を保存できません: %w", serr)
+			}
+		}
 	}
 	c.e2eeKey = ek
 	if lg == nil {
@@ -127,7 +134,10 @@ func newSNPSession(a *Agent, st *snpState, lg *log.Logger) (*snpSession, error) 
 // ---- discovery & signed bundle verification (fail closed) ----
 
 func snpDiscover(ctx context.Context, base string, fetch snp.FetchFunc) (*snp.Discovery, *snp.ProtocolBundle, error) {
-	hc := httpClientNoRedirect
+	// The Hub's discovery and the signed_bundle it points to (GitHub Release
+	// assets) both redirect; follow up to 5 hops and require HTTPS on each hop
+	// (loopback http is allowed for tests).
+	hc := snp.NewFetchClient(25 * time.Second)
 	req, err := newGetRequest(ctx, strings.TrimRight(base, "/")+"/.well-known/suzume-node")
 	if err != nil {
 		return nil, nil, err
@@ -145,7 +155,7 @@ func snpDiscover(ctx context.Context, base string, fetch snp.FetchFunc) (*snp.Di
 		return nil, nil, err
 	}
 	if fetch == nil {
-		fetch = snp.HTTPFetch(hc)
+		fetch = snp.HTTPFetchWithUA(hc, "sagent/"+agentVersion+" (suzume-node-protocol/0.2)")
 	}
 	b, err := snp.VerifyDiscoveryBundle(&d, fetch, nil, "")
 	if err != nil {
@@ -155,8 +165,36 @@ func snpDiscover(ctx context.Context, base string, fetch snp.FetchFunc) (*snp.Di
 	return &d, b, nil
 }
 
-// snpPair performs POST /pair → reveal → (human approves) → poll approved.
+// Sentinel errors of the SNP pairing flow so callers (GUI) can distinguish an
+// expiry or a denial from other failures.
+var (
+	errSNPPairExpired = errors.New("承認待ちの時間切れです")
+	errSNPPairDenied  = errors.New("持ち主が登録を拒否しました")
+)
+
+// snpPairHooks receives pairing progress events. OnPairing fires once after
+// POST /pair with the pairing_id and the formatted Crockford confirmation code.
+type snpPairHooks struct {
+	OnPairing func(pairingID, code string)
+	OnStatus  func(msg string)
+}
+
+// snpPair performs POST /pair → reveal → (human approves) → poll approved,
+// reporting progress through out.
 func snpPair(ctx context.Context, base, name, dir string, out func(string), fetch snp.FetchFunc) (*snpState, error) {
+	var hooks snpPairHooks
+	if out != nil {
+		hooks.OnStatus = out
+		hooks.OnPairing = func(pairingID, code string) {
+			out(fmt.Sprintf("確認コード: %s\npairing_id: %s\n持ち主は shubctl で承認してください: shubctl snp approve %s %s（または POST /api/admin/snp/pairings/%s/approve {\"code\":\"%s\"}）",
+				code, pairingID, pairingID, code, pairingID, code))
+		}
+	}
+	return snpPairWithHooks(ctx, base, name, dir, fetch, hooks)
+}
+
+// snpPairWithHooks is the SNP pairing flow with hooks for the GUI.
+func snpPairWithHooks(ctx context.Context, base, name, dir string, fetch snp.FetchFunc, hooks snpPairHooks) (*snpState, error) {
 	key, err := snp.NewKey()
 	if err != nil {
 		return nil, err
@@ -195,9 +233,12 @@ func snpPair(ctx context.Context, base, name, dir string, out func(string), fetc
 		return nil, err
 	}
 	code := snp.ConfirmationCode(pr.PairingID, key.JWK, pr.ServerKey, nonce, pr.ServerNonce)
-	if out != nil {
-		out(fmt.Sprintf("確認コード: %s\npairing_id: %s\n持ち主は smcphub の管理画面/API で承認してください: POST /api/admin/snp/pairings/%s/approve {\"code\":\"%s\"}",
-			snp.FormatConfirmationCode(code), pr.PairingID, pr.PairingID, snp.FormatConfirmationCode(code)))
+	formattedCode := snp.FormatConfirmationCode(code)
+	if hooks.OnPairing != nil {
+		hooks.OnPairing(pr.PairingID, formattedCode)
+	}
+	if hooks.OnStatus != nil {
+		hooks.OnStatus("持ち主の承認を待っています…")
 	}
 	// reveal (signed with the new node key; body carries node_key + node_nonce)
 	rev, _ := json.Marshal(map[string]any{"node_key": key.JWK, "node_nonce": nonce})
@@ -235,10 +276,10 @@ func snpPair(ctx context.Context, base, name, dir string, out func(string), fetc
 			return &snpState{BaseURL: base, Name: name, NodeID: st.NodeID, NodeKey: keyToPKCS8(key),
 				E2EEKey: keyToPKCS8(ek), ServerKey: &pr.ServerKey}, nil
 		case "denied":
-			return nil, errors.New("持ち主が登録を拒否しました")
+			return nil, errSNPPairDenied
 		}
 	}
-	return nil, errors.New("承認待ちの時間切れです")
+	return nil, errSNPPairExpired
 }
 
 // ---- handshake: keys → e2ee → heartbeat → manifest ----
@@ -318,6 +359,9 @@ func (s *snpSession) buildManifest() ([]byte, map[string]string, error) {
 }
 
 func (s *snpSession) overlayAvailable() bool {
+	if strings.TrimSpace(os.Getenv("SAGENT_HEADLESS")) == "1" {
+		return false
+	}
 	if s.overlay == nil {
 		return false
 	}
@@ -438,6 +482,40 @@ func (s *snpSession) heartbeatLoop(ctx context.Context, a *Agent) {
 	}
 }
 
+// snpHeartbeatResponse is the Hub's POST /node/v0/heartbeat answer.
+type snpHeartbeatResponse struct {
+	Stopped          bool   `json:"stopped"`
+	HubStopped       *bool  `json:"hub_stopped"` // nil from Hubs before hub_stopped existed
+	HubVersion       string `json:"hub_version"`
+	MinAgentVersion  string `json:"min_agent_version"`
+	ManifestRequired bool   `json:"manifest_required"`
+	E2EERecheck      bool   `json:"e2ee_recheck"`
+	SecurityReload   bool   `json:"security_reload"`
+	Settings         struct {
+		HeartbeatSec       int64 `json:"heartbeat_sec"`
+		PollWaitSec        int64 `json:"poll_wait_sec"`
+		OfflineStop        int64 `json:"offline_stop_sec"`
+		AgentOfflineStop   int64 `json:"agent_offline_stop_sec"`
+		JobOutputMaxBytes  int64 `json:"job_output_max_bytes"`
+		ScreenshotMaxBytes int64 `json:"screenshot_max_bytes"`
+		DeviceFileMaxBytes int64 `json:"device_file_max_bytes"`
+		TransferMaxBytes   int64 `json:"transfer_max_bytes"`
+	} `json:"settings"`
+}
+
+// applyHeartbeatStopAndVersions applies the stop state and Hub version info of
+// a heartbeat response. New Hubs report hub_stopped separately from the echo of
+// our own stopped flag so a local pause never latches into hubStop; with older
+// Hubs (hub_stopped absent) the echo is ignored while a local pause is active.
+func (a *Agent) applyHeartbeatStopAndVersions(out *snpHeartbeatResponse) {
+	if out.HubStopped != nil {
+		a.setHubStopOnly(*out.HubStopped)
+	} else {
+		a.setHubStopOnly(out.Stopped && !a.localStopActive())
+	}
+	a.setHubVersions(out.HubVersion, out.MinAgentVersion)
+}
+
 func (s *snpSession) heartbeatOnce(ctx context.Context, a *Agent) {
 	cpu, used, total := a.sysInfo()
 	s.mu.Lock()
@@ -463,27 +541,12 @@ func (s *snpSession) heartbeatOnce(ctx context.Context, a *Agent) {
 	if res.Status != 200 {
 		return
 	}
-	var out struct {
-		Stopped          bool `json:"stopped"`
-		ManifestRequired bool `json:"manifest_required"`
-		E2EERecheck      bool `json:"e2ee_recheck"`
-		SecurityReload   bool `json:"security_reload"`
-		Settings         struct {
-			HeartbeatSec       int64 `json:"heartbeat_sec"`
-			PollWaitSec        int64 `json:"poll_wait_sec"`
-			OfflineStop        int64 `json:"offline_stop_sec"`
-			AgentOfflineStop   int64 `json:"agent_offline_stop_sec"`
-			JobOutputMaxBytes  int64 `json:"job_output_max_bytes"`
-			ScreenshotMaxBytes int64 `json:"screenshot_max_bytes"`
-			DeviceFileMaxBytes int64 `json:"device_file_max_bytes"`
-			TransferMaxBytes   int64 `json:"transfer_max_bytes"`
-		} `json:"settings"`
-	}
+	var out snpHeartbeatResponse
 	if err := json.Unmarshal(res.Body, &out); err != nil {
 		return
 	}
 	a.Touch()
-	a.setHubStopOnly(out.Stopped)
+	a.applyHeartbeatStopAndVersions(&out)
 	s.mu.Lock()
 	if out.Settings.HeartbeatSec > 0 {
 		s.heartbeat = out.Settings.HeartbeatSec
@@ -720,8 +783,6 @@ func snpErr(code, detail string) *snp.ErrorObject {
 	obj := snp.ErrorObjectFromCode(code, detail)
 	return &obj
 }
-
-var httpClientNoRedirect = newNoRedirectClient()
 
 func sha256Bytes(b []byte) []byte {
 	sum := sha256.Sum256(b)

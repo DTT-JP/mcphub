@@ -253,7 +253,7 @@ func TestSNPEndToEndLoopback(t *testing.T) {
 	// ---- run sagent SNP runtime against the real Hub (loopback) ----
 	lg := log.New(testLogWriter{t}, "", log.Lmicroseconds)
 	agent := newAgent(nil, newBackend(lg), lg)
-	sess, err := newSNPSession(agent, st, lg)
+	sess, err := newSNPSession(agent, st, lg, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +407,7 @@ func TestSNPEndToEndLoopback(t *testing.T) {
 		"window_id": "101", "capture_id": capID,
 		"actions": []any{map[string]any{"kind": "click", "x": 10.0, "y": 10.0}},
 	}
-	if _, oerr := hl.Input(context.Background(), args, false, true, false); oerr == nil || oerr.Code != "OPS709" {
+	if _, oerr := hl.Input(context.Background(), args, false, true, false, "AI tester"); oerr == nil || oerr.Code != "OPS709" {
 		t.Fatalf("overlay fail-closed: %v, want OPS709", oerr)
 	}
 	if globalOverlay.supported() {

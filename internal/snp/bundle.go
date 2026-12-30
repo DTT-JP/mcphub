@@ -220,16 +220,54 @@ func IsLoopbackHost(host string) bool {
 // FetchFunc fetches a URL and returns the body bytes.
 type FetchFunc func(rawurl string) ([]byte, error)
 
-// HTTPFetch returns a FetchFunc backed by an http.Client with sane limits.
-func HTTPFetch(client *http.Client) FetchFunc {
+// DefaultFetchUserAgent is sent by HTTPFetch when the caller does not supply a
+// specific User-Agent. Cloudflare Bot Fight Mode rejects Go's default
+// "Go-http-client/1.1" user agent.
+const DefaultFetchUserAgent = "snp-fetch/0.2 (suzume-node-protocol/0.2)"
+
+// maxFetchRedirects caps redirects followed when fetching signed bundles.
+const maxFetchRedirects = 5
+
+// NewFetchClient returns an http.Client that follows up to 5 redirects and
+// validates every hop is HTTPS (plain http only for loopback hosts). GitHub
+// Release assets answer 302 to release-assets.githubusercontent.com, so
+// redirects must be followed; a redirect to plain HTTP on a non-loopback host
+// is rejected (fail closed).
+func NewFetchClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) > maxFetchRedirects {
+				return errors.New("snp: too many redirects")
+			}
+			return ValidateFetchURL(req.URL.String())
+		},
+	}
+}
+
+// HTTPFetchWithUA returns a FetchFunc backed by client that sends an explicit
+// User-Agent header on every request. A nil client uses NewFetchClient.
+func HTTPFetchWithUA(client *http.Client, userAgent string) FetchFunc {
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = NewFetchClient(20 * time.Second)
+	}
+	ua := strings.TrimSpace(userAgent)
+	if ua == "" {
+		ua = DefaultFetchUserAgent
 	}
 	return func(rawurl string) ([]byte, error) {
 		if err := ValidateFetchURL(rawurl); err != nil {
 			return nil, err
 		}
-		res, err := client.Get(rawurl)
+		req, err := http.NewRequest(http.MethodGet, rawurl, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", ua)
+		res, err := client.Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -237,8 +275,21 @@ func HTTPFetch(client *http.Client) FetchFunc {
 		if res.StatusCode != 200 {
 			return nil, fmt.Errorf("snp: GET %s -> HTTP %d", rawurl, res.StatusCode)
 		}
-		return io.ReadAll(io.LimitReader(res.Body, 8<<20))
+		body, err := io.ReadAll(io.LimitReader(res.Body, 8<<20+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(body) > 8<<20 {
+			return nil, fmt.Errorf("snp: GET %s -> response exceeds %d bytes", rawurl, 8<<20)
+		}
+		return body, nil
 	}
+}
+
+// HTTPFetch returns a FetchFunc backed by an http.Client with sane limits and
+// the default User-Agent.
+func HTTPFetch(client *http.Client) FetchFunc {
+	return HTTPFetchWithUA(client, DefaultFetchUserAgent)
 }
 
 // VerifyDiscoveryBundle fetches and verifies the signed bundle referenced by

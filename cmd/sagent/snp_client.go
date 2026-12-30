@@ -238,13 +238,22 @@ func (c *snpClient) doOnce(ctx context.Context, method, pathWithQuery string, bo
 	if strings.HasSuffix(pathPart, "/content") {
 		limit = 1 << 30
 	}
-	raw, err := io.ReadAll(io.LimitReader(res.Body, limit))
+	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil {
 		return nil, err
 	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("snp: response body exceeds %d bytes", limit)
+	}
 	if !opts.noVerify {
 		if verr := c.verifyResponse(res, raw, method, pathWithQuery, sigRaw, opts); verr != nil {
-			return nil, verr
+			// Before the server key is pinned (unsigned POST /pair), a non-201
+			// response cannot be verified against a pinned key. Keep the real
+			// error envelope so the caller sees the Hub's error code instead of
+			// a misleading "unpinned keyid" failure; nothing from it is trusted.
+			if !(opts.unsigned && res.StatusCode != 201 && strings.HasSuffix(pathPart, "/pair")) {
+				return nil, verr
+			}
 		}
 	}
 	if strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "application/suzume-node-e2ee") && res.StatusCode != 204 {
@@ -359,7 +368,7 @@ func (c *snpClient) openResponse(res *snpResp, ctx e2eeRespCtx) ([]byte, error) 
 	}
 	kid, _ := parseE2EEHeader(res.Header.Get("Node-E2EE"))
 	// kid must be our e2ee key thumbprint
-	if kid != "" && kid != snp.Thumbprint(ek.JWK) && kid != snp.Thumbprint(ek.JWK) {
+	if kid != "" && kid != snp.Thumbprint(ek.JWK) {
 		return nil, errors.New("snp: response e2ee kid mismatch")
 	}
 	aad := snp.E2EEAADResponse(strconv.Itoa(res.Status), ctx.method, ctx.pathWithQuery, ctx.serverKeyID, ctx.reqNonce, strings.TrimSpace(res.Header.Get("Node-E2EE")), strings.TrimSpace(res.Header.Get("Node-Range")))

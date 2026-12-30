@@ -462,7 +462,79 @@ func CheckGitHubReleaseURL(apiURL, component, currentVersion string, opts Option
 	if strings.TrimSpace(rel.TagName) == "" {
 		return nil, nil, errors.New("selfupdate: github release missing tag_name")
 	}
+	return buildGitHubReleaseResult(apiURL, rel, component, currentVersion, opts)
+}
 
+// SuzumeTagMarker identifies the Suzume Pre-Release channel (v*-Suzume.*).
+const SuzumeTagMarker = "-Suzume."
+
+// maxReleasesListSize caps GET /releases?per_page=30 payloads (release notes
+// make these larger than a single release).
+const maxReleasesListSize int64 = 8 << 20
+
+// CheckGitHubReleases checks the Suzume release channel of repo
+// (/releases?per_page=30): non-draft releases whose tag contains "-Suzume."
+// (prerelease allowed, as CI publishes them with prerelease: true), then picks
+// the highest version by CompareVersions. Used for components whose releases
+// are only published on the Suzume channel (sagent, shubctl, smcphub).
+func CheckGitHubReleases(repo, component, currentVersion string, opts ...Options) (*CheckResult, *Manifest, error) {
+	var o Options
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	if strings.TrimSpace(repo) == "" {
+		repo = DefaultRepo
+	}
+	repo = strings.Trim(strings.TrimSpace(repo), "/")
+	if !repoNameRE.MatchString(repo) {
+		return nil, nil, fmt.Errorf("selfupdate: invalid GitHub repository name: %q", repo)
+	}
+	apiURL := "https://api.github.com/repos/" + repo + "/releases?per_page=30"
+	return checkGitHubReleasesURL(apiURL, component, currentVersion, o)
+}
+
+func checkGitHubReleasesURL(apiURL, component, currentVersion string, opts Options) (*CheckResult, *Manifest, error) {
+	resp, err := doGet(apiURL, opts, "application/vnd.github+json")
+	if err != nil {
+		return nil, nil, fmt.Errorf("selfupdate: fetch github releases: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, nil, httpStatusError("selfupdate: github releases", resp)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReleasesListSize+1))
+	if err != nil {
+		return nil, nil, fmt.Errorf("selfupdate: read github releases: %w", err)
+	}
+	if int64(len(body)) > maxReleasesListSize {
+		return nil, nil, errors.New("selfupdate: github releases response exceeds size limit")
+	}
+	var rels []GitHubRelease
+	if err := json.Unmarshal(body, &rels); err != nil {
+		return nil, nil, fmt.Errorf("selfupdate: parse github releases: %w", err)
+	}
+	best := -1
+	for i := range rels {
+		r := rels[i]
+		if r.Draft || strings.TrimSpace(r.TagName) == "" {
+			continue
+		}
+		if !strings.Contains(r.TagName, SuzumeTagMarker) {
+			continue
+		}
+		if best < 0 || CompareVersions(rels[best].TagName, r.TagName) < 0 {
+			best = i
+		}
+	}
+	if best < 0 {
+		return nil, nil, errors.New("selfupdate: no Suzume release (v*-Suzume.*) found")
+	}
+	return buildGitHubReleaseResult(apiURL, rels[best], component, currentVersion, opts)
+}
+
+// buildGitHubReleaseResult matches the component asset for the current
+// platform in one release and builds the verified Manifest.
+func buildGitHubReleaseResult(apiURL string, rel GitHubRelease, component, currentVersion string, opts Options) (*CheckResult, *Manifest, error) {
 	plat := opts.platform()
 	goos, goarch, _ := strings.Cut(plat, "/")
 	var matchedURL, matchedName, matchedSum, checksumsURL, sigURL string
@@ -562,12 +634,28 @@ func CheckGitHubReleaseURL(apiURL, component, currentVersion string, opts Option
 }
 
 // CheckAuto checks manifestURL if non-empty, otherwise checks GitHub Releases
-// of DTT-JP/mcphub for the given component.
+// of DTT-JP/mcphub for the given component. Suzume-channel components (sagent,
+// shubctl, smcphub) are only published as v*-Suzume.* Pre-Releases, so they
+// are matched from the releases list; "mcphub" and other legacy components
+// keep using /releases/latest (stable releases only).
 func CheckAuto(manifestURL, component, currentVersion string, opts ...Options) (*CheckResult, *Manifest, error) {
 	if strings.TrimSpace(manifestURL) != "" {
 		return Check(manifestURL, currentVersion, opts...)
 	}
+	if isSuzumeChannelComponent(component) {
+		return CheckGitHubReleases(DefaultRepo, component, currentVersion, opts...)
+	}
 	return CheckGitHubRelease(DefaultRepo, component, currentVersion, opts...)
+}
+
+// isSuzumeChannelComponent reports whether the component is published only on
+// the Suzume Pre-Release channel (v*-Suzume.*).
+func isSuzumeChannelComponent(component string) bool {
+	switch strings.ToLower(strings.TrimSpace(component)) {
+	case "sagent", "shubctl", "smcphub":
+		return true
+	}
+	return false
 }
 
 // Check fetches the manifest and compares it against currentVersion.
