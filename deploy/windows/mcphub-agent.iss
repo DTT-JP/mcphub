@@ -16,7 +16,7 @@
 ;
 ; コンパイル:
 ;   ISCC.exe deploy\windows\mcphub-agent.iss
-;   ISCC.exe /DAppVersion=0.2.2 /DBinDir=<dir> /DOutDir=<dir> deploy\windows\mcphub-agent.iss
+;   ISCC.exe /DAppVersion=0.2.3 /DBinDir=<dir> /DOutDir=<dir> deploy\windows\mcphub-agent.iss
 ;
 ; 必要なファイル (ISCC を実行するとき):
 ;   {#BinDir}\mcphub-agent.exe   … 必須
@@ -24,7 +24,7 @@
 ;   install.ps1 / uninstall.ps1 / pair.ps1 / update.ps1 … このスクリプトと同じフォルダ
 
 #ifndef AppVersion
-  #define AppVersion "0.2.2"
+  #define AppVersion "0.2.3"
 #endif
 #ifndef OutDir
   #define OutDir "..\..\dist\installer"
